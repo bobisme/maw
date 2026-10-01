@@ -1522,12 +1522,13 @@ pub(super) fn write_worktree_entry(ws_path: &Path, rel: &Path, entry: &DiskSide)
         // bn-ihi4h: a directory holding nothing but empty directories (what
         // is left of a tracked directory once its files are deleted, e.g. the
         // user turned `d/` into file `d`) is no data and may be replaced.
-        Ok(meta) if meta.is_dir() => remove_empty_dir_tree(&full).with_context(|| {
-            format!(
-                "refusing to replace non-empty directory {} with a file or symlink",
-                full.display()
-            )
-        })?,
+        Ok(meta) if meta.is_dir() => maw_git::fs_safety::remove_empty_dir_tree(ws_path, rel)
+            .with_context(|| {
+                format!(
+                    "refusing to replace non-empty directory {} with a file or symlink",
+                    full.display()
+                )
+            })?,
         Ok(_) => {
             std::fs::remove_file(&full).with_context(|| format!("remove {}", full.display()))?;
         }
@@ -1548,23 +1549,6 @@ pub(super) fn write_worktree_entry(ws_path: &Path, rel: &Path, entry: &DiskSide)
             set_file_mode(&file, *mode).with_context(|| format!("chmod {}", full.display()))
         }
     }
-}
-
-/// Remove `dir` if it holds nothing but (nested) empty directories. Never
-/// follows a symlink; anything else in the tree fails the call.
-fn remove_empty_dir_tree(dir: &Path) -> std::io::Result<()> {
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        if entry.file_type()?.is_dir() {
-            remove_empty_dir_tree(&entry.path())?;
-        } else {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::DirectoryNotEmpty,
-                format!("{} is not empty", dir.display()),
-            ));
-        }
-    }
-    std::fs::remove_dir(dir)
 }
 
 #[cfg(unix)]

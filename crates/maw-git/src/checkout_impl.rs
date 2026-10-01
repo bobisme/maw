@@ -197,7 +197,7 @@ pub fn checkout_tree(repo: &GixRepo, oid: GitOid, workdir: &Path) -> Result<(), 
     // Remove tracked working-tree files no longer present in the target tree
     // (matches `git checkout --force`). Untracked files are preserved — see
     // `remove_stale_files` and bn-29x0.
-    remove_stale_files(workdir, workdir, &tree_paths, &old_tracked)?;
+    remove_stale_files(workdir, &tree_paths, &old_tracked)?;
 
     Ok(())
 }
@@ -601,63 +601,59 @@ fn smudge_lfs_pointers(
     Ok(smudged)
 }
 
-/// Walk `dir` and remove files that were **tracked** (`tracked_paths`) but are
-/// absent from the target tree (`tree_paths`), relative to `workdir`. This
-/// mirrors `git checkout --force`: untracked files (not in `tracked_paths`)
-/// are preserved, never deleted. Skips `.git`; removes directories that become
-/// empty after cleanup. (bn-29x0: the prior version deleted every path not in
-/// the target tree, destroying untracked files on the snapshot-failed fallback
-/// path where there is no recovery ref.)
+/// Remove the files that were **tracked** (`tracked_paths`) but are absent
+/// from the target tree (`tree_paths`), relative to `workdir`, then the
+/// directories that held them once they are empty. This mirrors `git checkout
+/// --force`: untracked and ignored files and directories are never touched.
+/// (bn-29x0: an earlier version deleted every path not in the target tree.)
+///
+/// bn-38xw0: this used to walk the WHOLE worktree and `rmdir` every directory
+/// it reached, so every empty untracked or ignored directory vanished — and
+/// on the consolidated repo root (the default workspace) the walk descended
+/// into `.maw/`, deleting maw's own empty metadata directories and the empty
+/// `target/` scratch directories of every sibling workspace mid-build. Now
+/// only stale tracked paths are visited; a directory is removed only if it
+/// was the parent of a stale tracked path (so a tracked directory), only
+/// with `remove_dir` (empty only), and never above `workdir`.
+///
+/// bn-1dlkd: nothing is removed through a symlinked parent, and a tracked
+/// path the user replaced with a directory is left alone.
 fn remove_stale_files(
     workdir: &Path,
-    dir: &Path,
     tree_paths: &HashSet<BString>,
     tracked_paths: &HashSet<BString>,
 ) -> Result<(), GitError> {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Ok(());
-    };
-
-    for entry in entries {
-        let Ok(entry) = entry else {
+    let mut stale: Vec<&BString> = tracked_paths.difference(tree_paths).collect();
+    stale.sort();
+    for rel in stale {
+        let Ok(rel_path) = gix::path::try_from_bstr(rel.as_bstr()) else {
             continue;
         };
-        let path = entry.path();
-        let name = entry.file_name();
-
-        // Never touch .git (file or directory).
-        if name == ".git" {
+        let rel_path: &Path = rel_path.as_ref();
+        let plain = rel_path
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(n) if n != ".git" && n != ".maw"));
+        if !plain || rel_path.as_os_str().is_empty() || has_symlinked_parent(workdir, rel_path) {
             continue;
         }
-
-        // bn-1dlkd: the entry's OWN type — `path.is_dir()` follows symlinks,
-        // so a tracked symlink to a directory was walked as a directory: the
-        // stale link itself was never removed (its `remove_dir` fails), and
-        // the walk descended through the link, where a tracked path under a
-        // user's symlink (e.g. `d/inner.txt` after `rm -r d && ln -s x d`)
-        // would delete `x/inner.txt` outside the tracked tree.
-        if entry.file_type().is_ok_and(|t| t.is_dir()) {
-            remove_stale_files(workdir, &path, tree_paths, tracked_paths)?;
-            // Remove directory if it became empty (ignore errors — may not be empty).
-            let _ = std::fs::remove_dir(&path);
-        } else {
-            let Some(rel) = path.strip_prefix(workdir).ok().and_then(|p| {
-                gix::path::try_into_bstr(p)
-                    .ok()
-                    .map(|p| gix::path::to_unix_separators_on_windows(p).into_owned())
-            }) else {
-                continue;
-            };
-            // Only remove a file that was tracked AND is gone from the target
-            // tree. Untracked files (absent from `tracked_paths`) are preserved.
-            if !rel.is_empty() && tracked_paths.contains(&rel) && !tree_paths.contains(&rel) {
-                std::fs::remove_file(&path).map_err(|e| GitError::BackendError {
-                    message: format!("failed to remove stale file '{}': {e}", rel.to_str_lossy()),
-                })?;
+        let full = workdir.join(rel_path);
+        match std::fs::symlink_metadata(&full) {
+            Ok(meta) if meta.is_dir() => continue,
+            Ok(_) => std::fs::remove_file(&full).map_err(|e| GitError::BackendError {
+                message: format!("failed to remove stale file '{}': {e}", rel.to_str_lossy()),
+            })?,
+            Err(_) => {}
+        }
+        // Prune now-empty parent directories, innermost first, stopping at
+        // the first one that is not empty (or not a directory).
+        let mut parent = rel_path.parent();
+        while let Some(dir) = parent.filter(|d| !d.as_os_str().is_empty()) {
+            if std::fs::remove_dir(workdir.join(dir)).is_err() {
+                break;
             }
+            parent = dir.parent();
         }
     }
-
     Ok(())
 }
 
@@ -1403,6 +1399,47 @@ mod tests {
             "user\n",
             "a file behind the user's symlink must never be deleted"
         );
+    }
+
+    /// bn-38xw0: checkout removes stale tracked files and the tracked
+    /// directories they leave empty — and NOTHING else. Untracked and ignored
+    /// empty directories survive, including everything under `.maw/` (the
+    /// sibling workspaces of a consolidated repo root).
+    #[test]
+    fn checkout_keeps_untracked_and_ignored_empty_dirs() {
+        let (_dir, root, _) = crate::test_support::init_test_repo_with_commit();
+        fs::write(root.join(".gitignore"), "target/\n.maw/\n").unwrap();
+        fs::create_dir_all(root.join("gone/deeper")).unwrap();
+        fs::write(root.join("gone/deeper/f.txt"), "f\n").unwrap();
+        fs::create_dir_all(root.join("kept")).unwrap();
+        fs::write(root.join("kept/k.txt"), "k\n").unwrap();
+        let _c1 = crate::test_support::commit_all(&root, "c1");
+        git(&root, &["rm", "-q", "-r", "gone"]);
+        git(&root, &["commit", "-q", "-m", "c2: rm gone"]);
+        let c2 = git(&root, &["rev-parse", "HEAD"]);
+        git(
+            &root,
+            &["checkout", "--quiet", "--force", "--detach", "HEAD~1"],
+        );
+        let survivors = [
+            "empty_untracked",
+            "kept/empty_untracked",
+            "target/tmp/empty",
+            ".maw/workspaces/sib/target/tmp/empty",
+            ".maw/manifold/epochs",
+        ];
+        for d in survivors {
+            fs::create_dir_all(root.join(d)).unwrap();
+        }
+        let repo = GixRepo::open(&root).expect("open");
+        super::checkout_tree(&repo, c2.parse().expect("oid"), &root).expect("checkout c2");
+        assert!(
+            !root.join("gone").exists(),
+            "emptied tracked dirs are pruned"
+        );
+        for d in survivors {
+            assert!(root.join(d).is_dir(), "checkout deleted empty dir {d}");
+        }
     }
 
     /// `checkout_detach` back from c2 to c1 removes the file added in c2.

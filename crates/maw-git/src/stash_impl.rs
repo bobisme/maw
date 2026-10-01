@@ -339,7 +339,11 @@ pub fn stash_apply(repo: &GixRepo, oid: GitOid) -> Result<(), GitError> {
                 // directories, which git does not track. Anything else is
                 // refused, never deleted.
                 if std::fs::symlink_metadata(&file_path).is_ok_and(|m| m.is_dir()) {
-                    remove_empty_dir_tree(&file_path).map_err(|e| GitError::BackendError {
+                    crate::fs_safety::remove_empty_dir_tree(
+                        workdir,
+                        std::path::Path::new(path_str),
+                    )
+                    .map_err(|e| GitError::BackendError {
                         message: format!(
                             "cannot write '{path_str}': a non-empty directory is in the way: {e}"
                         ),
@@ -484,23 +488,6 @@ fn checked_stash_path(
         }
     }
     Ok(full)
-}
-
-/// Remove `dir` if it holds nothing but (nested) empty directories; never
-/// follows a symlink, and fails without removing anything else otherwise.
-fn remove_empty_dir_tree(dir: &std::path::Path) -> std::io::Result<()> {
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        if entry.file_type()?.is_dir() {
-            remove_empty_dir_tree(&entry.path())?;
-        } else {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::DirectoryNotEmpty,
-                format!("{} is not empty", dir.display()),
-            ));
-        }
-    }
-    std::fs::remove_dir(dir)
 }
 
 /// Materialize the current working tree (including untracked files) into a

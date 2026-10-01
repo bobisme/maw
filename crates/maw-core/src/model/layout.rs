@@ -166,6 +166,25 @@ impl LayoutFlavor {
         }
     }
 
+    /// Worktree path of the merge target workspace `name`, where
+    /// `default_name` is the configured default workspace.
+    ///
+    /// The default workspace resolves through [`Self::default_target_path`]
+    /// (the repo root in the consolidated layout); any other target (`--into
+    /// ws:<name>`) is its own worktree. bn-38xw0: merge resolved every target
+    /// through `default_target_path`, which ignores the name in the
+    /// consolidated layout, so `--into ws:<name>` checked the target branch
+    /// out over the repo root (switching the root's HEAD to that branch) and
+    /// ran its stale-file sweep across every sibling workspace.
+    #[must_use]
+    pub fn target_workspace_path(self, root: &Path, name: &str, default_name: &str) -> PathBuf {
+        if name == default_name {
+            self.default_target_path(root, default_name)
+        } else {
+            self.workspace_path(root, name)
+        }
+    }
+
     /// The single canonical location of the manifold config
     /// ([`crate::config::ManifoldConfig`]) — `<manifold_dir>/config.toml`.
     ///

@@ -429,7 +429,7 @@ fn finalize(
     // target's per-workspace epoch ref already names the merged commit, the
     // checkout ran; anchor there so only real user edits are replayed.
     let flavor = maw_core::model::layout::LayoutFlavor::detect_with_env(root);
-    let target_path = flavor.default_target_path(root, &target_ws);
+    let target_path = flavor.target_workspace_path(root, &target_ws, config.default_workspace());
     let target_checked_out = if target_path.exists() {
         let ws_epoch =
             maw_core::refs::read_ref(root, &maw_core::refs::workspace_epoch_ref(&target_ws))

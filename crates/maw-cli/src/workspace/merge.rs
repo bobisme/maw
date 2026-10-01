@@ -5507,7 +5507,11 @@ pub fn merge(workspaces: &[String], opts: &MergeOptions<'_>) -> Result<()> {
     // `emit_integration_completed` uses below) so started+completed land in
     // the same oplog under the consolidated `.maw/manifold/`.
     emit_integration_started(&manifold_dir, &ws_to_merge, into_target, false);
-    let default_ws_path = layout_flavor.default_target_path(&root, default_ws);
+    // bn-38xw0: `default_ws` here is the merge TARGET (`--into ws:<name>`),
+    // not necessarily the default workspace. Only the default resolves to the
+    // repo root in the consolidated layout.
+    let default_ws_path =
+        layout_flavor.target_workspace_path(&root, default_ws, maw_config.default_workspace());
     // bn-20fp: snapshot the uncommitted-tracked trunk files BEFORE the merge
     // mutates anything. bn-1xmk preserves and replays these across the merge
     // (pinning a recovery snapshot); listing them here lets the merge JSON's
