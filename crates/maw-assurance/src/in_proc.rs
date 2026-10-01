@@ -914,6 +914,15 @@ impl InProcDriver {
                 stats: self.final_stats(),
             };
         }
+        // bn-19s2z: the drain ran the production target update (a crash
+        // recovery) after the last step's bystander check; judge it too.
+        if let Some(verdict) = self.check_bystander() {
+            return DriveOutcome {
+                verdict,
+                steps_replayed,
+                stats: self.final_stats(),
+            };
+        }
         // Final oracle check (always — catches plants at tail and is the
         // only check done in fast mode).
         let mut final_verdict = self.check_oracles(last_idx);
@@ -3675,6 +3684,35 @@ mod trunk_tier_tests {
         );
         assert_eq!(out.stats.trunk_drains, 1);
         assert_eq!(out.stats.replay_judgements, 1, "{:?}", out.stats);
+    }
+
+    /// bn-19s2z: the end-of-drive drain runs the production target update
+    /// (the crash recovery) after the last step's bystander check. A drain
+    /// that sweeps a plant must trip the bystander oracle, in both modes; it
+    /// used to end the seed clean, unjudged.
+    #[test]
+    fn drain_that_sweeps_a_plant_trips_bystander() {
+        let crash = FaultSpec::Failpoint {
+            name: "FP_CLEANUP_AFTER_DEFAULT_CHECKOUT".into(),
+            phase: "cleanup".into(),
+        };
+        for fast in [false, true] {
+            // Clean trunk; the crashed run touches nothing, the drain's
+            // recovery (the fake's `clean` mode) sweeps the untracked empty
+            // plant.
+            let up = FakeUpdater::new(true, false);
+            let mut d = InProcDriver::with_trunk_updater(up.clone()).unwrap();
+            let p = plan(merge_round(0, "one\n", crash.clone()));
+            let out = if fast { d.drive_fast(&p) } else { d.drive(&p) };
+            assert_eq!(out.stats.trunk_drains, 1, "fast={fast}: {:?}", out.stats);
+            match &out.verdict {
+                StepVerdict::Bystander(b) => {
+                    assert_eq!(b.kind, "BystanderLost", "fast={fast}: {b:?}");
+                    assert_eq!(b.entity, "default/sg1-bystander-empty", "{b:?}");
+                }
+                other => panic!("fast={fast}: expected BystanderLost, got {other:?}"),
+            }
+        }
     }
 
     /// bn-3adck: a modelled no-op merge (its source has no tip) runs no

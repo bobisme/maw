@@ -8398,7 +8398,7 @@ pub fn report_unreplayed_snapshot(
             // `--restore-file` only targets the default workspace. This
             // writes the worktree only (nothing is staged).
             eprintln!(
-                "      restore yours: git -C {ws_quoted} restore --source={snapshot_oid} --worktree -- {quoted}"
+                "      restore yours: git -C {ws_quoted} --literal-pathspecs restore --source={snapshot_oid} --worktree -- {quoted}"
             );
         }
     }

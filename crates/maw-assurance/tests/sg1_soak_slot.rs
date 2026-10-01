@@ -103,6 +103,12 @@ case "${STUB_MODE:?}" in
     begin
     echo "[sg1] nightly soak end: seeds=$((SG1_NIGHTLY_SEEDS + 1)) clean=$((SG1_NIGHTLY_SEEDS + 1)) violations=0 driver_total=1s wall=1s oracle_a_checks=55 oracle_b_checks=55 witnesses=17 trunk_updates=30 trunk_crashes=6 dirty_trunk_merges=27 displacement_checks=91 replay_checks=200 trunk_drains=1 bystander_checks=7000 into_ws_merges=0 harness_errors=0"
     exit 0 ;;
+  clean_pre_1ldwy)
+    # bn-19s2z: the pre.19 pinned harness (before bn-1ldwy): every trunk
+    # counter, no bystander_checks / into_ws_merges.
+    begin
+    echo "[sg1] nightly soak end: seeds=$((SG1_NIGHTLY_SEEDS + 1)) clean=$((SG1_NIGHTLY_SEEDS + 1)) violations=0 driver_total=1s wall=1s oracle_a_checks=55 oracle_b_checks=55 witnesses=17 trunk_updates=30 trunk_crashes=6 dirty_trunk_merges=27 displacement_checks=91 replay_checks=200 trunk_drains=1 harness_errors=0"
+    exit 0 ;;
   harness_error)
     echo "[sg1] HARNESS-ERROR seed=3 (oracles did not judge this seed; counted as a violation): HarnessError(..)"
     echo "SG1 nightly soak FAILED (release-blocking; §7 acceptance gate):"
@@ -508,6 +514,7 @@ fn clean_slots_below_the_trunk_evidence_floor_stop_the_campaign() {
         ("clean_evidence", ""),
     ] {
         let c = Campaign::new();
+        c.config("BYSTANDER_EVIDENCE_FLOOR=1");
         let (code, text) = c.slot(mode);
         if mode == "clean_evidence" {
             // 12 >= 10 etc.: at the floor, accrues normally.
@@ -534,4 +541,49 @@ fn clean_slots_below_the_trunk_evidence_floor_stop_the_campaign() {
     let (code, text) = c.slot("clean_no_trunk");
     assert_eq!(code, 0, "{text}");
     assert_eq!(c.num("cumulative"), SLOT_SEEDS * STEPS);
+}
+
+/// bn-19s2z: `slot.sh` runs from the trunk checkout, but the binary is
+/// pinned. A campaign pinned before bn-1ldwy (its `config.env` has no
+/// `BYSTANDER_EVIDENCE_FLOOR`) reports no bystander counters; the floor for
+/// them must not STOP it (it did: the live pre.19 campaign halted on
+/// `bystander_checks=null<50000 into_ws_merges=null<62` the moment bn-1ldwy
+/// landed). A campaign pinned with the floor on still enforces it, missing
+/// counters included.
+#[test]
+fn bystander_floor_applies_only_to_campaigns_pinned_with_it() {
+    if !tools_available() {
+        return;
+    }
+    let c = Campaign::new();
+    let (code, text) = c.slot("clean_pre_1ldwy");
+    assert_eq!(code, 0, "{text}");
+    assert!(c.stop().is_none(), "{:?}", c.stop());
+    assert_eq!(c.num("cumulative"), SLOT_SEEDS * STEPS);
+    let row: serde_json::Value = serde_json::from_str(&c.ledger()[0]).expect("JSON");
+    assert_eq!(row["status"], "clean");
+    assert!(row["bystander_checks"].is_null(), "{row}");
+    for (mode, short) in [
+        ("clean_pre_1ldwy", "bystander_checks=null<1000"),
+        ("clean_no_into_ws", "into_ws_merges=0<1"),
+    ] {
+        let c = Campaign::new();
+        c.config("BYSTANDER_EVIDENCE_FLOOR=1");
+        let (code, text) = c.slot(mode);
+        assert_eq!(code, 1, "{mode}: {text}");
+        let stop = c.stop().unwrap_or_else(|| panic!("{mode}: must STOP"));
+        assert!(stop.contains(short), "{mode}: {stop}");
+        assert_eq!(c.num("cumulative"), 0, "{mode}");
+    }
+}
+
+/// bn-19s2z: `setup.sh` pins new campaigns with the bystander floor on.
+#[test]
+fn setup_pins_new_campaigns_with_the_bystander_floor() {
+    let setup = fs::read_to_string(scripts_dir().join("setup.sh")).unwrap();
+    assert!(
+        setup.contains("BYSTANDER_EVIDENCE_FLOOR=$BYSTANDER_EVIDENCE_FLOOR"),
+        "setup.sh must write BYSTANDER_EVIDENCE_FLOOR into config.env"
+    );
+    assert!(setup.contains("BYSTANDER_EVIDENCE_FLOOR=\"${SG1_SOAK_BYSTANDER_EVIDENCE_FLOOR:-1}\""));
 }

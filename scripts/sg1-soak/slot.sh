@@ -132,9 +132,15 @@ if [ "${TRUNK_EVIDENCE_FLOOR:-1}" != 0 ]; then
   check_floor replay_checks "$ev_replay" 2 1
   check_floor trunk_drains "$ev_drains" 1 50
   # bn-1ldwy (observed ~700 bystander_checks and ~0.7 into_ws_merges per
-  # seed at 64 steps; floors ~6x below).
-  check_floor bystander_checks "$ev_bystander" 100 1
-  check_floor into_ws_merges "$ev_into_ws" 1 8
+  # seed at 64 steps; floors ~6x below). bn-19s2z: this script runs from the
+  # trunk checkout while the binary is pinned, so a floor for a counter a
+  # newer harness added applies only to campaigns pinned with it: setup.sh
+  # writes BYSTANDER_EVIDENCE_FLOOR=1; a config.env without it predates
+  # bn-1ldwy and its pinned binary reports no bystander counters.
+  if [ "${BYSTANDER_EVIDENCE_FLOOR:-0}" != 0 ]; then
+    check_floor bystander_checks "$ev_bystander" 100 1
+    check_floor into_ws_merges "$ev_into_ws" 1 8
+  fi
 fi
 infra_line=$(grep -m1 '^\[sg1\] INFRA-FAILURE:' <<<"$out" || true)
 # Belt and braces: any sign of an oracle violation in the output vetoes the

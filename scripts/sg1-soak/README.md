@@ -49,7 +49,13 @@ disk to your foreground compiles.
   STOPs the campaign as `VIOLATION: trunk evidence below the campaign floor`
   (ledger `"reason":"evidence_floor"`, no accrual): the harness quietly stopped
   exercising the dirty trunk. `TRUNK_EVIDENCE_FLOOR=0` in `config.env` turns it
-  off, only for a harness without the trunk tier.
+  off, only for a harness without the trunk tier. The bn-1ldwy floor
+  (`SLOT_SEEDS ×` {100 bystander_checks, 1/8 into_ws_merges}) applies only when
+  `config.env` has `BYSTANDER_EVIDENCE_FLOOR=1`, which `setup.sh` writes. A
+  campaign pinned before bn-1ldwy has no such line, and its binary reports no
+  bystander counters. `slot.sh` runs from the trunk checkout, not from the
+  pinned state, so a new floor must never apply to a campaign pinned before
+  its counter existed (bn-19s2z).
 - `flock` bounds concurrency to `PARALLEL` (default 2). Cron can fire often; if
   all slots are busy it exits immediately.
 - **A slot whose binary exits non-zero = an Oracle violation.** The slot writes

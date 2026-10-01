@@ -2532,8 +2532,8 @@ fn run_structured_impl(
                 eprintln!(
                     "WARNING: failed to restore epoch side of D/F clash at '{}': {e}\n  \
                      Restore manually (move whatever is at that path aside first):\n    \
-                     test ! -e {abs} && test ! -L {abs} && git -C {ws} restore \
-                     --source={source} --worktree -- {rel}",
+                     test ! -e {abs} && test ! -L {abs} && git -C {ws} --literal-pathspecs \
+                     restore --source={source} --worktree -- {rel}",
                     region.display(),
                     abs = quote(&abs),
                     ws = quote(ws_path),

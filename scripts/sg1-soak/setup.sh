@@ -12,6 +12,9 @@
 #                an INFRA-HALT STOP; default 3),
 #                SG1_SOAK_TRUNK_EVIDENCE_FLOOR (1 = enforce slot.sh's per-slot
 #                dirty-trunk evidence floor, the default; 0 = off),
+#                SG1_SOAK_BYSTANDER_EVIDENCE_FLOOR (1 = also enforce the
+#                bystander_checks / into_ws_merges floor, the default for a
+#                harness at or after bn-1ldwy; 0 = off),
 #                SG1_SOAK_FORCE=1 (allow re-pin mid-campaign without reset).
 set -euo pipefail
 
@@ -24,6 +27,7 @@ TARGET="${SG1_SOAK_TARGET:-100000000}"           # 1e8 — v1.0 release-gate flo
 BASE_START="${SG1_SOAK_BASE_START:-4294967296}"  # 0x1_0000_0000, clear of corpus/canonical seeds
 INFRA_HALT_AFTER="${SG1_SOAK_INFRA_HALT_AFTER:-3}"
 TRUNK_EVIDENCE_FLOOR="${SG1_SOAK_TRUNK_EVIDENCE_FLOOR:-1}"
+BYSTANDER_EVIDENCE_FLOOR="${SG1_SOAK_BYSTANDER_EVIDENCE_FLOOR:-1}"
 
 mkdir -p "$STATE"
 
@@ -62,6 +66,7 @@ PARALLEL=$PARALLEL
 TARGET_OPSTEPS=$TARGET
 INFRA_HALT_AFTER=$INFRA_HALT_AFTER
 TRUNK_EVIDENCE_FLOOR=$TRUNK_EVIDENCE_FLOOR
+BYSTANDER_EVIDENCE_FLOOR=$BYSTANDER_EVIDENCE_FLOOR
 PINNED_SRC=$BIN
 PINNED_SRC_SHA=$SRC_SHA
 PINNED_BIN_SHA256=$NEW_BINSHA
