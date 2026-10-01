@@ -8,47 +8,43 @@ use gix::bstr::{BString, ByteSlice};
 
 use crate::error::GitError;
 use crate::gix_repo::GixRepo;
-use crate::types::{EntryMode, GitOid, IndexEntry};
+use crate::types::{CheckoutReport, EntryMode, GitOid, IndexEntry};
 
+pub fn checkout_tree(repo: &GixRepo, oid: GitOid, workdir: &Path) -> Result<(), GitError> {
+    checkout_tree_report(repo, oid, workdir).map(|_| ())
+}
+
+/// [`checkout_tree`], returning what it left undone on purpose (bn-13aze).
+pub fn checkout_tree_report(
+    repo: &GixRepo,
+    oid: GitOid,
+    workdir: &Path,
+) -> Result<CheckoutReport, GitError> {
+    checkout_tree_report_captured(repo, oid, workdir, &[])
+}
+
+/// [`checkout_tree_report`], where the untracked files at `captured`
+/// (worktree-relative) are already held elsewhere by the caller (a pinned
+/// recovery commit), so they do not by themselves make a directory in the
+/// way worth keeping. Ignored files, untracked files not listed and empty
+/// directories still do. (bn-13aze)
 #[expect(
     clippy::too_many_lines,
     reason = "checkout is a sequential git plumbing operation"
 )]
-pub fn checkout_tree(repo: &GixRepo, oid: GitOid, workdir: &Path) -> Result<(), GitError> {
+pub fn checkout_tree_report_captured(
+    repo: &GixRepo,
+    oid: GitOid,
+    workdir: &Path,
+    captured: &[std::path::PathBuf],
+) -> Result<CheckoutReport, GitError> {
     // This rewrites the working tree, which may add/remove/edit
     // `.gitattributes` files that the memoized LFS matcher read off disk
     // (bn-2fps). HEAD need not move, so drop the cache explicitly.
     #[cfg(feature = "lfs")]
     repo.invalidate_attrs_cache();
 
-    let gix_oid = gix::ObjectId::from_bytes_or_panic(oid.as_bytes());
-
-    // If oid is a commit, resolve to its tree.
-    let tree_oid = {
-        let obj = repo
-            .repo
-            .find_object(gix_oid)
-            .map_err(|e| GitError::NotFound {
-                message: format!("object {oid}: {e}"),
-            })?;
-        match obj.kind {
-            gix::object::Kind::Commit => {
-                let commit = obj.into_commit();
-                commit
-                    .tree_id()
-                    .map_err(|e| GitError::BackendError {
-                        message: format!("failed to get tree from commit {oid}: {e}"),
-                    })?
-                    .detach()
-            }
-            gix::object::Kind::Tree => gix_oid,
-            other => {
-                return Err(GitError::BackendError {
-                    message: format!("expected commit or tree, got {other}"),
-                });
-            }
-        }
-    };
+    let tree_oid = tree_of(repo, oid)?;
 
     // Build index from tree using the high-level API (handles protect_options internally).
     let mut index_file =
@@ -80,6 +76,46 @@ pub fn checkout_tree(repo: &GixRepo, oid: GitOid, workdir: &Path) -> Result<(), 
                 .collect()
         },
     );
+
+    // bn-13aze: a target file (or symlink) where the worktree has a real
+    // directory holding uncommitted content (ignored or untracked files,
+    // empty directories) would make gix `remove_dir_all` that directory.
+    // The target's entry is committed and recoverable from the target commit;
+    // the directory's ignored content exists nowhere else. Keep the
+    // directory: hold its entry back from the checkout, put it back into
+    // the index afterwards (with an empty stat, so the path shows as
+    // changed), and report it.
+    let kept = {
+        let mut held: HashSet<BString> = old_tracked.clone();
+        held.extend(captured.iter().map(|p| {
+            gix::path::to_unix_separators_on_windows(gix::path::into_bstr(p.as_path())).into_owned()
+        }));
+        let dirs = directories_in_the_way(&index_file, workdir, &held);
+        let files = files_in_the_way(&index_file, workdir, &held);
+        (dirs, files)
+    };
+    let (kept, kept_files) = kept;
+    let mut held_back: Vec<(
+        gix::ObjectId,
+        gix::index::entry::Flags,
+        gix::index::entry::Mode,
+        BString,
+    )> = Vec::new();
+    if !kept.is_empty() || !kept_files.is_empty() {
+        let kept_set: HashSet<&BString> = kept.iter().collect();
+        index_file.remove_entries(|_, path, entry| {
+            // bn-13aze: a kept directory's own entry, and every entry under
+            // a kept file (the target's directory there is not written).
+            let hold = kept_set.contains(&path.to_owned())
+                || kept_files.iter().any(|f| {
+                    path.len() > f.len() && path.starts_with(f.as_slice()) && path[f.len()] == b'/'
+                });
+            if hold {
+                held_back.push((entry.id, entry.flags, entry.mode, path.to_owned()));
+            }
+            hold
+        });
+    }
 
     // Get checkout options from the repository configuration.
     let mut opts = repo
@@ -182,6 +218,21 @@ pub fn checkout_tree(repo: &GixRepo, oid: GitOid, workdir: &Path) -> Result<(), 
         }
     }
 
+    // bn-13aze: the kept directories' paths hold the target's entries in
+    // the index; an empty stat makes git compare them against the worktree.
+    if !held_back.is_empty() {
+        for (id, flags, mode, path) in &held_back {
+            index_file.dangerously_push_entry(
+                gix::index::entry::Stat::default(),
+                *id,
+                *flags,
+                *mode,
+                path.as_bstr(),
+            );
+        }
+        index_file.sort_entries();
+    }
+
     // Write the index to disk. gix::worktree::state::checkout updates
     // stat info in the in-memory index but does not persist it.
     {
@@ -199,7 +250,198 @@ pub fn checkout_tree(repo: &GixRepo, oid: GitOid, workdir: &Path) -> Result<(), 
     // `remove_stale_files` and bn-29x0.
     remove_stale_files(workdir, &tree_paths, &old_tracked)?;
 
-    Ok(())
+    let to_paths = |v: &[BString]| -> Vec<std::path::PathBuf> {
+        v.iter()
+            .filter_map(|p| gix::path::try_from_bstr(p.as_bstr()).ok())
+            .map(std::borrow::Cow::into_owned)
+            .collect()
+    };
+    Ok(CheckoutReport {
+        kept_directories: to_paths(&kept),
+        kept_files: to_paths(&kept_files),
+    })
+}
+
+/// The tree of `oid` (a commit or a tree).
+fn tree_of(repo: &GixRepo, oid: GitOid) -> Result<gix::ObjectId, GitError> {
+    let gix_oid = gix::ObjectId::from_bytes_or_panic(oid.as_bytes());
+    // If oid is a commit, resolve to its tree.
+    Ok({
+        let obj = repo
+            .repo
+            .find_object(gix_oid)
+            .map_err(|e| GitError::NotFound {
+                message: format!("object {oid}: {e}"),
+            })?;
+        match obj.kind {
+            gix::object::Kind::Commit => {
+                let commit = obj.into_commit();
+                commit
+                    .tree_id()
+                    .map_err(|e| GitError::BackendError {
+                        message: format!("failed to get tree from commit {oid}: {e}"),
+                    })?
+                    .detach()
+            }
+            gix::object::Kind::Tree => gix_oid,
+            other => {
+                return Err(GitError::BackendError {
+                    message: format!("expected commit or tree, got {other}"),
+                });
+            }
+        }
+    })
+}
+
+/// See [`GixRepo::directories_checkout_would_keep`]. (bn-13aze)
+pub fn directories_checkout_would_keep(
+    repo: &GixRepo,
+    oid: GitOid,
+    workdir: &Path,
+) -> Result<Vec<std::path::PathBuf>, GitError> {
+    let tree_oid = tree_of(repo, oid)?;
+    let index_file = repo
+        .repo
+        .index_from_tree(&tree_oid)
+        .map_err(|e| GitError::BackendError {
+            message: format!("failed to create index from tree {tree_oid}: {e}"),
+        })?;
+    let tracked: HashSet<BString> = repo.repo.open_index().map_or_else(
+        |_| HashSet::new(),
+        |idx| {
+            idx.entries()
+                .iter()
+                .map(|entry| entry.path(&idx).to_owned())
+                .collect()
+        },
+    );
+    let mut kept = directories_in_the_way(&index_file, workdir, &tracked);
+    kept.extend(files_in_the_way(&index_file, workdir, &tracked));
+    Ok(kept
+        .iter()
+        .filter_map(|p| gix::path::try_from_bstr(p.as_bstr()).ok())
+        .map(std::borrow::Cow::into_owned)
+        .collect())
+}
+
+/// The target-tree entries (files, executables, symlinks; never gitlinks)
+/// whose path is a real directory in `workdir` holding content not in
+/// `tracked`: an untracked or ignored file or symlink, or an empty directory
+/// (the directory itself may be empty). Checking such a path out would
+/// delete that content for good. (bn-13aze)
+///
+/// Nothing is followed through a symlink: a path with a symlinked (or
+/// missing) parent is skipped (the checkout never writes through it), a
+/// symlink at the path is not a directory (replacing the link touches
+/// nothing behind it), and a symlink inside the directory counts as content.
+fn directories_in_the_way(
+    index_file: &gix::index::File,
+    workdir: &Path,
+    tracked: &HashSet<BString>,
+) -> Vec<BString> {
+    let mut kept = Vec::new();
+    for entry in index_file.entries() {
+        if entry.mode == gix::index::entry::Mode::COMMIT {
+            continue;
+        }
+        let path = entry.path(index_file);
+        let Ok(rel) = gix::path::try_from_bstr(path) else {
+            continue;
+        };
+        let rel: &Path = rel.as_ref();
+        if rel.as_os_str().is_empty() || has_symlinked_parent(workdir, rel) {
+            continue;
+        }
+        let full = workdir.join(rel);
+        if std::fs::symlink_metadata(&full).is_ok_and(|m| m.is_dir())
+            && holds_uncommitted_content(&full, path, tracked)
+        {
+            kept.push(path.to_owned());
+        }
+    }
+    kept
+}
+
+/// The worktree files and symlinks not in `tracked` (ignored, or untracked
+/// and not captured by the caller) that sit where a target-tree entry needs
+/// a parent DIRECTORY (the target adds `d/x`, the worktree has file `d`).
+/// gix would unlink each one for good; the checkout keeps it instead and
+/// writes none of the target's entries under it. (bn-13aze)
+///
+/// Only a leading component reached through real directories counts; the
+/// first non-directory component is the obstacle.
+fn files_in_the_way(
+    index_file: &gix::index::File,
+    workdir: &Path,
+    tracked: &HashSet<BString>,
+) -> Vec<BString> {
+    let mut kept: std::collections::BTreeSet<BString> = std::collections::BTreeSet::new();
+    for entry in index_file.entries() {
+        let path = entry.path(index_file);
+        let components: Vec<&[u8]> = path.split(|b| *b == b'/').collect();
+        let mut current = workdir.to_path_buf();
+        let mut prefix = BString::default();
+        for component in components.iter().take(components.len().saturating_sub(1)) {
+            if !prefix.is_empty() {
+                prefix.push(b'/');
+            }
+            prefix.extend_from_slice(component);
+            let Ok(name) = gix::path::try_from_byte_slice(component) else {
+                break;
+            };
+            current.push(name);
+            match std::fs::symlink_metadata(&current) {
+                Ok(meta) if meta.is_dir() => {}
+                Ok(_) => {
+                    if !tracked.contains(&prefix) {
+                        kept.insert(prefix.clone());
+                    }
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+    }
+    kept.into_iter().collect()
+}
+
+/// Whether directory `dir` (at repo path `rel`) is empty or holds, at any
+/// depth, an empty directory or a file or symlink not in `tracked`. Fails
+/// safe: anything unreadable counts as content. Symlinks are never followed.
+fn holds_uncommitted_content(
+    dir: &Path,
+    rel: &gix::bstr::BStr,
+    tracked: &HashSet<BString>,
+) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return true;
+    };
+    let mut empty = true;
+    for child in entries {
+        let Ok(child) = child else {
+            return true;
+        };
+        empty = false;
+        let name = child.file_name();
+        let Ok(name) = gix::path::os_str_into_bstr(&name) else {
+            return true;
+        };
+        let mut child_rel = rel.to_owned();
+        child_rel.push(b'/');
+        child_rel.extend_from_slice(name);
+        // `DirEntry::file_type` does not follow symlinks.
+        let Ok(kind) = child.file_type() else {
+            return true;
+        };
+        if kind.is_dir() {
+            if holds_uncommitted_content(&child.path(), child_rel.as_bstr(), tracked) {
+                return true;
+            }
+        } else if !tracked.contains(&child_rel) {
+            return true;
+        }
+    }
+    empty
 }
 
 /// Clear the executable bit of every checked-out regular file whose index
@@ -867,10 +1109,14 @@ fn append_head_reflog(git_dir: &std::path::Path, old_oid: Option<&str>, new_oid:
 /// `advance` (zero-ahead fast-forward). Callers MUST pre-verify that no
 /// committed work would be orphaned (the ancestor-refusal guard sits in
 /// `sync_worktree_to_epoch_inner`; advance uses `committed_ahead_of_epoch`).
-pub fn checkout_detach(repo: &GixRepo, oid: GitOid, workdir: &Path) -> Result<(), GitError> {
-    checkout_tree(repo, oid, workdir)?;
+pub fn checkout_detach(
+    repo: &GixRepo,
+    oid: GitOid,
+    workdir: &Path,
+) -> Result<CheckoutReport, GitError> {
+    let report = checkout_tree_report(repo, oid, workdir)?;
     set_head(repo, oid)?;
-    Ok(())
+    Ok(report)
 }
 
 /// Point HEAD symbolically at `refs/heads/<branch>` and update the worktree.
@@ -889,10 +1135,22 @@ pub fn checkout_to_branch(
     oid: GitOid,
     workdir: &Path,
     branch: &str,
-) -> Result<(), GitError> {
-    checkout_tree(repo, oid, workdir)?;
+) -> Result<CheckoutReport, GitError> {
+    checkout_to_branch_captured(repo, oid, workdir, branch, &[])
+}
+
+/// [`checkout_to_branch`] with [`checkout_tree_report_captured`]'s
+/// `captured` untracked paths. (bn-13aze)
+pub fn checkout_to_branch_captured(
+    repo: &GixRepo,
+    oid: GitOid,
+    workdir: &Path,
+    branch: &str,
+    captured: &[std::path::PathBuf],
+) -> Result<CheckoutReport, GitError> {
+    let report = checkout_tree_report_captured(repo, oid, workdir, captured)?;
     set_head_to_branch(repo, branch)?;
-    Ok(())
+    Ok(report)
 }
 
 /// Point HEAD symbolically at `refs/heads/<branch>` (no worktree update).
@@ -1772,5 +2030,175 @@ mod tests {
              pointer text exactly as checked out — no fabricated content, no crash"
         );
         assert!(maw_lfs::looks_like_pointer(&after));
+    }
+
+    /// Two commits: c1 has tracked dir `d/` (`d/a.txt`), c2 turns `d` into a
+    /// file. The worktree is left at c1. `.gitignore` ignores `.env` and
+    /// `target/`. (bn-13aze)
+    fn setup_dir_to_file() -> (tempfile::TempDir, std::path::PathBuf, String, String) {
+        let (dir, root, _) = crate::test_support::init_test_repo_with_commit();
+        fs::write(root.join(".gitignore"), ".env\ntarget/\n").unwrap();
+        fs::create_dir(root.join("d")).unwrap();
+        fs::write(root.join("d/a.txt"), "a\n").unwrap();
+        let c1 = crate::test_support::commit_all(&root, "c1: d/a.txt");
+        git(&root, &["rm", "-q", "-r", "d"]);
+        fs::write(root.join("d"), "merged file\n").unwrap();
+        let c2 = crate::test_support::commit_all(&root, "c2: d is a file");
+        git(&root, &["checkout", "--quiet", "--force", "--detach", &c1]);
+        (dir, root, c1, c2)
+    }
+
+    /// bn-13aze: a target tree that puts a FILE where the worktree has a
+    /// directory holding ignored content keeps that directory (gix used to
+    /// `remove_dir_all` it, ignored files and all). The merged file is not
+    /// written; the stale tracked file under it is still removed, and the
+    /// index holds the target's entry.
+    #[test]
+    fn checkout_keeps_directory_with_ignored_content_where_target_has_file() {
+        let (_dir, root, _c1, c2) = setup_dir_to_file();
+        fs::write(root.join("d/.env"), "SECRET=1\n").unwrap();
+        fs::create_dir_all(root.join("d/target/debug")).unwrap();
+        fs::write(root.join("d/target/debug/x"), "build\n").unwrap();
+        let repo = GixRepo::open(&root).expect("open");
+        let report = super::checkout_tree_report(&repo, c2.parse().expect("oid"), &root)
+            .expect("checkout c2");
+        assert_eq!(
+            fs::read_to_string(root.join("d/.env")).unwrap(),
+            "SECRET=1\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("d/target/debug/x")).unwrap(),
+            "build\n"
+        );
+        assert!(!root.join("d/a.txt").exists(), "stale tracked file removed");
+        assert_eq!(report.kept_directories, vec![std::path::PathBuf::from("d")]);
+        let ls = git(&root, &["ls-files", "--stage", "d"]);
+        assert!(
+            ls.starts_with("100644 "),
+            "index holds the target's file: {ls}"
+        );
+        super::set_head(&repo, c2.parse().expect("oid")).expect("set head");
+        // `git` trims: " D d", an unstaged deletion (index = target).
+        assert_eq!(git(&root, &["status", "--porcelain"]), "D d");
+    }
+
+    /// bn-13aze item 2: a tracked file the user replaced with an EMPTY
+    /// directory keeps the directory.
+    #[test]
+    fn checkout_keeps_empty_directory_where_target_has_file() {
+        let (_dir, root, _) = crate::test_support::init_test_repo_with_commit();
+        fs::write(root.join("f"), "v1\n").unwrap();
+        let _c1 = crate::test_support::commit_all(&root, "c1: f");
+        fs::write(root.join("f"), "v2\n").unwrap();
+        let c2 = crate::test_support::commit_all(&root, "c2: f v2");
+        git(
+            &root,
+            &["checkout", "--quiet", "--force", "--detach", "HEAD~1"],
+        );
+        fs::remove_file(root.join("f")).unwrap();
+        fs::create_dir(root.join("f")).unwrap();
+        let repo = GixRepo::open(&root).expect("open");
+        let report = super::checkout_tree_report(&repo, c2.parse().expect("oid"), &root)
+            .expect("checkout c2");
+        assert!(
+            root.join("f").is_dir(),
+            "the user's empty directory survives"
+        );
+        assert_eq!(report.kept_directories, vec![std::path::PathBuf::from("f")]);
+    }
+
+    /// bn-13aze: a directory holding only committed (tracked) content is
+    /// still replaced by the target's file, as `git checkout` does.
+    #[test]
+    fn checkout_replaces_directory_of_tracked_files_with_target_file() {
+        let (_dir, root, _c1, c2) = setup_dir_to_file();
+        let repo = GixRepo::open(&root).expect("open");
+        let report = super::checkout_tree_report(&repo, c2.parse().expect("oid"), &root)
+            .expect("checkout c2");
+        assert_eq!(fs::read_to_string(root.join("d")).unwrap(), "merged file\n");
+        assert!(report.kept_directories.is_empty());
+        super::set_head(&repo, c2.parse().expect("oid")).expect("set head");
+        assert_eq!(git(&root, &["status", "--porcelain"]), "");
+    }
+
+    /// bn-13aze (symmetric case): the target adds `d/x` where the worktree
+    /// has an ignored FILE `d` (gix used to remove it). The file is kept,
+    /// nothing under `d/` is written, the index holds `d/x`.
+    #[test]
+    fn checkout_keeps_ignored_file_where_target_has_directory() {
+        let (_dir, root, _) = crate::test_support::init_test_repo_with_commit();
+        fs::write(root.join(".gitignore"), ".env\n").unwrap();
+        let c1 = crate::test_support::commit_all(&root, "c1");
+        fs::create_dir(root.join(".env")).unwrap();
+        fs::write(root.join(".env/x"), "merged x\n").unwrap();
+        git(&root, &["add", "-f", ".env/x"]);
+        git(&root, &["commit", "-q", "-m", "c2: .env/x"]);
+        let c2 = git(&root, &["rev-parse", "HEAD"]);
+        git(&root, &["checkout", "--quiet", "--force", "--detach", &c1]);
+        fs::write(root.join(".env"), "SECRET=1\n").unwrap();
+        let repo = GixRepo::open(&root).expect("open");
+        let report = super::checkout_tree_report(&repo, c2.parse().expect("oid"), &root)
+            .expect("checkout c2");
+        assert_eq!(fs::read_to_string(root.join(".env")).unwrap(), "SECRET=1\n");
+        assert_eq!(report.kept_files, vec![std::path::PathBuf::from(".env")]);
+        assert!(report.kept_directories.is_empty());
+        assert_eq!(git(&root, &["ls-files", "--", ".env/x"]), ".env/x");
+        // An untracked symlink in the way is kept too (never followed).
+        #[cfg(unix)]
+        {
+            git(&root, &["checkout", "--quiet", "--force", "--detach", &c1]);
+            fs::remove_file(root.join(".env")).unwrap();
+            std::os::unix::fs::symlink("elsewhere", root.join(".env")).unwrap();
+            let repo = GixRepo::open(&root).expect("open");
+            let report = super::checkout_tree_report(&repo, c2.parse().expect("oid"), &root)
+                .expect("checkout c2");
+            assert_eq!(report.kept_files, vec![std::path::PathBuf::from(".env")]);
+            assert_eq!(
+                fs::read_link(root.join(".env")).unwrap(),
+                Path::new("elsewhere")
+            );
+        }
+    }
+
+    /// bn-13aze: a TRACKED file the target turns into a directory is
+    /// replaced, as `git checkout` does (its content is committed).
+    #[test]
+    fn checkout_replaces_tracked_file_with_target_directory() {
+        let (_dir, root, _) = crate::test_support::init_test_repo_with_commit();
+        fs::write(root.join("p"), "file\n").unwrap();
+        let c1 = crate::test_support::commit_all(&root, "c1");
+        fs::remove_file(root.join("p")).unwrap();
+        fs::create_dir(root.join("p")).unwrap();
+        fs::write(root.join("p/x"), "x\n").unwrap();
+        let c2 = crate::test_support::commit_all(&root, "c2");
+        git(&root, &["checkout", "--quiet", "--force", "--detach", &c1]);
+        let repo = GixRepo::open(&root).expect("open");
+        let report = super::checkout_tree_report(&repo, c2.parse().expect("oid"), &root)
+            .expect("checkout c2");
+        assert!(report.kept_files.is_empty());
+        assert_eq!(fs::read_to_string(root.join("p/x")).unwrap(), "x\n");
+    }
+
+    /// bn-13aze: a symlink to a directory where the target has a file is a
+    /// link, not the user's directory: the link is replaced, nothing behind
+    /// it is touched or walked.
+    #[cfg(unix)]
+    #[test]
+    fn checkout_replaces_symlink_to_directory_without_following_it() {
+        let (_dir, root, _c1, c2) = setup_dir_to_file();
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(outside.path().join(".env"), "keep\n").unwrap();
+        fs::remove_file(root.join("d/a.txt")).unwrap();
+        fs::remove_dir(root.join("d")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.join("d")).unwrap();
+        let repo = GixRepo::open(&root).expect("open");
+        let report = super::checkout_tree_report(&repo, c2.parse().expect("oid"), &root)
+            .expect("checkout c2");
+        assert!(report.kept_directories.is_empty());
+        assert_eq!(fs::read_to_string(root.join("d")).unwrap(), "merged file\n");
+        assert_eq!(
+            fs::read_to_string(outside.path().join(".env")).unwrap(),
+            "keep\n"
+        );
     }
 }

@@ -2515,11 +2515,29 @@ fn run_structured_impl(
                 }
             }
             Err(e) => {
+                // bn-13aze: never `git checkout <epoch> -- <region>`: it
+                // deletes whatever is in the way, ignored content included.
+                // The printed command refuses while anything is there.
+                let abs = ws_path.join(region);
+                let ws_epoch = maw_core::refs::workspace_epoch_ref(workspace);
+                let source = if matches!(maw_core::refs::read_ref(root, &ws_epoch), Ok(Some(_))) {
+                    ws_epoch
+                } else {
+                    "refs/manifold/epoch/current".to_owned()
+                };
+                let quote = |p: &Path| {
+                    let v = p.display().to_string();
+                    format!("'{}'", v.replace('\'', "'\\''"))
+                };
                 eprintln!(
                     "WARNING: failed to restore epoch side of D/F clash at '{}': {e}\n  \
-                     Restore manually: maw exec {workspace} -- git checkout <epoch> -- {}",
+                     Restore manually (move whatever is at that path aside first):\n    \
+                     test ! -e {abs} && test ! -L {abs} && git -C {ws} restore \
+                     --source={source} --worktree -- {rel}",
                     region.display(),
-                    region.display()
+                    abs = quote(&abs),
+                    ws = quote(ws_path),
+                    rel = quote(region),
                 );
             }
         }

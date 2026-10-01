@@ -697,6 +697,10 @@ impl InProcDriver {
         bystander.plant(ROOT_PLANT, &root)?;
         if let Some(t) = &trunk {
             bystander.plant(DEFAULT_WS, &t.ws_path)?;
+            // bn-13aze: ignored content inside the default worktree's
+            // directories, which a merge may turn into files.
+            bystander.enable_nested(DEFAULT_WS);
+            bystander.plant_nested()?;
         }
         Ok(Self {
             repo,
@@ -723,6 +727,8 @@ impl InProcDriver {
             let root = d.repo.path().to_path_buf();
             let t = Self::init_trunk(&root, updater)?;
             d.bystander.plant(DEFAULT_WS, &t.ws_path)?;
+            d.bystander.enable_nested(DEFAULT_WS);
+            d.bystander.plant_nested()?;
             d.trunk = Some(t);
         }
         Ok(d)
@@ -1185,6 +1191,11 @@ impl InProcDriver {
                 Some(t) => {
                     t.write(files)?;
                     self.stats.trunk_writes += 1;
+                    // bn-13aze: the harness's own edit replaced whatever was
+                    // at each path, nested plants included.
+                    for f in files {
+                        self.bystander.forget_nested_under(DEFAULT_WS, &f.path);
+                    }
                     Ok(())
                 }
                 None => Ok(()),
@@ -2001,10 +2012,16 @@ impl InProcDriver {
         if let Some(c) = self.step_into.take() {
             return Some(StepVerdict::Bystander(c));
         }
-        self.bystander
-            .check()
-            .first()
-            .map(|v| StepVerdict::Bystander(BystanderClass::from_violation(v)))
+        if let Some(v) = self.bystander.check().first() {
+            return Some(StepVerdict::Bystander(BystanderClass::from_violation(v)));
+        }
+        // bn-13aze: plant the directories this step created, for the next.
+        self.bystander.plant_nested().err().map(|e| {
+            StepVerdict::HarnessError(HarnessErrorClass::new(
+                "bystander_plant_nested",
+                e.to_string(),
+            ))
+        })
     }
 
     /// Run the dirty-trunk oracles on the post-step state (bn-1h9ue).

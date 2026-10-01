@@ -6,8 +6,8 @@ use crate::diff_impl::NameStatusPairs;
 use crate::error::GitError;
 use crate::repo::GitRepo;
 use crate::types::{
-    CommitInfo, DiffEntry, EntryMode, GitOid, IndexEntry, RefEdit, RefName, StatusEntry, TreeEdit,
-    TreeEntry, WorktreeInfo,
+    CheckoutReport, CommitInfo, DiffEntry, EntryMode, GitOid, IndexEntry, RefEdit, RefName,
+    StatusEntry, TreeEdit, TreeEntry, WorktreeInfo,
 };
 
 /// A [`GitRepo`] implementation backed by [gix](https://github.com/GitoxideLabs/gitoxide).
@@ -368,6 +368,14 @@ impl GitRepo for GixRepo {
         crate::checkout_impl::checkout_tree(self, oid, workdir)
     }
 
+    fn checkout_tree_report(
+        &self,
+        oid: GitOid,
+        workdir: &Path,
+    ) -> Result<CheckoutReport, GitError> {
+        crate::checkout_impl::checkout_tree_report(self, oid, workdir)
+    }
+
     // === Status ===
     fn is_dirty(&self) -> Result<bool, GitError> {
         crate::status_impl::is_dirty(self)
@@ -532,8 +540,38 @@ impl GixRepo {
     /// # Errors
     /// Returns a `GitError` if either step fails. If `checkout_tree` fails,
     /// `set_head` is NOT called — HEAD and worktree are left unchanged.
-    pub fn checkout_detach(&self, oid: GitOid, workdir: &Path) -> Result<(), GitError> {
+    ///
+    /// The report names the directories kept in place (bn-13aze): see
+    /// [`CheckoutReport::kept_directories`].
+    pub fn checkout_detach(&self, oid: GitOid, workdir: &Path) -> Result<CheckoutReport, GitError> {
         crate::checkout_impl::checkout_detach(self, oid, workdir)
+    }
+
+    /// [`GitRepo::checkout_tree`], returning the directories it kept in
+    /// place instead of replacing them with the target's file (bn-13aze).
+    ///
+    /// # Errors
+    /// Returns a `GitError` if the checkout fails.
+    pub fn checkout_tree_report(
+        &self,
+        oid: GitOid,
+        workdir: &Path,
+    ) -> Result<CheckoutReport, GitError> {
+        crate::checkout_impl::checkout_tree_report(self, oid, workdir)
+    }
+
+    /// The directories a checkout of `oid` into `workdir` would keep in
+    /// place right now (see [`CheckoutReport::kept_directories`]), measured
+    /// against the current index. Changes nothing. (bn-13aze)
+    ///
+    /// # Errors
+    /// Returns a `GitError` if `oid`'s tree cannot be read.
+    pub fn directories_checkout_would_keep(
+        &self,
+        oid: GitOid,
+        workdir: &Path,
+    ) -> Result<Vec<std::path::PathBuf>, GitError> {
+        crate::checkout_impl::directories_checkout_would_keep(self, oid, workdir)
     }
 
     /// Move detached HEAD to `oid` **without touching the working tree**.
@@ -583,8 +621,25 @@ impl GixRepo {
         oid: GitOid,
         workdir: &Path,
         branch: &str,
-    ) -> Result<(), GitError> {
+    ) -> Result<CheckoutReport, GitError> {
         crate::checkout_impl::checkout_to_branch(self, oid, workdir, branch)
+    }
+
+    /// [`Self::checkout_to_branch`], where the untracked files at
+    /// `captured` (worktree-relative) are already pinned by the caller, so
+    /// they alone do not keep a directory in the target's way: only ignored
+    /// content, other untracked files and empty directories do (bn-13aze).
+    ///
+    /// # Errors
+    /// Returns a `GitError` if either step fails.
+    pub fn checkout_to_branch_captured(
+        &self,
+        oid: GitOid,
+        workdir: &Path,
+        branch: &str,
+        captured: &[std::path::PathBuf],
+    ) -> Result<CheckoutReport, GitError> {
+        crate::checkout_impl::checkout_to_branch_captured(self, oid, workdir, branch, captured)
     }
 
     /// Force-checkout: materialize `oid`'s tree, clobbering tracked
@@ -598,10 +653,13 @@ impl GixRepo {
     ///
     /// # Errors
     /// Returns a `GitError` if either `checkout_tree` or `set_head` fails.
-    pub fn checkout_force(&self, oid: GitOid, workdir: &Path) -> Result<(), GitError> {
+    ///
+    /// A directory holding ignored or untracked content where the target has
+    /// a file is still kept (bn-13aze); the report names it.
+    pub fn checkout_force(&self, oid: GitOid, workdir: &Path) -> Result<CheckoutReport, GitError> {
         // checkout_tree uses overwrite_existing = true, matching --force semantics.
-        crate::checkout_impl::checkout_tree(self, oid, workdir)?;
+        let report = crate::checkout_impl::checkout_tree_report(self, oid, workdir)?;
         crate::checkout_impl::set_head(self, oid)?;
-        Ok(())
+        Ok(report)
     }
 }

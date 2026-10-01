@@ -66,6 +66,6 @@ pub use diff_impl::NameStatusPairs;
 pub use error::GitError;
 pub use repo::GitRepo;
 pub use types::{
-    ChangeType, CommitInfo, DiffEntry, EntryMode, FileStatus, GitOid, IndexEntry, OidParseError,
-    RefEdit, RefName, RefNameError, StatusEntry, TreeEdit, TreeEntry, WorktreeInfo,
+    ChangeType, CheckoutReport, CommitInfo, DiffEntry, EntryMode, FileStatus, GitOid, IndexEntry,
+    OidParseError, RefEdit, RefName, RefNameError, StatusEntry, TreeEdit, TreeEntry, WorktreeInfo,
 };

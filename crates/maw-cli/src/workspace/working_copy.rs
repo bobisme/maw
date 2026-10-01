@@ -683,18 +683,49 @@ pub(super) fn clean_snapshotted_working_copy(ws_path: &Path, snapshot: &Snapshot
     // Without this, `git checkout <branch>` would fail if the branch has
     // moved and there are conflicting modifications, and `git stash apply`
     // would fail if untracked files captured in the stash still exist.
-    let reset_output = Command::new("git")
-        .args(["reset", "--hard", "HEAD"])
-        .current_dir(ws_path)
-        .output()
-        .context("failed to run git reset --hard HEAD during snapshot")?;
-    if !reset_output.status.success() {
-        let stderr = String::from_utf8_lossy(&reset_output.stderr);
-        bail!(
-            "git reset --hard HEAD failed during snapshot (snapshot preserved at {}): {}",
-            ref_name,
-            stderr.trim()
+    //
+    // bn-13aze: `git reset --hard` puts a committed file back over a
+    // directory the user made in its place by deleting that directory and
+    // everything in it: ignored files and empty directories, which no
+    // snapshot holds. When there is such a directory, reset with maw's own
+    // checkout instead (same result: HEAD's tree, the index reset to it, the
+    // staged-only paths removed), which keeps it.
+    let kept = maw_git::GixRepo::open(ws_path)
+        .ok()
+        .and_then(|repo| {
+            let head = repo.rev_parse("HEAD").ok()?;
+            repo.directories_checkout_would_keep(head, ws_path).ok()
+        })
+        .unwrap_or_default();
+    if kept.is_empty() {
+        let reset_output = Command::new("git")
+            .args(["reset", "--hard", "HEAD"])
+            .current_dir(ws_path)
+            .output()
+            .context("failed to run git reset --hard HEAD during snapshot")?;
+        if !reset_output.status.success() {
+            let stderr = String::from_utf8_lossy(&reset_output.stderr);
+            bail!(
+                "git reset --hard HEAD failed during snapshot (snapshot preserved at {}): {}",
+                ref_name,
+                stderr.trim()
+            );
+        }
+    } else {
+        tracing::info!(
+            kept = ?kept,
+            "snapshot clean: keeping directories that hold uncaptured content"
         );
+        let repo = maw_git::GixRepo::open(ws_path)
+            .map_err(|e| anyhow::anyhow!("failed to open repo at {}: {e}", ws_path.display()))?;
+        let head = repo
+            .rev_parse("HEAD")
+            .map_err(|e| anyhow::anyhow!("failed to resolve HEAD: {e}"))?;
+        repo.checkout_tree_report(head, ws_path).map_err(|e| {
+            anyhow::anyhow!(
+                "resetting the worktree to HEAD failed during snapshot (snapshot preserved at {ref_name}): {e}"
+            )
+        })?;
     }
     // Remove the untracked files captured in the stash, and nothing else.
     //
@@ -814,7 +845,14 @@ fn has_non_dir_parent(root: &Path, rel: &Path) -> bool {
 /// The working tree MUST be clean before calling this function — either
 /// because there were no changes, or because [`snapshot_working_copy()`]
 /// already captured and cleaned the dirty state.
-pub fn checkout_to(ws_path: &Path, target: &str, branch_name: Option<&str>) -> Result<()> {
+///
+/// Returns the directories the checkout kept in place instead of replacing
+/// them with the target's file (bn-13aze).
+pub fn checkout_to(
+    ws_path: &Path,
+    target: &str,
+    branch_name: Option<&str>,
+) -> Result<maw_git::CheckoutReport> {
     let repo = maw_git::GixRepo::open(ws_path)
         .with_context(|| format!("failed to open repo at {}", ws_path.display()))?;
     let oid = repo
@@ -1794,6 +1832,7 @@ fn split_directory_collisions(
         };
         if tree_path_shape(&repo, theirs_oid, &rel)? == PathShape::Entry
             && collision_region_changed(&repo, base_oid, ours_oid, &rel)?
+            && !merged_obstacle_kept_as_directory(&repo, ws_path, ours_oid, &rel)?
         {
             colliding.push(path);
         }
@@ -1847,6 +1886,36 @@ fn split_directory_collisions(
 
     let filtered = snapshot_without_paths(&repo, snapshot, theirs_oid, &dropped)?;
     Ok((conflicts, filtered))
+}
+
+/// bn-13aze: whether the merged file (or symlink) that blocks `rel` in
+/// `ours` is not on disk because the checkout kept the user's directory
+/// there (it held ignored or untracked content). Then nothing is in the way:
+/// the user's entry under that directory replays into it, and the kept
+/// directory itself is reported by the caller of the checkout.
+fn merged_obstacle_kept_as_directory(
+    repo: &maw_git::GixRepo,
+    ws_path: &Path,
+    ours: maw_git::GitOid,
+    rel: &str,
+) -> Result<bool> {
+    let PathShape::Blocked { depth, .. } = tree_path_shape(repo, ours, rel)? else {
+        return Ok(false);
+    };
+    let obstacle: PathBuf = rel
+        .split('/')
+        .filter(|c| !c.is_empty())
+        .take(depth)
+        .collect();
+    let mut current = ws_path.to_path_buf();
+    for component in obstacle.components() {
+        current.push(component);
+        match current.symlink_metadata() {
+            Ok(meta) if meta.is_dir() => {}
+            _ => return Ok(false),
+        }
+    }
+    Ok(true)
 }
 
 /// Whether the merged tree `ours` is in the way of an entry at `rel` (a
@@ -2815,6 +2884,7 @@ fn git_checkout_force(ws_path: &Path, target: &str) -> Result<()> {
         .rev_parse(target)
         .with_context(|| format!("failed to resolve '{target}' for force-checkout"))?;
     repo.checkout_force(oid, ws_path)
+        .map(|_| ())
         .with_context(|| format!("force-checkout to '{target}' failed"))
 }
 

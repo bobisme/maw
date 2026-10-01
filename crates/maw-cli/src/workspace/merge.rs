@@ -4778,6 +4778,19 @@ fn sync_ff_paths_in_worktree(
         // remove the child before it can remove the now-empty directory and
         // write the file. The opposite transition requires deleting the old
         // `shape` file before creating `shape/new.txt` below it.
+        // bn-13aze: a directory holding ignored or untracked content (or an
+        // empty one) where the target has a file, or an ignored or untracked
+        // file where the target needs a directory, is kept: the target's
+        // entries at and under it are not written (they are committed in
+        // the target), and the conflict is reported below.
+        let kept_all = ws_repo
+            .directories_checkout_would_keep(target_git, ws_path)
+            .unwrap_or_default();
+        let at_or_under = |rel: &Path, k: &Path| rel == k || rel.starts_with(k);
+        let kept: Vec<PathBuf> = kept_all
+            .into_iter()
+            .filter(|k| to_apply.iter().any(|rel| at_or_under(rel, k)))
+            .collect();
         let mut deletions = Vec::new();
         let mut upserts = Vec::new();
         for rel in to_apply {
@@ -4785,6 +4798,9 @@ fn sync_ff_paths_in_worktree(
                 matches!(ws_repo.read_blob_at_path(target_git, rel_str), Ok(Some(_)))
             });
             if target_is_blob {
+                if kept.iter().any(|k| at_or_under(&rel, k)) {
+                    continue;
+                }
                 upserts.push(rel);
             } else {
                 deletions.push(rel);
@@ -4812,6 +4828,14 @@ fn sync_ff_paths_in_worktree(
                 rel,
             );
         }
+        report_kept_paths(
+            ws_path,
+            ws_name,
+            "absorbed epoch",
+            &kept,
+            Some(&expected_head.to_string()),
+            oid,
+        );
     }
 
     // Move HEAD to the new epoch without touching the working tree (so
@@ -5160,9 +5184,25 @@ fn sync_target_worktree_to_epoch(
             return;
         }
     };
+    // bn-13aze: keep (never replace) a directory holding ignored or
+    // untracked content (or an empty one) where the target has a file, and
+    // an ignored or untracked file where the target needs a directory; the
+    // target's entries there are committed and reported below.
+    let kept: Vec<PathBuf> = ws_repo
+        .directories_checkout_would_keep(target_git, target_ws_path)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|k| {
+            diff.iter()
+                .any(|e| Path::new(&e.path) == k.as_path() || Path::new(&e.path).starts_with(k))
+        })
+        .collect();
     for entry in diff {
         let rel = std::path::PathBuf::from(&entry.path);
         let full = target_ws_path.join(&rel);
+        if kept.iter().any(|k| rel == *k || rel.starts_with(k)) {
+            continue;
+        }
         // Mode-faithful materialization (symlink / exec bit), matching the
         // `git reset --keep <oid>` this replaced; a plain write corrupts
         // symlinks and drops the executable bit (see `ff_materialize_blob`).
@@ -5267,6 +5307,14 @@ fn sync_target_worktree_to_epoch(
     if let Ok(repo_post) = maw_git::GixRepo::open(target_ws_path) {
         let _ = repo_post.unstage_all();
     }
+    report_kept_paths(
+        target_ws_path,
+        target_workspace_name,
+        "absorbed epoch",
+        &kept,
+        head_oid.map(|h| h.to_string()).as_deref(),
+        oid,
+    );
 }
 
 /// Diagnostic classification of a post-PREPARE branch divergence.
@@ -7599,7 +7647,9 @@ pub fn update_default_workspace(
             checkout_intent::write(repo_root, ws_name, &intent)
                 .context("cannot record target checkout intent; keep the merge journal and retry maw ws merge --recover")?;
             eprintln!("  Falling back to force checkout (replaying trunk edits from memory)...");
-            force_checkout_fallback(default_ws_path, ws_name, branch, text_mode);
+            // The step-2 checkout below runs again and reports what it kept.
+            let captured: Vec<PathBuf> = pre_merge_dirty.iter().map(|(p, _)| p.clone()).collect();
+            let _ = force_checkout_fallback(default_ws_path, ws_name, branch, text_mode, &captured);
             // FP: crash inside the snapshot-failed fallback, after its force
             // checkout and before the replay of the pin (bn-1eg2u). The tree
             // is the merged tree; the user's edits exist only in the pin.
@@ -7649,17 +7699,39 @@ pub fn update_default_workspace(
     }
 
     // Step 2: CHECKOUT — switch to the branch (tree is clean after snapshot).
-    if let Err(e) = checkout_to(default_ws_path, branch, Some(branch)) {
-        // Checkout failed — fall back to force checkout.
-        // This can happen when the merge introduces files that exist as
-        // untracked in the (now-cleaned) working tree. `git checkout`
-        // refuses to overwrite them, but they were already captured in the
-        // snapshot. Force checkout gets us to the right tree; the snapshot
-        // replay below will restore the user's versions and surface
-        // conflicts. (bn-2fk0)
-        tracing::warn!("checkout_to failed, using force checkout: {e:#}");
-        force_checkout_fallback(default_ws_path, ws_name, branch, text_mode);
-    }
+    // bn-13aze: the directories it keeps in place (ignored or untracked
+    // content where the merged tree has a file) are reported below.
+    let kept_directories = match checkout_to(default_ws_path, branch, Some(branch)) {
+        Ok(report) => report.kept(),
+        Err(e) => {
+            // Checkout failed — fall back to force checkout.
+            // This can happen when the merge introduces files that exist as
+            // untracked in the (now-cleaned) working tree. `git checkout`
+            // refuses to overwrite them, but they were already captured in the
+            // snapshot. Force checkout gets us to the right tree; the snapshot
+            // replay below will restore the user's versions and surface
+            // conflicts. (bn-2fk0)
+            tracing::warn!("checkout_to failed, using force checkout: {e:#}");
+            // The snapshot (or the in-memory pin) holds every untracked path.
+            let captured: Vec<PathBuf> = pre_merge_dirty.iter().map(|(p, _)| p.clone()).collect();
+            force_checkout_fallback(default_ws_path, ws_name, branch, text_mode, &captured)
+        }
+    };
+    let source_label = if source_workspace_names.len() == 1 {
+        source_workspace_names[0].clone()
+    } else {
+        source_workspace_names.join(", ")
+    };
+    let report_kept = || {
+        report_kept_paths(
+            default_ws_path,
+            ws_name,
+            &source_label,
+            &kept_directories,
+            Some(&anchor_epoch),
+            epoch_after,
+        );
+    };
 
     // LFS post-checkout pass: `checkout_to` now uses the native `checkout_tree`
     // (bn-8flz — no more git checkout CLI). Run our native smudge post-pass to
@@ -7677,6 +7749,7 @@ pub fn update_default_workspace(
     // Step 3: REPLAY — if there was a snapshot, replay it.
     let Some(snapshot) = snapshot else {
         // Clean workspace — checkout was enough.
+        report_kept();
         if let Some(pin) = &residual_pin {
             report_resume_residual(default_ws_path, ws_name, pin, &anchor_epoch, epoch_after);
         }
@@ -7720,11 +7793,6 @@ pub fn update_default_workspace(
             // The merge succeeded and the epoch advanced. These conflicts
             // are between the merge result and uncommitted local edits that
             // were in the target workspace before the merge.
-            let source_label = if source_workspace_names.len() == 1 {
-                source_workspace_names[0].clone()
-            } else {
-                source_workspace_names.join(", ")
-            };
             // bn-2ygs0: symlink/type conflicts have no markers — report them
             // separately, with the exact command that restores the user's side.
             let (type_conflicts, marker_conflicts): (Vec<_>, Vec<_>) =
@@ -7866,6 +7934,8 @@ pub fn update_default_workspace(
         durable_recovery_ref.as_deref(),
     );
 
+    report_kept();
+
     if let Some(pin) = &residual_pin {
         report_resume_residual(default_ws_path, ws_name, pin, &anchor_epoch, epoch_after);
     }
@@ -7929,6 +7999,15 @@ fn resume_interrupted_checkout(
     eprintln!("  resuming an interrupted update of '{ws_name}' (its pre-merge edits: {source})");
 
     let (residual_dirty, residual_incomplete) = capture_pre_merge_dirty(ws_path);
+    // bn-13aze: what the interrupted checkout kept in place (HEAD is the
+    // merged commit here); their "deletion" is not an edit made since.
+    let kept_now: Vec<PathBuf> = maw_git::GixRepo::open(ws_path)
+        .ok()
+        .and_then(|repo| {
+            let head = repo.rev_parse(epoch_after).ok()?;
+            repo.directories_checkout_would_keep(head, ws_path).ok()
+        })
+        .unwrap_or_default();
     let mut residual_pin: Option<ResidualPin> = None;
     // FP_UPDATE_DEFAULT_BEFORE_SNAPSHOT (bn-1dlkd): `error` drives the
     // resume's snapshot-failed branch, as it does the live update's.
@@ -7942,7 +8021,8 @@ fn resume_interrupted_checkout(
                     || intent
                         .snapshot
                         .as_deref()
-                        .is_some_and(|snap| tree_of(ws_path, snap) == residual_tree));
+                        .is_some_and(|snap| tree_of(ws_path, snap) == residual_tree)
+                    || only_kept_deletions(ws_path, epoch_after, &residual.oid, &kept_now));
             if !expected {
                 let pin = pin_recovery_ref_from_oid(repo_root, ws_name, &residual.oid)
                     .context("cannot pin edits made since the interrupted checkout; retry maw ws merge --recover")?;
@@ -7997,7 +8077,9 @@ fn resume_interrupted_checkout(
                         ref_name: pin,
                     });
             }
-            force_checkout_fallback(ws_path, ws_name, branch, text_mode);
+            // The caller's checkout runs again and reports what it kept.
+            let captured: Vec<PathBuf> = residual_dirty.iter().map(|(p, _)| p.clone()).collect();
+            let _ = force_checkout_fallback(ws_path, ws_name, branch, text_mode, &captured);
         }
     }
 
@@ -8013,6 +8095,52 @@ fn resume_interrupted_checkout(
         tracing::warn!("failed to clean up snapshot ref: {e}");
     }
     Ok((snapshot, intent.recovery_ref.clone(), residual_pin))
+}
+
+/// bn-13aze: whether `residual` (a snapshot on `head`) differs from `head`
+/// ONLY by deleting the entries the interrupted checkout kept a directory or
+/// file in place of (`kept`): a kept directory reads as the deletion of the
+/// merged file, a kept file as the deletion of the merged entries under it.
+/// Any other change (an addition, an edit) makes it `false`.
+fn only_kept_deletions(ws_path: &Path, head: &str, residual: &str, kept: &[PathBuf]) -> bool {
+    if kept.is_empty() {
+        return false;
+    }
+    let Ok(out) = std::process::Command::new("git")
+        .current_dir(ws_path)
+        .args([
+            "diff-tree",
+            "-r",
+            "-z",
+            "--no-renames",
+            "--name-status",
+            head,
+            residual,
+        ])
+        .output()
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let fields: Vec<&[u8]> = out
+        .stdout
+        .split(|b| *b == 0)
+        .filter(|f| !f.is_empty())
+        .collect();
+    if fields.is_empty() || !fields.len().is_multiple_of(2) {
+        return false;
+    }
+    fields.chunks(2).all(|pair| {
+        let Ok(path) = std::str::from_utf8(pair[1]) else {
+            return false;
+        };
+        pair[0] == b"D"
+            && kept
+                .iter()
+                .any(|k| Path::new(path) == k.as_path() || Path::new(path).starts_with(k))
+    })
 }
 
 /// Point `ws_name`'s ephemeral snapshot ref at `oid` (kept on a conflicted
@@ -8175,7 +8303,7 @@ fn report_resume_residual(
 /// as printed. `snapshot_oid` is a commit whose first parent is the anchor
 /// and whose tree is the anchor plus the user's edits; `recovery_ref`, when
 /// set, pins the same tree.
-fn report_unreplayed_snapshot(
+pub fn report_unreplayed_snapshot(
     ws_path: &Path,
     ws_name: &str,
     snapshot_oid: &str,
@@ -8415,41 +8543,180 @@ fn directory_conflict_group_root(
     root
 }
 
+/// bn-13aze: report the paths a checkout kept in place instead of the
+/// merged entry, because they held content that exists nowhere else, while
+/// the merged entry is committed in `target`:
+///
+/// - a directory where the merged tree has a file or symlink (it held
+///   ignored or uncaptured untracked content, or was empty);
+/// - a file or symlink (ignored, or untracked and not captured) where the
+///   merged tree has a directory.
+///
+/// Each is a `directory_change` conflict: the user's entry is on disk, the
+/// merged one is not. The printed commands work as written: one shows the
+/// merged entry, one puts it in place and refuses (changing nothing) while
+/// the user's entry is still there.
+///
+/// With `base`, a path whose entry the merge did not change (`base` and
+/// `target` agree) is the user's own uncommitted change, kept like any
+/// other, and not reported.
+pub fn report_kept_paths(
+    ws_path: &Path,
+    ws_name: &str,
+    source_label: &str,
+    kept: &[PathBuf],
+    base: Option<&str>,
+    target: &str,
+) -> Vec<PathBuf> {
+    if kept.is_empty() {
+        return Vec::new();
+    }
+    let Ok(repo) = maw_git::GixRepo::open(ws_path) else {
+        return Vec::new();
+    };
+    let Ok(target_oid) = repo.rev_parse(target) else {
+        return Vec::new();
+    };
+    let base_oid = base.and_then(|b| repo.rev_parse(b).ok());
+    let mut reported: Vec<(PathBuf, Option<maw_git::EntryMode>)> = Vec::new();
+    for path in kept {
+        let Some(rel) = path.to_str().map(|p| p.replace('\\', "/")) else {
+            reported.push((path.clone(), None));
+            continue;
+        };
+        let merged = repo.find_entry_at_path(target_oid, &rel).ok().flatten();
+        if let Some(base_oid) = base_oid
+            && repo.find_entry_at_path(base_oid, &rel).ok().flatten() == merged
+        {
+            continue;
+        }
+        reported.push((path.clone(), merged.map(|(mode, _)| mode)));
+    }
+    if reported.is_empty() {
+        return Vec::new();
+    }
+    let ws_quoted = shell_quote_path(ws_path);
+    eprintln!();
+    eprintln!(
+        "  WARNING: {} path(s) in '{ws_name}' have a directory_change conflict: the merged \
+         version is a file where you have a directory, or a directory where you have a file, \
+         and yours holds ignored or untracked content (or is empty) that exists nowhere else.",
+        reported.len()
+    );
+    eprintln!("  Your version was kept; the merged one was NOT written. Nothing is lost:");
+    eprintln!("  the merged version is committed in {target_oid}.");
+    eprintln!();
+    for (path, mode) in &reported {
+        let quoted = shell_quote_path(path);
+        let abs = shell_quote_path(&ws_path.join(path));
+        let spec = shell_quote_path(Path::new(&format!("{target_oid}:{}", path.display())));
+        let disk = match std::fs::symlink_metadata(ws_path.join(path)) {
+            Ok(m) if m.file_type().is_symlink() => "symlink",
+            Ok(m) if m.is_dir() => "directory",
+            Ok(_) => "file",
+            Err(_) => "absent",
+        };
+        let restore =
+            format!("git -C {ws_quoted} restore --source={target_oid} --worktree -- {quoted}");
+        eprintln!("    {}", path.display());
+        if *mode == Some(maw_git::EntryMode::Tree) {
+            eprintln!("      merged ({source_label}): directory");
+            eprintln!("      yours (on disk now): {disk}");
+            eprintln!(
+                "      list the merged files: git -C {ws_quoted} ls-tree -r --name-only {target_oid} -- {quoted}"
+            );
+            eprintln!(
+                "      take the merged version (move yours aside first): mkdir -- {abs} && {restore}"
+            );
+        } else {
+            let kind = match mode {
+                Some(maw_git::EntryMode::Link) => "symlink",
+                Some(maw_git::EntryMode::BlobExecutable) => "executable file",
+                _ => "file",
+            };
+            eprintln!("      merged ({source_label}): {kind}");
+            eprintln!("      yours (on disk now): {disk}");
+            eprintln!("      print the merged {kind}: git -C {ws_quoted} show {spec}");
+            eprintln!(
+                "      take the merged version (move yours aside first): test ! -e {abs} && test ! -L {abs} && {restore}"
+            );
+        }
+    }
+    eprintln!();
+    eprintln!("  The take command refuses, changing nothing, while your version is in the way.");
+    reported.into_iter().map(|(p, _)| p).collect()
+}
+
+/// Printed under every [`safe_switch_command`]: git still removes an EMPTY
+/// directory in the way (bn-13aze).
+pub const SAFE_SWITCH_NOTE: &str = "(git refuses to overwrite untracked or ignored files in the way; it \
+     still removes an EMPTY directory there, so move one you want to keep aside first)";
+
+/// bn-13aze: the manual "check this workspace out at `target`" command maw
+/// prints when its own checkout failed. `git checkout <x>` (and `git switch`)
+/// silently overwrite IGNORED files in the way by default, so a directory
+/// maw kept for its ignored content (or an ignored file it kept) would be
+/// destroyed; `--no-overwrite-ignore` makes git refuse instead, and git
+/// refuses untracked files in the way and local changes it would lose anyway.
+pub fn safe_switch_command(ws_path: &Path, target: &str, detach: bool) -> String {
+    let detach = if detach { "--detach " } else { "" };
+    format!(
+        "git -C {} switch {detach}--no-overwrite-ignore {}",
+        shell_quote_path(ws_path),
+        shell_quote_path(Path::new(target))
+    )
+}
+
 /// Last-resort force checkout when snapshot/replay fails.
 ///
 /// This is the nuclear option — it destroys any uncommitted changes.
 /// Only used when the snapshot-based path itself has errored.
-fn force_checkout_fallback(ws_path: &Path, ws_name: &str, branch: &str, text_mode: bool) {
+///
+/// `captured`: the untracked paths the caller pinned (bn-13aze): a directory
+/// in the merged tree's way that holds only those (and committed files) is
+/// replaced; one holding ignored content or other untracked files, or an
+/// empty directory, is kept and returned.
+fn force_checkout_fallback(
+    ws_path: &Path,
+    ws_name: &str,
+    branch: &str,
+    text_mode: bool,
+    captured: &[PathBuf],
+) -> Vec<PathBuf> {
     // Native: checkout_to_branch = checkout_tree + set_head_to_branch (atomic,
     // with reflog). Previously used checkout_tree + raw HEAD file write; now
     // uses the unified primitive so HEAD is written atomically with a reflog
     // entry. (bn-8flz)
-    let try_fallback = || -> Result<()> {
+    let try_fallback = || -> Result<Vec<PathBuf>> {
         let repo = maw_git::GixRepo::open(ws_path)
             .with_context(|| format!("failed to open workspace repo at {}", ws_path.display()))?;
         let commit = repo
             .rev_parse(branch)
             .with_context(|| format!("rev-parse '{branch}' failed"))?;
-        repo.checkout_to_branch(commit, ws_path, branch)
+        let report = repo
+            .checkout_to_branch_captured(commit, ws_path, branch, captured)
             .with_context(|| format!("checkout_to_branch '{branch}' failed"))?;
-        Ok(())
+        Ok(report.kept())
     };
 
     match try_fallback() {
-        Ok(()) => {
+        Ok(kept) => {
             if text_mode {
                 println!("  Workspace '{ws_name}' updated via force checkout fallback.");
             }
+            kept
         }
         Err(e) => {
             eprintln!(
                 "  WARNING: Fallback checkout also failed: {e:#}\n  \
                  The merge COMMIT succeeded (refs are updated), but workspace '{}' \
                  working copy could not be checked out.\n  \
-                 To fix: git -C {} checkout {branch}",
+                 To fix: {}\n  \
+                 {SAFE_SWITCH_NOTE}",
                 ws_name,
-                ws_path.display(),
+                safe_switch_command(ws_path, branch, false),
             );
+            Vec::new()
         }
     }
 }
@@ -9471,6 +9738,77 @@ mod tests {
 
     fn ws_id(name: &str) -> WorkspaceId {
         WorkspaceId::new(name).expect("operation should succeed")
+    }
+
+    // -----------------------------------------------------------------------
+    // bn-13aze: the manual checkout hints never destroy kept content
+    // -----------------------------------------------------------------------
+
+    fn git_ok(dir: &std::path::Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .expect("git");
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    /// Run the printed `safe_switch_command` as printed (through `sh`), with
+    /// a directory of ignored content where the target has a file and an
+    /// ignored file where the target has a directory. It must refuse and
+    /// leave both; once they are moved aside it checks the target out.
+    #[test]
+    fn safe_switch_command_refuses_over_kept_content_and_works_once_clear() {
+        for detach in [true, false] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let root = dir.path();
+            git_ok(root, &["init", "-q", "-b", "main"]);
+            git_ok(root, &["config", "user.email", "t@e.com"]);
+            git_ok(root, &["config", "user.name", "T"]);
+            std::fs::write(root.join(".gitignore"), ".env\nlog\n").unwrap();
+            std::fs::create_dir(root.join("d")).unwrap();
+            std::fs::write(root.join("d/a"), "a\n").unwrap();
+            git_ok(root, &["add", "-A"]);
+            git_ok(root, &["commit", "-q", "-m", "c1"]);
+            git_ok(root, &["rm", "-q", "-r", "d"]);
+            std::fs::write(root.join("d"), "file d\n").unwrap();
+            std::fs::create_dir(root.join("log")).unwrap();
+            std::fs::write(root.join("log/x"), "x\n").unwrap();
+            git_ok(root, &["add", "-f", "d", "log/x"]);
+            git_ok(root, &["commit", "-q", "-m", "c2"]);
+            let c2 = git_ok(root, &["rev-parse", "HEAD"]);
+            git_ok(root, &["checkout", "-q", "--detach", "HEAD~1"]);
+            if !detach {
+                git_ok(root, &["branch", "-q", "-f", "target", &c2]);
+            }
+            std::fs::write(root.join("d/.env"), "SECRET=1\n").unwrap();
+            std::fs::write(root.join("log"), "user log\n").unwrap();
+            let target = if detach { c2.as_str() } else { "target" };
+            let cmd = safe_switch_command(root, target, detach);
+            let run = || {
+                std::process::Command::new("sh")
+                    .arg("-c")
+                    .arg(&cmd)
+                    .output()
+                    .expect("sh")
+            };
+            assert!(!run().status.success(), "{cmd} ran over kept content");
+            assert_eq!(
+                std::fs::read_to_string(root.join("d/.env")).unwrap(),
+                "SECRET=1\n"
+            );
+            assert_eq!(
+                std::fs::read_to_string(root.join("log")).unwrap(),
+                "user log\n"
+            );
+            std::fs::rename(root.join("d/.env"), root.join("env.mine")).unwrap();
+            std::fs::rename(root.join("log"), root.join("log.mine")).unwrap();
+            let ok = run();
+            assert!(ok.status.success(), "{cmd}: {ok:?}");
+            assert_eq!(std::fs::read_to_string(root.join("d")).unwrap(), "file d\n");
+            assert_eq!(git_ok(root, &["rev-parse", "HEAD"]), c2);
+        }
     }
 
     // -----------------------------------------------------------------------

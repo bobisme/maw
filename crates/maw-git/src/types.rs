@@ -477,3 +477,36 @@ mod tests {
         assert_eq!(r.to_string(), "refs/heads/main");
     }
 }
+
+/// What a checkout left undone on purpose (bn-13aze).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CheckoutReport {
+    /// Paths (relative to the worktree) where the target tree has a file,
+    /// symlink or executable, but the worktree has a real directory (never
+    /// a symlink) that holds content the checkout cannot prove is committed:
+    /// an ignored or untracked file, or an empty directory (the directory
+    /// itself may be empty). The checkout kept each such directory in place
+    /// and did NOT write the target's entry there: the target's entry is
+    /// committed and can be read from the target commit at any time, while
+    /// the directory's ignored content exists nowhere else. The index holds
+    /// the target's entry, so the path shows as changed in the worktree.
+    pub kept_directories: Vec<std::path::PathBuf>,
+    /// The symmetric case (bn-13aze): paths where the target tree has a
+    /// DIRECTORY but the worktree has a file or symlink (never followed)
+    /// that is ignored, or untracked and not captured by the caller. The
+    /// checkout kept it and wrote none of the target's entries under it;
+    /// the index holds them, so they show as deleted.
+    pub kept_files: Vec<std::path::PathBuf>,
+}
+
+impl CheckoutReport {
+    /// Every kept path, directories first.
+    #[must_use]
+    pub fn kept(&self) -> Vec<std::path::PathBuf> {
+        self.kept_directories
+            .iter()
+            .chain(&self.kept_files)
+            .cloned()
+            .collect()
+    }
+}

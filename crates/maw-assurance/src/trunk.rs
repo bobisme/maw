@@ -711,7 +711,9 @@ pub fn judge_replay(
     let mut j = ReplayJudgement::default();
     judge_df_groups(&skip, [base, user, merged, disk], output, &mut j);
     for p in paths {
-        if skip.contains(p) {
+        // bn-13aze: nested bystander plants are the bystander oracle's; the
+        // user capture may predate one (a recovered update).
+        if skip.contains(p) || is_nested_plant(p) {
             continue;
         }
         let (b, u, m, d) = (base.get(p), user.get(p), merged.get(p), disk.get(p));
@@ -1020,6 +1022,22 @@ fn judge_df_groups(
         groups.entry(root).or_default().push(p);
     }
     for members in groups.values() {
+        let members: Vec<&String> = members
+            .iter()
+            .copied()
+            .filter(|p| !is_nested_plant(p))
+            .collect();
+        if members.is_empty() {
+            continue;
+        }
+        let members = &members;
+        if let Some(verdict) =
+            judge_kept_directory(members, [base, user, merged, disk], output, whole_notice)
+        {
+            j.judged += members.len() as u64;
+            j.mismatches.extend(verdict.err());
+            continue;
+        }
         let touched = |side: &EntryMap| members.iter().any(|p| side.get(*p) != base.get(*p));
         let all_are = |want: &EntryMap| members.iter().all(|p| disk.get(*p) == want.get(*p));
         let (by_user, by_merge) = (touched(user), touched(merged));
@@ -1072,9 +1090,115 @@ fn judge_df_groups(
     }
 }
 
+/// Whether `p` is a nested bystander plant (bn-13aze).
+fn is_nested_plant(p: &str) -> bool {
+    p.rsplit('/').next() == Some(crate::oracle_bystander::NESTED_IGNORED_FILE)
+}
+
+/// bn-13aze: a file<->directory group whose root `k` is a file or symlink
+/// in the merged tree while the user's directory at `k` holds ignored
+/// content (a nested bystander plant, which no snapshot holds, still on disk
+/// after the update). The update
+/// must keep the directory and not write the merged entry: under `k` the
+/// disk holds exactly what the user changed (their edits, additions and the
+/// plant; committed files they left alone are gone with the merged tree),
+/// nothing is at `k` itself, and when the merge changed `k` the output
+/// reports it with a way to the merged entry. `None` when the rule does not
+/// apply (no ignored content there, or a group reaching above `k`);
+/// `Some(Ok(()))` = judged clean, also under a whole-snapshot notice (the
+/// replay then failed: left to the bystander and byte oracles).
+fn judge_kept_directory(
+    members: &[&String],
+    [base, user, merged, disk]: [&EntryMap; 4],
+    output: &str,
+    whole_notice: bool,
+) -> Option<Result<(), ReplayMismatch>> {
+    let k: &String = members.iter().min_by_key(|p| p.len())?;
+    merged.get(k)?;
+    let under =
+        |p: &str| p.len() > k.len() && p.starts_with(k.as_str()) && p.as_bytes()[k.len()] == b'/';
+    // On DISK after the update: a directory the user removed after a crash
+    // (before the recovery) is not kept, and one the update destroyed has
+    // lost its plant, which the bystander oracle reports.
+    if !disk.keys().any(|p| under(p) && is_nested_plant(p))
+        || !members.iter().all(|p| *p == k || under(p))
+    {
+        return None;
+    }
+    if whole_notice {
+        return Some(Ok(()));
+    }
+    let mismatch = |p: &String, why: &str, want: Option<&TrunkEntry>| ReplayMismatch {
+        path: p.clone(),
+        detail: format!(
+            "{why}: expected {}, on disk {} (base {}, user {}, merged {})",
+            TrunkEntry::describe(want),
+            TrunkEntry::describe(disk.get(p)),
+            TrunkEntry::describe(base.get(p)),
+            TrunkEntry::describe(user.get(p)),
+            TrunkEntry::describe(merged.get(p)),
+        ),
+    };
+    for p in members {
+        let want = if *p == k || user.get(*p) == base.get(*p) {
+            None
+        } else {
+            user.get(*p)
+        };
+        if disk.get(*p) != want {
+            return Some(Err(mismatch(
+                p,
+                "a directory holding ignored content where the merged tree has a file was not \
+                 kept as the user had it",
+                want,
+            )));
+        }
+    }
+    if base.get(k) != merged.get(k)
+        && crate::oracle_escape::report_for(output, k) != crate::oracle_escape::Report::Displaced
+    {
+        return Some(Err(mismatch(
+            k,
+            "the kept directory (merged entry not written) was not reported with a way back",
+            merged.get(k),
+        )));
+    }
+    Some(Ok(()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// bn-13aze: the merge turns directory `d/` into file `d` while the
+    /// user's `d/` holds an ignored plant. The update must keep the
+    /// directory (with the user's edit under it), not write the merged file,
+    /// and report it with a way back.
+    #[test]
+    fn kept_directory_with_ignored_content_is_judged() {
+        let plant = format!("d/{}", crate::oracle_bystander::NESTED_IGNORED_FILE);
+        let b = map(&[("d/a", f("a")), ("d/b", f("b"))]);
+        let u = map(&[("d/a", f("a")), ("d/b", f("b2")), (&plant, f("p"))]);
+        let m = map(&[("d", f("merged"))]);
+        let kept = map(&[("d/b", f("b2")), (&plant, f("p"))]);
+        let report = "  WARNING: 1 path(s) in 'default' have a directory_change conflict\n    d\n      print the merged file: git -C /r show abc:d\n";
+        let j = judge_replay(&b, &u, &m, &kept, report);
+        assert!(j.mismatches.is_empty(), "{:?}", j.mismatches);
+        // Unreported: a violation.
+        let j = judge_replay(&b, &u, &m, &kept, "");
+        assert_eq!(j.mismatches.len(), 1, "{:?}", j.mismatches);
+        // The old behaviour: the directory replaced by the merged file
+        // (plant gone, so the bystander oracle judges it), or the merged
+        // file written over a directory that survived elsewhere: the user's
+        // edit under it lost.
+        let lost_edit = map(&[(&plant, f("p"))]);
+        let j = judge_replay(&b, &u, &m, &lost_edit, report);
+        assert_eq!(j.mismatches.len(), 1, "{:?}", j.mismatches);
+        assert_eq!(j.mismatches[0].path, "d/b");
+        // A committed file the user left alone must not linger.
+        let stale = map(&[("d/a", f("a")), ("d/b", f("b2")), (&plant, f("p"))]);
+        assert_eq!(judge_replay(&b, &u, &m, &stale, report).mismatches.len(), 1);
+    }
 
     fn f(s: &str) -> TrunkEntry {
         TrunkEntry::File {

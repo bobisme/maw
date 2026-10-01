@@ -562,6 +562,49 @@ fn detect_divergence(
     }
 }
 
+/// Whether `rel` is, or is under, a path where HEAD has a file, symlink or
+/// executable but the worktree has a real directory, or where HEAD has a
+/// directory but the worktree has a file or symlink (reached without a
+/// symlink): a directory a checkout kept in place because it holds content
+/// that exists nowhere else (bn-13aze). False when HEAD cannot be read.
+fn in_kept_directory(repo: &maw_git::GixRepo, ws_path: &Path, rel: &str) -> bool {
+    let Ok(Some(head)) = repo.rev_parse_opt("HEAD") else {
+        return false;
+    };
+    let mut current = ws_path.to_path_buf();
+    let mut prefix = String::new();
+    for component in rel.split('/').filter(|c| !c.is_empty()) {
+        current.push(component);
+        if !prefix.is_empty() {
+            prefix.push('/');
+        }
+        prefix.push_str(component);
+        let Ok(meta) = current.symlink_metadata() else {
+            return false;
+        };
+        if !meta.is_dir() {
+            // The symmetric case: a kept file or symlink where HEAD has a
+            // directory (the path itself, or a parent of `rel`).
+            return matches!(
+                repo.find_entry_at_path(head, &prefix),
+                Ok(Some((maw_git::EntryMode::Tree, _)))
+            );
+        }
+        if matches!(
+            repo.find_entry_at_path(head, &prefix),
+            Ok(Some((
+                maw_git::EntryMode::Blob
+                    | maw_git::EntryMode::BlobExecutable
+                    | maw_git::EntryMode::Link,
+                _
+            )))
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Outcome of the pre-overwrite snapshot: `(ref, oid, error)`. At most one of
 /// `(ref, oid)` and `error` is populated.
 type PinOutcome = (Option<String>, Option<String>, Option<String>);
@@ -647,7 +690,14 @@ pub fn verify_clean_materialization(
     // fails do we fall back to the status query (bn-pfh7: HEAD→worktree, never
     // the plain index→worktree `status()`), so a broken `git` degrades the
     // detector instead of disabling it.
-    let divergent = detect_divergence(&repo, ws_name, ws_path)?;
+    let mut divergent = detect_divergence(&repo, ws_name, ws_path)?;
+    // bn-13aze: a directory the checkout kept in place of HEAD's file (it
+    // holds ignored or untracked content, or is empty) is not a failed
+    // materialization: the checkout reported it as a `directory_change`
+    // conflict, and a "repair" could only destroy it (or fail).
+    if !divergent.is_empty() {
+        divergent.retain(|(rel, _)| !in_kept_directory(&repo, ws_path, rel));
+    }
     if divergent.is_empty() {
         // The overwhelmingly common path: no output, no artifact, no oplog
         // entry, no recovery ref.

@@ -466,15 +466,28 @@ fn sync_worktree_to_epoch_inner(
     let ws_repo_for_checkout = maw_git::GixRepo::open(&ws_path).map_err(|e| {
         anyhow::anyhow!("Failed to open repo for checkout in workspace '{ws_name}': {e}")
     })?;
-    ws_repo_for_checkout
+    let checkout_report = ws_repo_for_checkout
         .checkout_detach(epoch_oid_typed, &ws_path)
         .map_err(|e| {
             anyhow::anyhow!(
                 "Failed to sync workspace '{ws_name}': {e}\n  \
-                 Manual fix: git -C {} checkout --detach {epoch_oid}",
-                ws_path.display()
+                 Manual fix: {}\n  \
+                 {}",
+                super::super::merge::safe_switch_command(&ws_path, epoch_oid, true),
+                super::super::merge::SAFE_SWITCH_NOTE
             )
         })?;
+    // bn-13aze: directories kept in place of the epoch's files (they held
+    // ignored content, which exists nowhere else). The workspace was clean,
+    // so each one is the epoch's change, not the user's.
+    super::super::merge::report_kept_paths(
+        &ws_path,
+        ws_name,
+        "epoch",
+        &checkout_report.kept(),
+        None,
+        epoch_oid,
+    );
 
     // bn-3gba: this is the fast-forward sync path — no local commits were
     // replayed (the caller routes committed-ahead workspaces to

@@ -946,8 +946,20 @@ pub(super) fn rebase_workspace_run(
         .map_err(|e| anyhow::anyhow!("set_head failed: {e}"))?;
 
     if opts.mutate_worktree && !skip_checkout {
-        match repo_dyn.checkout_tree(parent_git, ws_path) {
-            Ok(()) => worktree_updated = true,
+        match repo_dyn.checkout_tree_report(parent_git, ws_path) {
+            Ok(report) => {
+                worktree_updated = true;
+                // bn-13aze: directories kept in place of the rebased tree's
+                // files (they held ignored content).
+                super::super::merge::report_kept_paths(
+                    ws_path,
+                    ws_name,
+                    "epoch",
+                    &report.kept(),
+                    None,
+                    &parent_git.to_string(),
+                );
+            }
             Err(e) => {
                 if opts.continue_past_worktree_failure {
                     tracing::warn!(

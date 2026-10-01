@@ -421,6 +421,15 @@ pub fn stash_apply(repo: &GixRepo, oid: GitOid) -> Result<(), GitError> {
                 // Use symlink_metadata instead of exists() so dangling symlinks
                 // are also detected and removed.
                 let file_path = checked_stash_path(workdir, path_str)?;
+                // bn-13aze: a real directory where the deleted file was is
+                // not that file (the checkout kept the user's directory,
+                // which holds ignored or untracked content): the file is
+                // already gone. Never remove or descend into it.
+                if std::fs::symlink_metadata(&file_path)
+                    .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+                {
+                    continue;
+                }
                 if std::fs::symlink_metadata(&file_path).is_ok() {
                     std::fs::remove_file(&file_path).map_err(|e| GitError::BackendError {
                         message: format!("failed to remove file '{path_str}': {e}"),
@@ -855,6 +864,40 @@ mod tests {
                 .expect("run git");
             assert!(out.status.success(), "git {args:?}: {out:?}");
         }
+    }
+
+    /// bn-13aze: a snapshot that deleted tracked file `f` replays onto a
+    /// worktree where `f` is a directory (the user's directory, kept by the
+    /// checkout because it holds ignored or untracked content, or is empty).
+    /// The file is already gone: the deletion is a no-op, the directory and
+    /// what it holds stay, and the replay goes on.
+    #[test]
+    fn stash_apply_deletion_of_file_now_a_directory_keeps_the_directory() {
+        let (dir, repo) = setup_repo();
+        let root = dir.path();
+        std::fs::write(root.join("f"), "one\n").expect("write");
+        std::fs::write(root.join("g"), "g\n").expect("write");
+        commit_all(root, "file");
+
+        std::fs::remove_file(root.join("f")).expect("rm f");
+        std::fs::write(root.join("g"), "g2\n").expect("write");
+        let snap = worktree_state_commit(&repo, "snap")
+            .expect("snapshot")
+            .expect("dirty");
+
+        std::fs::write(root.join("g"), "g\n").expect("write");
+        std::fs::create_dir(root.join("f")).expect("mkdir f");
+        std::fs::write(root.join("f/.env"), "secret\n").expect("write");
+        stash_apply(&repo, snap).expect("replay");
+
+        assert_eq!(
+            std::fs::read_to_string(root.join("f/.env")).expect("read"),
+            "secret\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("g")).expect("read"),
+            "g2\n"
+        );
     }
 
     /// bn-ihi4h: a snapshot that turned tracked directory `d/` into file `d`

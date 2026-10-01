@@ -252,28 +252,31 @@ pub fn advance(name: &str, format: OutputFormat) -> Result<()> {
         .with_context(|| format!("Failed to snapshot workspace '{name}' before advance"))?;
 
     // Step 2: Native checkout_detach to the new epoch (no shell-out, bn-8flz).
-    {
+    // bn-13aze: it keeps directories holding ignored or untracked content
+    // where the new epoch has a file; they are reported after the replay.
+    let kept_directories = {
         let repo = maw_git::GixRepo::open(&ws_path)
             .with_context(|| format!("Failed to open repo for advance of workspace '{name}'"))?;
         let epoch_oid = repo
             .rev_parse(&new_epoch)
             .with_context(|| format!("Failed to resolve new epoch '{new_epoch}'"))?;
-        if let Err(e) = repo.checkout_detach(epoch_oid, &ws_path) {
-            // Checkout failed. The snapshot ref is preserved for recovery.
-            if let Some(ref snap) = snapshot {
-                eprintln!(
-                    "  Snapshot preserved at: {}\n  \
-                     To recover: git -C {} stash apply {}",
-                    snap.ref_name,
-                    ws_path.display(),
-                    snap.oid,
-                );
+        match repo.checkout_detach(epoch_oid, &ws_path) {
+            Ok(report) => report.kept(),
+            Err(e) => {
+                // Checkout failed. The snapshot ref is preserved for recovery.
+                // bn-13aze: one restore command per path that works as
+                // printed (the old `git stash apply <oid>` hint could not:
+                // the snapshot is not a stash commit).
+                if let Some(ref snap) = snapshot {
+                    eprintln!("  Snapshot preserved at: {}", snap.ref_name);
+                    super::merge::report_unreplayed_snapshot(&ws_path, name, &snap.oid, None);
+                }
+                return Err(anyhow::anyhow!(e).context(format!(
+                    "Failed to checkout new epoch in workspace '{name}'"
+                )));
             }
-            return Err(anyhow::anyhow!(e).context(format!(
-                "Failed to checkout new epoch in workspace '{name}'"
-            )));
         }
-    }
+    };
 
     // Update the per-workspace epoch ref to the new epoch.
     // Silent failure leaves a stale ref → downstream misreports state (bn-3pkx).
@@ -308,6 +311,24 @@ pub fn advance(name: &str, format: OutputFormat) -> Result<()> {
     } else {
         vec![]
     };
+
+    // bn-13aze: the kept directories the epoch changed are directory_change
+    // conflicts (the user's directory on disk, the epoch's file committed).
+    let mut conflicts = conflicts;
+    for path in super::merge::report_kept_paths(
+        &ws_path,
+        name,
+        "epoch",
+        &kept_directories,
+        Some(&old_epoch),
+        &new_epoch,
+    ) {
+        conflicts.push(super::working_copy::WorkingCopyConflict {
+            path: path.display().to_string(),
+            conflict_type: "directory_change".to_owned(),
+            type_conflict: None,
+        });
+    }
 
     let success = conflicts.is_empty();
 

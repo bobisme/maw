@@ -287,6 +287,18 @@ pub trait GitRepo {
     /// Returns a `GitError` if the backend operation fails.
     fn checkout_tree(&self, oid: GitOid, workdir: &Path) -> Result<(), GitError>;
 
+    /// [`checkout_tree`](Self::checkout_tree), returning what it left undone
+    /// on purpose: a directory holding ignored or untracked content where
+    /// the target has a file is kept, not replaced (bn-13aze).
+    ///
+    /// # Errors
+    /// Returns a `GitError` if the backend operation fails.
+    fn checkout_tree_report(
+        &self,
+        oid: GitOid,
+        workdir: &Path,
+    ) -> Result<crate::types::CheckoutReport, GitError>;
+
     // -----------------------------------------------------------------------
     // Status (~15 call sites)
     //
