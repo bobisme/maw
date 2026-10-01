@@ -275,7 +275,22 @@ pub enum Target {
     Default,
     /// Merge into a named change/branch.
     Change(String),
+    /// Merge into the named non-default workspace (`--into ws:<name>`), which
+    /// is attached to its own branch (bn-1ldwy). The generator only ever names
+    /// [`INTO_WS_TARGET`]; drivers create that workspace lazily, attached to
+    /// [`INTO_WS_TARGET_BRANCH`]. The repo root / default workspace must not
+    /// move.
+    Workspace(String),
 }
+
+/// The persistent, branch-attached workspace every generated `--into
+/// ws:<name>` merge targets (bn-1ldwy). Not a generator slot (`ws-<n>`), so no
+/// generated op ever edits, merges, destroys or recovers it.
+pub const INTO_WS_TARGET: &str = "sg1-attached";
+
+/// Branch [`INTO_WS_TARGET`] is attached to. Drivers fork it from `main` when
+/// they create the workspace.
+pub const INTO_WS_TARGET_BRANCH: &str = "sg1-attached-br";
 
 // ---------------------------------------------------------------------------
 // FaultSpec — minimal seam interoperating with maw_assurance::fault (T1.5)
@@ -592,6 +607,17 @@ pub struct ConditionProfile {
     /// both.
     #[serde(default)]
     pub trunk_weight: u32,
+    /// Percent chance (0..=100) that a generated `Merge` targets the attached
+    /// non-default workspace ([`Target::Workspace`] of [`INTO_WS_TARGET`],
+    /// i.e. `maw ws merge --into ws:<name>`) instead of the default (bn-1ldwy).
+    /// **0 by default.**
+    ///
+    /// Like [`dirty_trunk_crash_pct`](Self::dirty_trunk_crash_pct) it never
+    /// moves an op: the draw comes from a side RNG keyed on `(seed, step)`, so
+    /// a profile with this knob produces exactly the same ops, faults and
+    /// `git_time`s as without it — only some `Merge` steps' `into` change.
+    #[serde(default)]
+    pub into_ws_pct: u32,
 }
 
 /// The target-update crash sites a dirty-trunk merge is biased towards by
@@ -644,7 +670,17 @@ impl ConditionProfile {
             corrupt_weight: 0,
             dirty_trunk_crash_pct: 0,
             trunk_weight: 0,
+            into_ws_pct: 0,
         }
+    }
+
+    /// Return a copy of this profile with
+    /// [`into_ws_pct`](Self::into_ws_pct) set to `pct` (clamped to 100).
+    /// Changes only `Merge` targets, never an op.
+    #[must_use]
+    pub fn with_into_ws_pct(mut self, pct: u32) -> Self {
+        self.into_ws_pct = pct.min(100);
+        self
     }
 
     /// Return a copy of this profile with the dirty-trunk soak weight
@@ -666,6 +702,7 @@ impl ConditionProfile {
         Self::default()
             .with_trunk_weight(SG1_SOAK_TRUNK_WEIGHT)
             .with_dirty_trunk_crash_pct(SG1_SOAK_DIRTY_TRUNK_CRASH_PCT)
+            .with_into_ws_pct(SG1_SOAK_INTO_WS_PCT)
     }
 
     /// Return a copy of this profile with the `Advance`-op selection weight
@@ -901,6 +938,14 @@ pub fn generate_plan(seed: u64, profile: &ConditionProfile, n_steps: usize) -> S
             if matches!(op, Op::DirtyTrunkWrite { .. }) {
                 trunk_dirty = true;
             }
+        }
+        // bn-1ldwy: side-RNG redirect, see `ConditionProfile::into_ws_pct`.
+        let mut op = op;
+        if profile.into_ws_pct > 0
+            && let Op::Merge { into, .. } = &mut op
+            && into_ws_redirect(seed, index, profile)
+        {
+            *into = Target::Workspace(INTO_WS_TARGET.to_owned());
         }
         // Each step advances git_time by 1..=60 seconds — monotonic and
         // deterministic, so committer dates make sense to git AND replays
@@ -2190,6 +2235,13 @@ fn dirty_trunk_crash_fault(
     })
 }
 
+/// bn-1ldwy: whether the `Merge` at `(seed, index)` targets the attached
+/// workspace. Side RNG (its own key), so no op, fault or clock moves.
+fn into_ws_redirect(seed: u64, index: usize, profile: &ConditionProfile) -> bool {
+    let key = seed ^ 0x1D3A_77E5_0B5E_0000_u64 ^ (index as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+    StdRng::seed_from_u64(key).random_range(0..100_u32) < profile.into_ws_pct
+}
+
 // ---------------------------------------------------------------------------
 // bn-1h9ue: rich dirty-trunk / workspace edits for the dirty-trunk soak
 // ---------------------------------------------------------------------------
@@ -2204,6 +2256,14 @@ pub const SG1_SOAK_TRUNK_WEIGHT: u32 = 12;
 /// in ten after the first dirty-trunk write crashes inside the target update
 /// ([`DIRTY_TRUNK_CRASH_SITES`] — half of them in the bn-15fzo resume window).
 pub const SG1_SOAK_DIRTY_TRUNK_CRASH_PCT: u32 = 10;
+
+/// The `into_ws_pct` of [`ConditionProfile::sg1_soak`] (bn-1ldwy): one merge
+/// in five goes `--into ws:<name>` ([`INTO_WS_TARGET`]). Low enough that most merges
+/// still replay the dirty default trunk.
+pub const SG1_SOAK_INTO_WS_PCT: u32 = 20;
+
+/// The `into_ws_pct` the production-code DST tier runs (bn-1ldwy).
+pub const PRODUCTION_TIER_INTO_WS_PCT: u32 = 20;
 
 /// Symlink targets the rich edits draw from, relative to `shared/`: siblings
 /// the workspaces also commit (so a link can point at tracked content), a
@@ -3058,7 +3118,11 @@ pub fn op_stream_digest(profile: &ConditionProfile) -> u64 {
 /// (verified: FNV-1a over the 256 x 128 step streams with fault names masked
 /// is unchanged for the default, production-tier, escape-heavy and soak
 /// profiles).
-pub const PRODUCTION_TIER_OP_STREAM_DIGEST: u64 = 0x82e1_fe8f_fcda_1ab6;
+/// Re-pinned by bn-1ldwy (batched with the SG1 soak re-pin): the tier now
+/// runs `into_ws_pct = PRODUCTION_TIER_INTO_WS_PCT`, so some `Merge` steps
+/// target `ws:sg1-attached`. Ops, faults and `git_time`s are otherwise
+/// byte-identical (`into_ws_pct_changes_only_merge_targets`).
+pub const PRODUCTION_TIER_OP_STREAM_DIGEST: u64 = 0x5dbd_fffb_8121_33f8;
 
 /// Op-stream digest with BOTH pre-bn-22jy gated knobs turned up
 /// (`advance_weight = 8`, `escape_weight = 8`), captured at trunk `4537c51e`.
@@ -3114,7 +3178,11 @@ pub const DEFAULT_PROFILE_OP_STREAM_DIGEST: u64 = 0x1157_72df_91f0_8621;
 /// (verified: FNV-1a over the 256 x 128 step streams with fault names masked
 /// is unchanged for the default, production-tier, escape-heavy and soak
 /// profiles).
-pub const SG1_SOAK_PROFILE_OP_STREAM_DIGEST: u64 = 0x573c_8904_9714_65e8;
+/// Re-pinned by bn-1ldwy (deliberate campaign reset): the soak profile sets
+/// `into_ws_pct = SG1_SOAK_INTO_WS_PCT`, so one merge in five targets
+/// `ws:sg1-attached`. Ops, faults and `git_time`s are otherwise byte-identical
+/// (`into_ws_pct_changes_only_merge_targets`).
+pub const SG1_SOAK_PROFILE_OP_STREAM_DIGEST: u64 = 0xf790_4792_871e_87c1;
 
 #[cfg(test)]
 mod bn_1h9ue_tests {
@@ -3250,7 +3318,8 @@ mod bn_22jy_tests {
     fn gated_profiles_op_stream_digests_are_pinned() {
         let prod = ConditionProfile::default()
             .with_advance_weight(8)
-            .with_escape_weight(3);
+            .with_escape_weight(3)
+            .with_into_ws_pct(super::PRODUCTION_TIER_INTO_WS_PCT);
         assert_eq!(
             op_stream_digest(&prod),
             PRODUCTION_TIER_OP_STREAM_DIGEST,
@@ -3409,6 +3478,7 @@ mod bn_1jfui_tests {
         ConditionProfile::default()
             .with_advance_weight(8)
             .with_escape_weight(3)
+            .with_into_ws_pct(super::PRODUCTION_TIER_INTO_WS_PCT)
     }
 
     /// The knob never moves an op or a `git_time`: only `Merge` faults differ,
@@ -3477,6 +3547,70 @@ mod bn_1jfui_tests {
         assert_eq!(
             op_stream_digest(&prod().with_dirty_trunk_crash_pct(0)),
             PRODUCTION_TIER_OP_STREAM_DIGEST
+        );
+    }
+}
+
+#[cfg(test)]
+mod bn_1ldwy_tests {
+    use super::{
+        ConditionProfile, DEFAULT_PROFILE_OP_STREAM_DIGEST, INTO_WS_TARGET, Op, Target,
+        generate_plan, op_stream_digest,
+    };
+
+    /// `into_ws_pct` never moves an op, fault or clock: only `Merge` targets
+    /// change, and only to the attached workspace.
+    #[test]
+    fn into_ws_pct_changes_only_merge_targets() {
+        let base_profile = ConditionProfile::sg1_soak().with_into_ws_pct(0);
+        let mut redirected = 0;
+        let mut merges = 0;
+        for seed in 0..128_u64 {
+            let base = generate_plan(seed, &base_profile, 64);
+            let into = generate_plan(seed, &ConditionProfile::sg1_soak(), 64);
+            assert_eq!(base.steps.len(), into.steps.len());
+            for (a, b) in base.steps.iter().zip(&into.steps) {
+                assert_eq!(a.fault, b.fault, "seed {seed} step {}", a.index);
+                assert_eq!(a.git_time, b.git_time, "seed {seed} step {}", a.index);
+                match (&a.op, &b.op) {
+                    (
+                        Op::Merge {
+                            srcs: sa,
+                            into: ia,
+                            destroy: da,
+                        },
+                        Op::Merge {
+                            srcs: sb,
+                            into: ib,
+                            destroy: db,
+                        },
+                    ) => {
+                        assert_eq!((sa, da), (sb, db), "seed {seed} step {}", a.index);
+                        assert_eq!(ia, &Target::Default);
+                        merges += 1;
+                        if ib != ia {
+                            assert_eq!(ib, &Target::Workspace(INTO_WS_TARGET.to_owned()));
+                            redirected += 1;
+                        }
+                    }
+                    (x, y) => assert_eq!(x, y, "seed {seed} step {}: op moved", a.index),
+                }
+            }
+        }
+        // ~20% of merges, comfortably non-vacuous and not all of them.
+        assert!(
+            redirected * 10 > merges && redirected * 3 < merges,
+            "{redirected} of {merges} merges redirected"
+        );
+    }
+
+    /// Default 0: the default profile's pinned stream is untouched.
+    #[test]
+    fn into_ws_pct_defaults_to_zero() {
+        assert_eq!(ConditionProfile::default().into_ws_pct, 0);
+        assert_eq!(
+            op_stream_digest(&ConditionProfile::default().with_into_ws_pct(0)),
+            DEFAULT_PROFILE_OP_STREAM_DIGEST
         );
     }
 }

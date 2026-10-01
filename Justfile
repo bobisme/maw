@@ -267,6 +267,8 @@ sg1-production-tier-faults:
     bn_2zubk_ -- --ignored --nocapture
   cargo test --features assurance --test dst_production_tier \
     bn_1jfui_ -- --ignored --nocapture
+  cargo test --features assurance --test dst_production_tier \
+    bn_1ldwy_ -- --ignored --nocapture
 
 # sg1-per-commit: bounded SG1 sweep — corpus replay + small random
 # budget (default 64 seeds × 32 steps). Hard wall-clock cap 8 min.

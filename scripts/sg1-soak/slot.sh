@@ -103,6 +103,9 @@ ev_dirty_merges=$(evidence dirty_trunk_merges)
 ev_displacement=$(evidence displacement_checks)
 ev_replay=$(evidence replay_checks)
 ev_drains=$(evidence trunk_drains)
+# bn-1ldwy: bystander plants judged / `--into ws:<name>` merges judged.
+ev_bystander=$(evidence bystander_checks)
+ev_into_ws=$(evidence into_ws_merges)
 
 # bn-36chi: campaign-wide trunk-evidence floor. The per-seed vacuity guards
 # only catch a seed that judged NOTHING; a harness that quietly stopped
@@ -128,6 +131,10 @@ if [ "${TRUNK_EVIDENCE_FLOOR:-1}" != 0 ]; then
   check_floor displacement_checks "$ev_displacement" 1 1
   check_floor replay_checks "$ev_replay" 2 1
   check_floor trunk_drains "$ev_drains" 1 50
+  # bn-1ldwy (observed ~700 bystander_checks and ~0.7 into_ws_merges per
+  # seed at 64 steps; floors ~6x below).
+  check_floor bystander_checks "$ev_bystander" 100 1
+  check_floor into_ws_merges "$ev_into_ws" 1 8
 fi
 infra_line=$(grep -m1 '^\[sg1\] INFRA-FAILURE:' <<<"$out" || true)
 # Belt and braces: any sign of an oracle violation in the output vetoes the
@@ -199,9 +206,9 @@ if [ -n "$floor_short" ]; then
 fi
 
 op=$(( range_clean * STEPS ))
-printf '{"ts":"%s","end_ts":"%s","base_seed":%s,"slot_seeds":%s,"steps":%s,"clean":%s,"range_clean":%s,"op_steps":%s,"oracle_a_checks":%s,"witnesses":%s,"harness_errors":%s,"trunk_updates":%s,"trunk_crashes":%s,"dirty_trunk_merges":%s,"displacement_checks":%s,"replay_checks":%s,"trunk_drains":%s,"status":"clean"}\n' \
+printf '{"ts":"%s","end_ts":"%s","base_seed":%s,"slot_seeds":%s,"steps":%s,"clean":%s,"range_clean":%s,"op_steps":%s,"oracle_a_checks":%s,"witnesses":%s,"harness_errors":%s,"trunk_updates":%s,"trunk_crashes":%s,"dirty_trunk_merges":%s,"displacement_checks":%s,"replay_checks":%s,"trunk_drains":%s,"bystander_checks":%s,"into_ws_merges":%s,"status":"clean"}\n' \
   "$ts" "$end_ts" "$base" "$SLOT_SEEDS" "$STEPS" "$clean" "$range_clean" "$op" "$ev_checks" "$ev_witnesses" "$ev_harness" \
-  "$ev_trunk_updates" "$ev_trunk_crashes" "$ev_dirty_merges" "$ev_displacement" "$ev_replay" "$ev_drains" >> "$STATE/ledger.jsonl"
+  "$ev_trunk_updates" "$ev_trunk_crashes" "$ev_dirty_merges" "$ev_displacement" "$ev_replay" "$ev_drains" "$ev_bystander" "$ev_into_ws" >> "$STATE/ledger.jsonl"
 
 exec {tf}>"$STATE/total.lock"; flock "$tf"
 cum=$(( $(cat "$STATE/cumulative") + op )); echo "$cum" > "$STATE/cumulative"

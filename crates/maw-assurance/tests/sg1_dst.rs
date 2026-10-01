@@ -152,13 +152,13 @@ fn sg1_trunk_update_helper() {
     trunk::run_trunk_update_helper(|req| {
         maw_cli::workspace::update_default_workspace(
             &req.default_ws_path,
-            "default",
+            &req.ws_name,
             &req.branch,
             &req.epoch_before,
             &req.epoch_after,
             None,
             &req.repo_root,
-            true,
+            req.target_updates_epoch,
             true,
             &req.sources,
         )
@@ -382,7 +382,7 @@ fn evidence_summary(totals: &DriveStats, harness_errors: usize) -> String {
         "oracle_a_checks={} oracle_b_checks={} witnesses={} workspaces_observed={} \
          commits_observed={} trunk_writes={} trunk_updates={} trunk_crashes={} \
          dirty_trunk_merges={} displacement_checks={} replay_judgements={} replay_checks={} \
-         trunk_drains={} harness_errors={harness_errors}",
+         trunk_drains={} bystander_checks={} into_ws_merges={} harness_errors={harness_errors}",
         totals.oracle_a_checks,
         totals.oracle_b_checks,
         totals.witnesses,
@@ -396,6 +396,8 @@ fn evidence_summary(totals: &DriveStats, harness_errors: usize) -> String {
         totals.replay_judgements,
         totals.replay_checks,
         totals.trunk_drains,
+        totals.bystander_checks,
+        totals.into_ws_merges,
     )
 }
 
@@ -687,7 +689,10 @@ fn known_violation_mismatch(description: &str, verdict: &StepVerdict) -> Option<
             "expected known_violation but the harness malfunctioned — the oracles did \
              NOT judge the plan: {verdict:?}"
         )),
-        StepVerdict::OracleA(_) | StepVerdict::OracleB(_) | StepVerdict::Trunk(_) => {
+        StepVerdict::OracleA(_)
+        | StepVerdict::OracleB(_)
+        | StepVerdict::Trunk(_)
+        | StepVerdict::Bystander(_) => {
             let (kind, _) = verdict.signature();
             if matches!(kind, "Other" | "GitError") {
                 Some(format!(

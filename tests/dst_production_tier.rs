@@ -121,6 +121,8 @@ use maw::assurance::oracle_a::OracleA;
 #[cfg(feature = "assurance")]
 use maw::assurance::oracle_b;
 #[cfg(feature = "assurance")]
+use maw::assurance::oracle_bystander::{self, BystanderPlants};
+#[cfg(feature = "assurance")]
 use maw::assurance::oracle_escape::{
     SiblingRefFaithfulness, TrunkDirtyDisplacement, TrunkDirtyPreservation,
     check_record_ref_coherence, gc_eligible_recovery_snapshots, recovery_refs,
@@ -128,7 +130,10 @@ use maw::assurance::oracle_escape::{
 #[cfg(feature = "assurance")]
 use maw::assurance::oracle_worktree::{CleanMaterialization, MaskedStalePreservation};
 #[cfg(feature = "assurance")]
-use maw::assurance::scenario::{BaseRef, ConditionProfile, FaultSpec, Op, Target, generate_plan};
+use maw::assurance::scenario::{
+    BaseRef, ConditionProfile, FaultSpec, INTO_WS_TARGET, INTO_WS_TARGET_BRANCH, Op,
+    PRODUCTION_TIER_INTO_WS_PCT, Target, generate_plan,
+};
 
 /// Read a `u64` count from `var`, defaulting to `default`.
 #[cfg_attr(not(feature = "assurance"), allow(dead_code))]
@@ -306,6 +311,11 @@ struct Liveness {
     /// is armed but never fires is unreachable from the op it was attached
     /// to (e.g. `FP_CLEANUP_AFTER_CAPTURE` on a merge without `--destroy`).
     fault_sites: std::collections::BTreeMap<String, (u64, u64)>,
+    /// bn-1ldwy: per-plant bystander judgements.
+    bystander_checks: u64,
+    /// bn-1ldwy: `--into ws:<name>` merges attempted / completed and judged.
+    into_ws_merges: u64,
+    into_ws_merges_judged: u64,
 }
 
 /// Short human-readable name for an op (for oracle-violation context strings).
@@ -467,14 +477,13 @@ fn execute_op(repo: &TestRepo, op: &Op) -> OpOutcome {
             into,
             destroy,
         } => {
-            // Always merge into default for increment 1.
-            let _ = into; // Target is recorded for completeness; we pin `default`.
+            let target = merge_target(into);
             let mut args: Vec<&str> = vec!["ws", "merge"];
             for src in srcs {
                 args.push(&src.0);
             }
             args.push("--into");
-            args.push(merge_target(into));
+            args.push(&target);
             // `maw ws merge` requires an explicit --message (it refuses to
             // read from a non-tty stdin), so supply a deterministic one. The
             // generator's Op::Merge carries no message, so this is purely a
@@ -982,12 +991,13 @@ fn execute_op_faulted(repo: &TestRepo, op: &Op, fp_name: &str) -> (OpOutcome, bo
             into,
             destroy,
         } => {
+            let target = merge_target(into);
             let mut args: Vec<&str> = vec!["ws", "merge"];
             for src in srcs {
                 args.push(&src.0);
             }
             args.push("--into");
-            args.push(merge_target(into));
+            args.push(&target);
             args.push("--message");
             args.push("dst: production-tier merge");
             if *destroy {
@@ -1012,14 +1022,254 @@ fn execute_op_faulted(repo: &TestRepo, op: &Op, fp_name: &str) -> (OpOutcome, bo
     (OpOutcome::from((succeeded, text.clone())), crashed, text)
 }
 
-/// Merge target name. Increment 1 always merges into `default`.
+/// `--into` argument for a merge target. `Target::Change` is never generated
+/// and routes to `default`; bn-1ldwy: `Target::Workspace(name)` is `ws:<name>`
+/// (the branch-attached workspace [`ensure_attached_workspace`] creates).
 #[cfg(feature = "assurance")]
-const fn merge_target(into: &Target) -> &'static str {
-    // The generator only emits `Target::Default` (see maw-scenario try_emit),
-    // but `Target::Change` would also route to `default` for increment 1 since
-    // we deliberately pin a single, always-valid merge target here.
+fn merge_target(into: &Target) -> String {
     match into {
-        Target::Default | Target::Change(_) => "default",
+        Target::Default | Target::Change(_) => "default".to_owned(),
+        Target::Workspace(name) => format!("ws:{name}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// bn-1ldwy: bystander plants + `--into ws:<name>` checks
+// ---------------------------------------------------------------------------
+
+/// Name of the repo root's bystander plants when the root is not itself a
+/// workspace (legacy v2).
+#[cfg(feature = "assurance")]
+const ROOT_PLANT: &str = "<root>";
+
+/// Plant the bystanders in every live workspace (and the repo root) not yet
+/// planted. Returns a harness violation if planting failed.
+#[cfg(feature = "assurance")]
+fn plant_bystanders(repo: &TestRepo, plants: &mut BystanderPlants) -> Option<String> {
+    let dirs = maw::assurance::workspace_dirs(repo.root());
+    let mut all: Vec<(String, std::path::PathBuf)> = dirs;
+    if !all.iter().any(|(_, p)| p == repo.root()) {
+        all.push((ROOT_PLANT.to_owned(), repo.root().to_path_buf()));
+    }
+    for (name, path) in all {
+        if let Err(e) = plants.plant(&name, &path) {
+            return Some(format!(
+                "harness: planting bystanders in {name} failed: {e}"
+            ));
+        }
+    }
+    None
+}
+
+/// After `op`: stop expecting the plants of workspaces the op legitimately
+/// removed — the named `Destroy`, or any workspace a `Merge` destroyed (its
+/// own `--destroy`, or its journal recovery finishing an earlier crashed
+/// merge's destroy). Whole-workspace removal is Oracle A/B's to judge; the
+/// bystander oracle judges what vanished from workspaces that survive.
+#[cfg(feature = "assurance")]
+fn forget_destroyed(plants: &mut BystanderPlants, op: &Op) {
+    let gone: Vec<String> = plants
+        .planted()
+        .filter(|(_, p)| !p.exists())
+        .map(|(n, _)| n.to_owned())
+        .collect();
+    for name in gone {
+        let legit = match op {
+            Op::Destroy { ws, .. } => ws.0 == name,
+            Op::Merge { .. } => true,
+            _ => false,
+        };
+        if legit {
+            plants.forget(&name);
+        }
+    }
+}
+
+/// Create the branch-attached `--into` target on first use: branch
+/// [`INTO_WS_TARGET_BRANCH`] forked from `main`, workspace [`INTO_WS_TARGET`]
+/// attached to it (what `maw ws attach-branch` is for).
+#[cfg(feature = "assurance")]
+fn ensure_attached_workspace(repo: &TestRepo) -> Result<(), String> {
+    if repo.workspace_exists(INTO_WS_TARGET) {
+        return Ok(());
+    }
+    let ok = |out: std::process::Output, what: &str| {
+        if out.status.success() {
+            Ok(())
+        } else {
+            Err(format!("harness: {what} failed: {}", output_text(&out)))
+        }
+    };
+    let branch = manifold_common::git_raw(
+        repo.root(),
+        &["branch", "-f", INTO_WS_TARGET_BRANCH, "refs/heads/main"],
+    );
+    ok(branch, "git branch")?;
+    ok(
+        repo.maw_raw_exact(&["ws", "create", INTO_WS_TARGET, "--from", "main"]),
+        "maw ws create (attached target)",
+    )?;
+    ok(
+        repo.maw_raw_exact(&["ws", "attach-branch", INTO_WS_TARGET, INTO_WS_TARGET_BRANCH]),
+        "maw ws attach-branch",
+    )
+}
+
+/// The default workspace as an `--into ws:<name>` merge must leave it.
+#[cfg(feature = "assurance")]
+struct IntoWsBefore {
+    name: String,
+    /// `(HEAD oid, symbolic HEAD, git status)` of the default workspace.
+    default_state: (String, String, String),
+    /// A merge journal was on disk before the op: its auto-recovery may
+    /// legitimately finish an earlier merge INTO DEFAULT, so the default's
+    /// state is not judged for this op.
+    journal_before: bool,
+}
+
+#[cfg(feature = "assurance")]
+fn default_ws_state(repo: &TestRepo) -> (String, String, String) {
+    let dir = repo.default_workspace();
+    let run = |args: &[&str]| {
+        String::from_utf8_lossy(&manifold_common::git_raw(&dir, args).stdout)
+            .trim()
+            .to_owned()
+    };
+    (
+        run(&["rev-parse", "HEAD"]),
+        run(&["symbolic-ref", "-q", "HEAD"]),
+        run(&["status", "--porcelain=v1", "--untracked-files=all"]),
+    )
+}
+
+/// Before an `--into ws:<name>` merge: ensure the target exists and record
+/// the default workspace's state. `Err` = the harness could not set up.
+#[cfg(feature = "assurance")]
+fn into_ws_before(repo: &TestRepo, op: &Op) -> Result<Option<IntoWsBefore>, String> {
+    let Op::Merge {
+        into: Target::Workspace(name),
+        ..
+    } = op
+    else {
+        return Ok(None);
+    };
+    ensure_attached_workspace(repo)?;
+    Ok(Some(IntoWsBefore {
+        name: name.clone(),
+        default_state: default_ws_state(repo),
+        journal_before: merge_journal_path(repo.root()).exists(),
+    }))
+}
+
+/// After an `--into ws:<name>` merge: the default workspace's HEAD, branch
+/// and worktree are unchanged, and (once the merge completed) the target is
+/// on its branch at the branch tip. Returns `(violations, judged_target)`.
+#[cfg(feature = "assurance")]
+fn into_ws_violations(
+    repo: &TestRepo,
+    before: &IntoWsBefore,
+    succeeded: bool,
+) -> (Vec<String>, bool) {
+    let mut out = Vec::new();
+    if !before.journal_before {
+        let after = default_ws_state(repo);
+        if after != before.default_state {
+            out.push(format!(
+                "IntoRootMoved: merge --into ws:{} changed the default workspace: (HEAD, branch, status) {:?} -> {:?}",
+                before.name, before.default_state, after
+            ));
+        }
+    }
+    if !succeeded || merge_journal_path(repo.root()).exists() {
+        return (out, false);
+    }
+    let target = repo.workspace_path(&before.name);
+    let run = |dir: &std::path::Path, args: &[&str]| {
+        String::from_utf8_lossy(&manifold_common::git_raw(dir, args).stdout)
+            .trim()
+            .to_owned()
+    };
+    let want_ref = format!("refs/heads/{INTO_WS_TARGET_BRANCH}");
+    let tip = run(repo.root(), &["rev-parse", &want_ref]);
+    let head = run(&target, &["rev-parse", "HEAD"]);
+    let sym = run(&target, &["symbolic-ref", "-q", "HEAD"]);
+    if head != tip || sym != want_ref {
+        out.push(format!(
+            "IntoTargetNotAtTip: after merge --into ws:{} the target is at {head} ({sym}), not at its branch tip {tip} ({want_ref})",
+            before.name
+        ));
+    }
+    (out, true)
+}
+
+/// bn-1ldwy: the bystander plants plus the `--into ws:<name>` checks, as one
+/// per-seed oracle: [`Self::before`] each op, [`Self::after`] each op.
+#[cfg(feature = "assurance")]
+struct BystanderIntoOracle {
+    plants: BystanderPlants,
+    pending: Option<IntoWsBefore>,
+    into_ws_merges: u64,
+    into_ws_merges_judged: u64,
+}
+
+#[cfg(feature = "assurance")]
+impl BystanderIntoOracle {
+    /// Install the ignore rules (common git dir, shared by every worktree;
+    /// the tracked trees are unchanged).
+    fn new(repo: &TestRepo) -> Result<Self, String> {
+        let common = String::from_utf8_lossy(
+            &manifold_common::git_raw(
+                repo.root(),
+                &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+            )
+            .stdout,
+        )
+        .trim()
+        .to_owned();
+        oracle_bystander::install_exclude_rules(std::path::Path::new(&common))
+            .map_err(|e| format!("harness: install exclude rules: {e}"))?;
+        Ok(Self {
+            plants: BystanderPlants::new(),
+            pending: None,
+            into_ws_merges: 0,
+            into_ws_merges_judged: 0,
+        })
+    }
+
+    /// Plant every not-yet-planted workspace; for an `--into ws:<name>` merge
+    /// create its target and record the default workspace's state.
+    fn before(&mut self, repo: &TestRepo, op: &Op) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some(v) = plant_bystanders(repo, &mut self.plants) {
+            out.push(v);
+        }
+        self.pending = match into_ws_before(repo, op) {
+            Ok(b) => b,
+            Err(e) => {
+                out.push(e);
+                None
+            }
+        };
+        out
+    }
+
+    /// Judge the plants and, for an `--into ws:<name>` merge, the default
+    /// workspace and the target.
+    fn after(&mut self, repo: &TestRepo, op: &Op, succeeded: bool) -> Vec<String> {
+        forget_destroyed(&mut self.plants, op);
+        let mut out: Vec<String> = self
+            .plants
+            .check()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        if let Some(b) = self.pending.take() {
+            self.into_ws_merges += 1;
+            let (vs, judged) = into_ws_violations(repo, &b, succeeded);
+            self.into_ws_merges_judged += u64::from(judged);
+            out.extend(vs);
+        }
+        out
     }
 }
 
@@ -1095,10 +1345,13 @@ fn run_seed(
     // bn-1jfui: the faulted tier biases dirty-trunk merges towards a crash in
     // the target update, so a displacement across a crash actually occurs.
     // Faults only: the ops are byte-identical to the unfaulted tier's.
+    // bn-1ldwy: some merges go `--into ws:sg1-attached` (side RNG: no op,
+    // fault or clock moves; pinned by PRODUCTION_TIER_OP_STREAM_DIGEST).
     let mut profile = ConditionProfile::default()
         .with_advance_weight(8)
         .with_escape_weight(escape_weight)
-        .with_corrupt_weight(corrupt_weight);
+        .with_corrupt_weight(corrupt_weight)
+        .with_into_ws_pct(PRODUCTION_TIER_INTO_WS_PCT);
     if inject_faults {
         // bn-36chi: 80 (was 60). The pool of target-update windows grew
         // from 4 to 7 entries, which reshuffled the drawn sites; at 60 the
@@ -1127,10 +1380,18 @@ fn run_seed(
     // corrupt_weight=0 runs pay nothing.
     let mut masked_oracle = MaskedStalePreservation::new();
     let mut last_epoch = repo.current_epoch();
+    // bn-1ldwy: bystander plants + `--into ws:<name>` checks.
+    let mut bystander = match BystanderIntoOracle::new(&repo) {
+        Ok(b) => b,
+        Err(e) => return vec![format!("seed={seed}: {e}")],
+    };
 
     for (i, step) in plan.steps.iter().enumerate() {
         let op = &step.op;
         let name = op_name(op);
+        for v in bystander.before(&repo, op) {
+            violations.push(format!("seed={seed} step={i} op={name} {v}"));
+        }
 
         live.ops_attempted += 1;
         // Decide whether this step is faulted. Faults only attach to Merge/Commit
@@ -1308,7 +1569,14 @@ fn run_seed(
                 "seed={seed} step={i} op={name} MaskedStalePreservation: {v}"
             ));
         }
+        // --- bn-1ldwy bystander + `--into ws:<name>` oracles ---
+        for v in bystander.after(&repo, op, succeeded) {
+            violations.push(format!("seed={seed} step={i} op={name} {v}"));
+        }
     }
+    live.bystander_checks += bystander.plants.checks();
+    live.into_ws_merges += bystander.into_ws_merges;
+    live.into_ws_merges_judged += bystander.into_ws_merges_judged;
 
     if let Ok(dir) = std::env::var("DST_DEBUG_DIR") {
         let dst = std::path::Path::new(&dir).join(format!("repo-{}-{seed}", layout.label()));
@@ -1427,6 +1695,7 @@ fn drive_tier(
          {} displacement judgements ({} reported, {} deferred across a crash, \
          bn-2zubk); {} seeds with validation configured; \
          fault sites (armed/fired): {}; \
+         {} bystander checks, {} --into ws merges ({} judged at the target) (bn-1ldwy); \
          {} violations over N={} trials \
          (Wilson 95% UB on per-op-step violation rate = {:.3e})",
         layout.label(),
@@ -1456,6 +1725,9 @@ fn drive_tier(
             .map(|(k, (a, f))| format!("{}={a}/{f}", k.trim_start_matches("FP_")))
             .collect::<Vec<_>>()
             .join(" "),
+        live.bystander_checks,
+        live.into_ws_merges,
+        live.into_ws_merges_judged,
         all_violations.len(),
         n_trials,
         wilson_ub,
@@ -1516,6 +1788,19 @@ fn assert_shared_liveness(live: &Liveness, count: u64, n_steps: usize) {
          {} ws created). Either no workspace was ever expected-clean or the \
          workspace enumeration is broken — investigate before trusting a pass.",
         live.ws_created,
+    );
+
+    // bn-1ldwy non-vacuity: the bystander plants were judged, and `--into
+    // ws:<name>` merges ran and at least one completed (judged at its target).
+    assert!(
+        live.bystander_checks > 0,
+        "LIVENESS FAILURE (bn-1ldwy): zero bystander plant checks across {count} seeds"
+    );
+    assert!(
+        live.into_ws_merges_judged > 0,
+        "LIVENESS FAILURE (bn-1ldwy): {} `--into ws:<name>` merges across {count} seeds \
+         ({n_steps} steps/seed) but none completed and was judged at its target",
+        live.into_ws_merges,
     );
 
     // Non-vacuity for the Advance path: with advance_weight>0 enabled, the
@@ -1812,12 +2097,17 @@ fn drive_plan_on(
     let mut masked_oracle = MaskedStalePreservation::new();
     let mut masked_paths: Vec<(String, String)> = Vec::new();
     let mut violations = Vec::new();
+    // bn-1ldwy: bystander plants + `--into ws:<name>` checks.
+    let mut bystander = BystanderIntoOracle::new(repo).expect("bystander setup");
 
     for (i, step) in plan.steps.iter().enumerate() {
         let op = &step.op;
         let name = op_name(op);
         for (path, target) in before_step(repo, i) {
             displacement_oracle.record_dirty_symlink(&path, &target);
+        }
+        for v in bystander.before(repo, op) {
+            violations.push(format!("step={i} op={name} {v}"));
         }
         let mut crashed = false;
         let gc_ctx = gc_sweep_ctx(repo, op);
@@ -1898,6 +2188,9 @@ fn drive_plan_on(
         }
         for v in clean_materialization.check_step(repo.root(), op, succeeded) {
             violations.push(format!("step={i} op={name} CleanMaterialization: {v}"));
+        }
+        for v in bystander.after(repo, op, succeeded) {
+            violations.push(format!("step={i} op={name} {v}"));
         }
     }
 
@@ -2453,6 +2746,159 @@ fn bn_1sbjf_crash_after_default_checkout_is_recovered() {
             run.violations.join("\n"),
         );
         assert_bn_1sbjf_target_state(&repo, &plan, &[], &ctx);
+    }
+}
+
+/// The [`bn_1ldwy_crashed_into_ws_merge_recovers_into_its_target`] plan.
+#[cfg(feature = "assurance")]
+fn bn_1ldwy_into_ws_crash_plan() -> maw::assurance::scenario::ScenarioPlan {
+    use maw::assurance::scenario::{FileEdit, PlannedStep, ScenarioPlan, Seeded, WsId};
+    let into = Target::Workspace(INTO_WS_TARGET.to_owned());
+    let ops: Vec<(Op, FaultSpec)> = vec![
+        (
+            Op::WsCreate {
+                ws: WsId::slot(0),
+                from: BaseRef::Main,
+            },
+            FaultSpec::None,
+        ),
+        (
+            Op::EditFiles {
+                ws: WsId::slot(0),
+                files: vec![FileEdit::write("ws-0/a.txt", "a\n")],
+            },
+            FaultSpec::None,
+        ),
+        (
+            Op::Commit {
+                ws: WsId::slot(0),
+                msg: Seeded("a".to_owned()),
+            },
+            FaultSpec::None,
+        ),
+        (
+            Op::Merge {
+                srcs: vec![WsId::slot(0)],
+                into: into.clone(),
+                destroy: false,
+            },
+            FaultSpec::Failpoint {
+                name: "FP_CLEANUP_BEFORE_DEFAULT_CHECKOUT".to_owned(),
+                phase: "cleanup".to_owned(),
+            },
+        ),
+        (
+            Op::WsCreate {
+                ws: WsId::slot(1),
+                from: BaseRef::Main,
+            },
+            FaultSpec::None,
+        ),
+        (
+            Op::EditFiles {
+                ws: WsId::slot(1),
+                files: vec![FileEdit::write("ws-1/b.txt", "b\n")],
+            },
+            FaultSpec::None,
+        ),
+        (
+            Op::Commit {
+                ws: WsId::slot(1),
+                msg: Seeded("b".to_owned()),
+            },
+            FaultSpec::None,
+        ),
+        (
+            Op::Merge {
+                srcs: vec![WsId::slot(1)],
+                into,
+                destroy: false,
+            },
+            FaultSpec::None,
+        ),
+    ];
+    ScenarioPlan {
+        seed: 0x1_1D3A,
+        profile: ConditionProfile::default(),
+        steps: ops
+            .into_iter()
+            .enumerate()
+            .map(|(index, (op, fault))| PlannedStep {
+                index,
+                op,
+                fault,
+                git_time: 1_700_000_000 + i64::try_from(index).unwrap_or(0),
+            })
+            .collect(),
+    }
+}
+
+/// bn-1ldwy: a `--into ws:<name>` merge crashes after COMMIT
+/// (`FP_CLEANUP_BEFORE_DEFAULT_CHECKOUT`, before its target checkout); the
+/// next `maw ws merge` recovers it. The recovery must finish the checkout IN
+/// THE TARGET workspace (bn-38xw0's `recover.rs` fix): the default workspace
+/// stays on `main` at its commit, and the target ends on its branch tip with
+/// both merges' content. The random faulted tier rarely lines up this crash
+/// and a recovery, so it is pinned here. Reverting the bn-38xw0 `recover.rs`
+/// target resolution (`default_target_path`) turns this RED.
+#[cfg(feature = "assurance")]
+#[test]
+#[ignore = "heavyweight: builds a --features failpoints maw binary. Run via just sg1-production-tier-faults"]
+fn bn_1ldwy_crashed_into_ws_merge_recovers_into_its_target() {
+    let plan = bn_1ldwy_into_ws_crash_plan();
+    for layout in Layout::ALL {
+        let tag = layout.label();
+        let repo = TestRepo::with_layout(layout);
+        repo.seed_files(&[("base.txt", "base content\n")]);
+        let root_before = default_ws_state(&repo);
+        let (run, faulted) = drive_plan_on(&repo, &plan, true, &mut |_, _| Vec::new());
+        assert_eq!(faulted.len(), 1, "[{tag}] exactly one faulted step");
+        let f = &faulted[0];
+        let ctx = format!(
+            "[{tag}] faulted step {} ({}), ok={}\n{}",
+            f.index, f.spec, f.succeeded, f.output
+        );
+        assert!(
+            !f.succeeded,
+            "NON-VACUITY: the --into merge must crash\n{ctx}"
+        );
+        assert!(
+            f.journal_after,
+            "NON-VACUITY: the crash must leave the merge journal\n{ctx}"
+        );
+        assert!(
+            run.violations.is_empty(),
+            "bn-1ldwy: oracle violations after a crashed --into ws merge:\n{}\n{ctx}",
+            run.violations.join("\n"),
+        );
+        assert!(
+            !merge_journal_path(repo.root()).exists(),
+            "the journal was recovered\n{ctx}"
+        );
+        let root_after = default_ws_state(&repo);
+        assert_eq!(
+            (&root_after.0, &root_after.1),
+            (&root_before.0, &root_before.1),
+            "the default workspace's HEAD/branch moved\n{ctx}"
+        );
+        let target = repo.workspace_path(INTO_WS_TARGET);
+        for f in ["ws-0/a.txt", "ws-1/b.txt"] {
+            assert!(target.join(f).is_file(), "target lacks {f}\n{ctx}");
+            assert!(
+                !repo.default_workspace().join(f).exists(),
+                "default got {f}\n{ctx}"
+            );
+        }
+        let head = |dir: &std::path::Path, rev: &str| {
+            String::from_utf8_lossy(&manifold_common::git_raw(dir, &["rev-parse", rev]).stdout)
+                .trim()
+                .to_owned()
+        };
+        assert_eq!(
+            head(&target, "HEAD"),
+            head(repo.root(), &format!("refs/heads/{INTO_WS_TARGET_BRANCH}")),
+            "the target is not at its branch tip\n{ctx}"
+        );
     }
 }
 

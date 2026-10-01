@@ -52,7 +52,7 @@ begin() {
 # The real harness's end line: the allocated range plus the canonical seed.
 # The evidence counters are what a healthy trunk-tier harness reports for
 # SLOT_SEEDS=10 (bn-36chi evidence floor: all at or above it).
-TRUNK_OK="trunk_updates=30 trunk_crashes=6 dirty_trunk_merges=27 displacement_checks=91 replay_checks=200 trunk_drains=1"
+TRUNK_OK="trunk_updates=30 trunk_crashes=6 dirty_trunk_merges=27 displacement_checks=91 replay_checks=200 trunk_drains=1 bystander_checks=7000 into_ws_merges=7"
 end_clean() {
   local n=$(( ${1:-$SG1_NIGHTLY_SEEDS} + 1 ))
   echo "[sg1] nightly soak end: seeds=$n clean=$n violations=0 driver_total=1s wall=1s oracle_a_checks=55 oracle_b_checks=55 witnesses=17 $TRUNK_OK harness_errors=0"
@@ -84,7 +84,7 @@ case "${STUB_MODE:?}" in
     exit 0 ;;
   clean_evidence)
     begin
-    echo "[sg1] nightly soak end: seeds=$((SG1_NIGHTLY_SEEDS + 1)) clean=$((SG1_NIGHTLY_SEEDS + 1)) violations=0 driver_total=1s wall=1s oracle_a_checks=55 oracle_b_checks=55 witnesses=17 workspaces_observed=9 commits_observed=6 trunk_writes=40 trunk_updates=12 trunk_crashes=2 dirty_trunk_merges=9 displacement_checks=31 replay_judgements=10 replay_checks=77 trunk_drains=3 harness_errors=0"
+    echo "[sg1] nightly soak end: seeds=$((SG1_NIGHTLY_SEEDS + 1)) clean=$((SG1_NIGHTLY_SEEDS + 1)) violations=0 driver_total=1s wall=1s oracle_a_checks=55 oracle_b_checks=55 witnesses=17 workspaces_observed=9 commits_observed=6 trunk_writes=40 trunk_updates=12 trunk_crashes=2 dirty_trunk_merges=9 displacement_checks=31 replay_judgements=10 replay_checks=77 trunk_drains=3 bystander_checks=1000 into_ws_merges=1 harness_errors=0"
     exit 0 ;;
   clean_no_trunk)
     # A pre-bn-1h9ue harness: no trunk counters at all.
@@ -95,7 +95,13 @@ case "${STUB_MODE:?}" in
     # Clean and non-vacuous per seed, but the campaign stopped crashing the
     # target update (e.g. a generator change zeroed the crash windows).
     begin
-    echo "[sg1] nightly soak end: seeds=$((SG1_NIGHTLY_SEEDS + 1)) clean=$((SG1_NIGHTLY_SEEDS + 1)) violations=0 driver_total=1s wall=1s oracle_a_checks=55 oracle_b_checks=55 witnesses=17 trunk_updates=30 trunk_crashes=0 dirty_trunk_merges=27 displacement_checks=91 replay_checks=200 trunk_drains=0 harness_errors=0"
+    echo "[sg1] nightly soak end: seeds=$((SG1_NIGHTLY_SEEDS + 1)) clean=$((SG1_NIGHTLY_SEEDS + 1)) violations=0 driver_total=1s wall=1s oracle_a_checks=55 oracle_b_checks=55 witnesses=17 trunk_updates=30 trunk_crashes=0 dirty_trunk_merges=27 displacement_checks=91 replay_checks=200 trunk_drains=0 bystander_checks=7000 into_ws_merges=7 harness_errors=0"
+    exit 0 ;;
+  clean_no_into_ws)
+    # bn-1ldwy: clean, but the campaign stopped generating `--into ws:<name>`
+    # merges (e.g. a generator change zeroed `into_ws_pct`).
+    begin
+    echo "[sg1] nightly soak end: seeds=$((SG1_NIGHTLY_SEEDS + 1)) clean=$((SG1_NIGHTLY_SEEDS + 1)) violations=0 driver_total=1s wall=1s oracle_a_checks=55 oracle_b_checks=55 witnesses=17 trunk_updates=30 trunk_crashes=6 dirty_trunk_merges=27 displacement_checks=91 replay_checks=200 trunk_drains=1 bystander_checks=7000 into_ws_merges=0 harness_errors=0"
     exit 0 ;;
   harness_error)
     echo "[sg1] HARNESS-ERROR seed=3 (oracles did not judge this seed; counted as a violation): HarnessError(..)"
@@ -379,6 +385,9 @@ fn clean_rows_record_evidence_totals() {
     assert_eq!(new["displacement_checks"], 31);
     assert_eq!(new["replay_checks"], 77);
     assert_eq!(new["trunk_drains"], 3);
+    // bn-1ldwy: bystander / `--into ws:<name>` evidence.
+    assert_eq!(new["bystander_checks"], 1000);
+    assert_eq!(new["into_ws_merges"], 1);
     let old: serde_json::Value = serde_json::from_str(&ledger[1]).expect("JSON");
     assert_eq!(old["status"], "clean");
     assert!(old["oracle_a_checks"].is_null(), "{old}");
@@ -494,6 +503,7 @@ fn clean_slots_below_the_trunk_evidence_floor_stop_the_campaign() {
     }
     for (mode, short) in [
         ("clean_no_crashes", "trunk_crashes=0<1"),
+        ("clean_no_into_ws", "into_ws_merges=0<1"),
         ("clean_no_trunk", "trunk_updates=null<10"),
         ("clean_evidence", ""),
     ] {

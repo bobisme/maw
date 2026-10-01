@@ -74,6 +74,14 @@ pub mod oracle_a;
 /// `notes/sg1-dst-architecture.md` §4.2 for the harness integration point.
 #[cfg(feature = "oracles")]
 pub mod oracle_b;
+/// **Bystander oracle** (bn-1ldwy): untracked/ignored content survives ops.
+///
+/// Empty untracked directories, nested empty directories under an ignored
+/// `target/`, and ignored files planted in every live workspace must survive
+/// every op that does not destroy that workspace (the bn-38xw0 class,
+/// invisible to every git-visible oracle).
+#[cfg(feature = "oracles")]
+pub mod oracle_bystander;
 /// **Escape-path oracles** for the 2026-07 field-report bug classes (bn-2bcx).
 ///
 /// Three targeted oracles closing the DST gaps the 2026-07 escapes slipped

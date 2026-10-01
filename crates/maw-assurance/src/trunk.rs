@@ -45,6 +45,13 @@
 //!   plan's LAST merge is recovered by an end-of-drive drain
 //!   (`InProcDriver::drain_trunk`, bn-3adck) — before it, ~16% of 64-step soak
 //!   seeds ended with a pending update nobody recovered or judged.
+//! - bn-1ldwy: a `--into ws:<name>` merge lands on the attached workspace's
+//!   branch and runs the production update for THAT worktree
+//!   (`ws_name`/`branch` of the request, `target_updates_epoch = false`),
+//!   always unfaulted. The target path is the harness's, so the bn-38xw0
+//!   target-resolution bug in `maw ws merge` / `recover.rs` is not reachable
+//!   here; the production-code DST tier covers it (`--into ws:sg1-attached`
+//!   merges plus `bn_1ldwy_crashed_into_ws_merge_recovers_into_its_target`).
 //! - Five crash windows are inside the production update
 //!   ([`crate::scenario::TARGET_UPDATE_WINDOWS`]):
 //!   `FP_UPDATE_DEFAULT_BEFORE_SNAPSHOT` (the handled snapshot-failed
@@ -142,6 +149,24 @@ pub struct TrunkUpdateRequest {
     pub sources: Vec<String>,
     /// `MAW_FP` spec armed for this run (`None` = no fault).
     pub maw_fp: Option<String>,
+    /// The target workspace's name (bn-1ldwy): `default`, or the attached
+    /// workspace of a `--into ws:<name>` merge (then `default_ws_path` is that
+    /// workspace's worktree and `branch` its branch).
+    #[serde(default = "default_ws_name")]
+    pub ws_name: String,
+    /// Whether the merge advanced the epoch (`--into default`) rather than
+    /// only the target's branch (`--into ws:<name>`), as `maw ws merge`
+    /// passes it to the target update.
+    #[serde(default = "yes")]
+    pub target_updates_epoch: bool,
+}
+
+fn default_ws_name() -> String {
+    crate::in_proc::DEFAULT_WS.to_owned()
+}
+
+const fn yes() -> bool {
+    true
 }
 
 /// What one run of the target update did.
@@ -1338,6 +1363,8 @@ mod tests {
             epoch_after: "b".to_owned(),
             sources: vec!["ws-1".to_owned()],
             maw_fp: fp.map(str::to_owned),
+            ws_name: "default".to_owned(),
+            target_updates_epoch: true,
         };
         let abort = Some("FP_CLEANUP_AFTER_DEFAULT_CHECKOUT=abort");
 

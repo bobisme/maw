@@ -110,9 +110,11 @@ use crate::infra::{self, InfraFailure};
 use crate::oracle::{AssuranceState, AssuranceViolation, WorkspaceStatus, capture_state};
 use crate::oracle_a::{OracleA, StepReport};
 use crate::oracle_b::{self, OracleBViolation};
+use crate::oracle_bystander::{self, BystanderPlants, BystanderViolation};
 use crate::oracle_escape::{EscapeViolation, TrunkDirtyDisplacement, TrunkDirtyPreservation};
 use crate::scenario::{
-    BaseRef, FaultSpec, FileEdit, Op, PlannedStep, ScenarioPlan, Seeded, Target, WsId,
+    BaseRef, FaultSpec, FileEdit, INTO_WS_TARGET_BRANCH, Op, PlannedStep, ScenarioPlan, Seeded,
+    Target, WsId,
 };
 use crate::trunk::{
     self, EntryMap, ReplayMismatch, TrunkUpdateOutcome, TrunkUpdateRequest, TrunkUpdater,
@@ -141,6 +143,11 @@ pub enum StepVerdict {
     /// `TrunkDirtyDisplacement` or the `TrunkReplayFaithfulness` reference
     /// model ([`crate::trunk::judge_replay`]).
     Trunk(TrunkClass),
+    /// A bystander oracle tripped (bn-1ldwy): an untracked/ignored plant in a
+    /// workspace the op did not destroy is gone ([`crate::oracle_bystander`]),
+    /// or a `--into ws:<name>` merge moved the default workspace or left its
+    /// target off its branch tip.
+    Bystander(BystanderClass),
     /// The harness itself malfunctioned (bn-25pac): a plan step could not
     /// be applied, the post-step state could not be read, an oracle
     /// returned a tooling error, or the seed ended with vacuous oracle
@@ -233,6 +240,47 @@ impl TrunkClass {
     }
 }
 
+/// Class signature for a bystander violation (bn-1ldwy). Equivalence is
+/// `(kind, entity)`; `detail` is informational only.
+#[derive(Clone, Debug)]
+pub struct BystanderClass {
+    /// `"BystanderLost"` (a plant is gone), `"IntoRootMoved"` (a `--into
+    /// ws:<name>` merge changed the default workspace's HEAD, branch or
+    /// worktree), `"IntoTargetNotAtTip"`, `"IntoTargetUpdateFailed"` or
+    /// `"IntoTargetReplayMismatch"`.
+    pub kind: &'static str,
+    /// `<workspace>/<plant>` for a lost plant; the workspace (or the target
+    /// path) otherwise.
+    pub entity: String,
+    /// Human-readable detail (NOT part of the equivalence key).
+    pub detail: String,
+}
+
+impl PartialEq for BystanderClass {
+    fn eq(&self, other: &Self) -> bool {
+        self.kind == other.kind && self.entity == other.entity
+    }
+}
+impl Eq for BystanderClass {}
+
+impl BystanderClass {
+    fn from_violation(v: &BystanderViolation) -> Self {
+        Self {
+            kind: "BystanderLost",
+            entity: format!("{}/{}", v.workspace, v.plant),
+            detail: v.to_string(),
+        }
+    }
+
+    fn into_ws(kind: &'static str, entity: impl Into<String>, detail: impl Into<String>) -> Self {
+        Self {
+            kind,
+            entity: entity.into(),
+            detail: detail.into(),
+        }
+    }
+}
+
 /// Class signature for an Oracle A violation — enum-variant + offending
 /// entity. The shrinker keeps a reduction iff this matches the original.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -275,6 +323,7 @@ impl StepVerdict {
             (Self::OracleA(a), Self::OracleA(b)) => a == b,
             (Self::OracleB(a), Self::OracleB(b)) => a == b,
             (Self::Trunk(a), Self::Trunk(b)) => a == b,
+            (Self::Bystander(a), Self::Bystander(b)) => a == b,
             (Self::HarnessError(a), Self::HarnessError(b)) => a == b,
             _ => false,
         }
@@ -288,6 +337,7 @@ impl StepVerdict {
             Self::OracleA(a) => (a.kind, a.oid.clone()),
             Self::OracleB(b) => (b.kind, b.entity.clone()),
             Self::Trunk(t) => (t.kind, t.path.clone()),
+            Self::Bystander(b) => (b.kind, b.entity.clone()),
             Self::HarnessError(h) => ("HarnessError", format!("{}: {}", h.site, h.detail)),
         }
     }
@@ -417,6 +467,17 @@ pub struct InProcDriver {
     /// target update after every merge is the PRODUCTION code. `None` when no
     /// [`TrunkUpdater`] is installed (the legacy ref-shape-only model).
     trunk: Option<TrunkTier>,
+    /// bn-1ldwy: untracked/ignored plants in every live workspace (the repo
+    /// root, the default worktree, every in-proc workspace directory and the
+    /// attached `--into ws:<name>` target), judged after every step.
+    bystander: BystanderPlants,
+    /// bn-1ldwy: the first `--into ws:<name>` violation of this step.
+    step_into: Option<BystanderClass>,
+    /// Test-only: point the attached target's update at the DEFAULT worktree
+    /// (the bn-38xw0 `--into ws:<name>` target resolution), to prove the
+    /// `--into` checks fire.
+    #[cfg(test)]
+    test_into_targets_default: bool,
     /// Test-only fault knob: pretend the per-step workspace observation
     /// saw no workspaces (the historical `unwrap_or_default` fail-open
     /// class), so the vacuity guard can be proven to fire.
@@ -427,6 +488,10 @@ pub struct InProcDriver {
 /// Name of the default workspace (its worktree is `<root>/ws/default`). No
 /// generator slot can collide with it (slots are `ws-<n>`).
 pub const DEFAULT_WS: &str = "default";
+
+/// Bystander name of the repo root's plants (bn-1ldwy). Not a workspace name
+/// any generator or maw can produce.
+const ROOT_PLANT: &str = "<root>";
 
 /// The dirty-trunk tier's state (bn-1h9ue). See [`crate::trunk`].
 struct TrunkTier {
@@ -516,6 +581,13 @@ pub struct DriveStats {
     /// End-of-drive recoveries of a target update the last merge's crash left
     /// pending (bn-3adck; see `InProcDriver::drain_trunk`).
     pub trunk_drains: usize,
+    // --- bystander oracle (bn-1ldwy) ---
+    /// Per-plant bystander judgements (3 per planted workspace per step).
+    pub bystander_checks: usize,
+    /// `--into ws:<name>` merges whose production target update ran and was
+    /// judged (default HEAD/branch/worktree unchanged, target at its tip,
+    /// replay model on the target).
+    pub into_ws_merges: usize,
 }
 
 impl DriveStats {
@@ -563,6 +635,14 @@ impl DriveStats {
                 ),
             ));
         }
+        // bn-1ldwy: the repo root is planted at init, so every judged step
+        // makes bystander judgements.
+        if self.bystander_checks == 0 {
+            return Some(HarnessErrorClass::new(
+                "vacuous_bystander",
+                "seed ended with bystander_checks=0 (no plant was ever judged)",
+            ));
+        }
         if self.commits_observed > 0 && self.witnesses == 0 {
             return Some(HarnessErrorClass::new(
                 "vacuous_witnesses",
@@ -592,6 +672,8 @@ impl DriveStats {
         self.displacement_checks += other.displacement_checks;
         self.replay_judgements += other.replay_judgements;
         self.replay_checks += other.replay_checks;
+        self.bystander_checks += other.bystander_checks;
+        self.into_ws_merges += other.into_ws_merges;
     }
 }
 
@@ -608,6 +690,14 @@ impl InProcDriver {
             None => None,
         };
         let oracle_a = OracleA::new(&root);
+        // bn-1ldwy: ignore rules in the common git dir (every worktree), then
+        // plant the root (and the default worktree, when there is one).
+        oracle_bystander::install_exclude_rules(&root.join(".git"))?;
+        let mut bystander = BystanderPlants::new();
+        bystander.plant(ROOT_PLANT, &root)?;
+        if let Some(t) = &trunk {
+            bystander.plant(DEFAULT_WS, &t.ws_path)?;
+        }
         Ok(Self {
             repo,
             root_oid,
@@ -616,6 +706,10 @@ impl InProcDriver {
             stats: DriveStats::default(),
             pending_evidence: std::collections::BTreeMap::new(),
             trunk,
+            bystander,
+            step_into: None,
+            #[cfg(test)]
+            test_into_targets_default: false,
             #[cfg(test)]
             test_blind_ws_observation: false,
         })
@@ -627,7 +721,9 @@ impl InProcDriver {
         let mut d = Self::new()?;
         if d.trunk.is_none() {
             let root = d.repo.path().to_path_buf();
-            d.trunk = Some(Self::init_trunk(&root, updater)?);
+            let t = Self::init_trunk(&root, updater)?;
+            d.bystander.plant(DEFAULT_WS, &t.ws_path)?;
+            d.trunk = Some(t);
         }
         Ok(d)
     }
@@ -773,6 +869,16 @@ impl InProcDriver {
                     stats: self.final_stats(),
                 };
             }
+            // bn-1ldwy: the bystander plants judge EVERY step in both modes
+            // (a plant swept by step k may be invisible again by the end, so
+            // a final-only check could not reproduce it).
+            if let Some(verdict) = self.check_bystander() {
+                return DriveOutcome {
+                    verdict,
+                    steps_replayed,
+                    stats: self.final_stats(),
+                };
+            }
             if check_each_step {
                 let verdict = self.check_oracles(i);
                 if verdict.is_violation() {
@@ -823,6 +929,7 @@ impl InProcDriver {
     fn final_stats(&self) -> DriveStats {
         DriveStats {
             witnesses: self.oracle_a.witness_count(),
+            bystander_checks: usize::try_from(self.bystander.checks()).unwrap_or(usize::MAX),
             ..self.stats
         }
     }
@@ -901,6 +1008,11 @@ impl InProcDriver {
             // in-proc workspace (it has no refs/manifold/ws/<name> state
             // ref); the dirty-trunk oracles judge it.
             if self.trunk.is_some() && name == DEFAULT_WS {
+                continue;
+            }
+            // bn-1ldwy: likewise the attached `--into ws:<name>` target, a
+            // real worktree on its own branch with no in-proc state ref.
+            if self.trunk.is_some() && name == crate::scenario::INTO_WS_TARGET {
                 continue;
             }
             let head_oid = match resolve_ref(&root, &refs_workspace_state(&name)) {
@@ -1013,6 +1125,7 @@ impl InProcDriver {
         match &step.op {
             Op::WsCreate { ws, from } => {
                 self.do_ws_create(&root, ws, from, &env)?;
+                self.bystander.plant(&ws.0, &root.join("ws").join(&ws.0))?;
                 self.note_evidence(&ws.0, 1, 0);
                 Ok(())
             }
@@ -1039,6 +1152,7 @@ impl InProcDriver {
             Op::Destroy { ws, force: _ } => self.do_destroy(&root, ws, &env),
             Op::Recover { ws, to } => {
                 if self.do_recover(&root, ws, to, &env)? {
+                    self.bystander.plant(&to.0, &root.join("ws").join(&to.0))?;
                     self.note_evidence(&to.0, 1, 0);
                 }
                 Ok(())
@@ -1144,7 +1258,13 @@ impl InProcDriver {
             return Ok(false); // destroyed in flight (modelled no-op)
         }
         let mut entries = walk_entries(&ws_dir)?;
-        entries.retain(|e| e.rel != ".maw-ws" && !e.rel.starts_with(".git"));
+        // bn-1ldwy: the bystander plants are ignored/empty — git would never
+        // commit them.
+        entries.retain(|e| {
+            e.rel != ".maw-ws"
+                && !e.rel.starts_with(".git")
+                && !oracle_bystander::is_plant_path(&e.rel)
+        });
         if entries.is_empty() {
             return Ok(false); // nothing edited yet (modelled no-op)
         }
@@ -1206,7 +1326,6 @@ impl InProcDriver {
         fault: &FaultSpec,
         env: &[(String, String)],
     ) -> std::io::Result<()> {
-        let _ = into; // we only model `Target::Default`
         // bn-1h9ue: `maw ws merge` first recovers an interrupted merge —
         // here, the target update a crash left unfinished.
         let recovering = Op::Merge {
@@ -1215,6 +1334,11 @@ impl InProcDriver {
             destroy,
         };
         self.recover_trunk(root, &recovering)?;
+        // bn-1ldwy: `--into ws:<name>` (`Target::Change` is never generated
+        // and is modelled as a merge into the default, as before).
+        if let Target::Workspace(name) = into {
+            return self.do_merge_into_ws(root, srcs, name, destroy, fault, env);
+        }
         // The merge's effect: advance main + refs/manifold/epoch/current
         // to the last source's tip; bump the per-ws epoch refs of
         // non-sources to mark them stale; optionally destroy sources.
@@ -1474,8 +1598,15 @@ impl InProcDriver {
         Ok(())
     }
 
-    fn do_destroy(&self, root: &Path, ws: &WsId, env: &[(String, String)]) -> std::io::Result<()> {
+    fn do_destroy(
+        &mut self,
+        root: &Path,
+        ws: &WsId,
+        env: &[(String, String)],
+    ) -> std::io::Result<()> {
         let _ = env;
+        // bn-1ldwy: a destroyed workspace's plants go with it.
+        self.bystander.forget(&ws.0);
         let ws_dir = root.join("ws").join(&ws.0);
         // Pin a recovery ref BEFORE tearing refs down (well-behaved destroy).
         if let Some(tip) = resolve_ref(root, &refs_workspace_state(&ws.0))? {
@@ -1556,8 +1687,15 @@ impl InProcDriver {
         Ok(true)
     }
 
-    fn apply_planted_defect(&self, defect: &PlantedDefect, _step: &PlannedStep) {
+    fn apply_planted_defect(&mut self, defect: &PlantedDefect, _step: &PlannedStep) {
         let root = self.repo.path().to_path_buf();
+        // The plants remove the workspace directory (by design, not a
+        // bystander loss).
+        match defect {
+            PlantedDefect::WorkLoss { ws } | PlantedDefect::DanglingHeadRef { ws } => {
+                self.bystander.forget(ws);
+            }
+        }
         match defect {
             PlantedDefect::WorkLoss { ws } => {
                 // Snapshot the tip's blob OIDs so we know what we're losing.
@@ -1659,6 +1797,216 @@ impl InProcDriver {
 }
 
 impl InProcDriver {
+    /// bn-1ldwy: `maw ws merge <srcs> --into ws:<name>`. The merge commit
+    /// lands on the attached workspace's branch ([`INTO_WS_TARGET_BRANCH`]);
+    /// `main`, the epoch and the default worktree must not move. With the
+    /// dirty-trunk tier on, the attached workspace is a real worktree (created
+    /// on first use, forked from `main`) and its target update is the
+    /// PRODUCTION `update_default_workspace` for that workspace, judged by:
+    ///
+    /// - the default worktree's HEAD, branch and every on-disk entry are
+    ///   unchanged by the update (the bn-38xw0 class: the update ran over the
+    ///   repo root);
+    /// - the target worktree is ON its branch, at the merged commit;
+    /// - the replay model ([`trunk::judge_replay`]) on the target — the
+    ///   target is never edited, so the merged tree plus its bystander plants
+    ///   must be on disk.
+    ///
+    /// Modelling gap (documented): a fault on an `--into` merge only skips the
+    /// cleanup destroy, as for any merge; the target update runs unfaulted. The
+    /// production faulted tier crashes `--into` merges for real.
+    fn do_merge_into_ws(
+        &mut self,
+        root: &Path,
+        srcs: &[WsId],
+        name: &str,
+        destroy: bool,
+        fault: &FaultSpec,
+        env: &[(String, String)],
+    ) -> std::io::Result<()> {
+        let Some(last) = srcs.last() else {
+            return Ok(());
+        };
+        let Some(new_tip) = resolve_ref(root, &refs_workspace_state(&last.0))? else {
+            return Ok(()); // no tip to merge — modelled no-op, as for default
+        };
+        let branch_ref = format!("refs/heads/{INTO_WS_TARGET_BRANCH}");
+        if resolve_ref(root, &branch_ref)?.is_none() {
+            let main = git_capture(root, &["rev-parse", "refs/heads/main"])?;
+            run_git(root, &["update-ref", &branch_ref, &main])?;
+        }
+        let ws_path = root.join("ws").join(name);
+        if self.trunk.is_some() && !ws_path.exists() {
+            let ws_arg = ws_path.to_string_lossy().into_owned();
+            run_git(
+                root,
+                &["worktree", "add", "-q", &ws_arg, INTO_WS_TARGET_BRANCH],
+            )?;
+            self.bystander.plant(name, &ws_path)?;
+        }
+        let prev = git_capture(root, &["rev-parse", &branch_ref])?;
+        let merge_tree = git_capture(root, &["rev-parse", &format!("{new_tip}^{{tree}}")])?;
+        let merge_msg = format!(
+            "merge {srcs:?} -> ws:{name} (in-proc-driver)",
+            srcs = srcs.iter().map(|w| &w.0).collect::<Vec<_>>()
+        );
+        let merge_commit = git_pipe_env(
+            root,
+            &["commit-tree", &merge_tree, "-p", &prev, "-m", &merge_msg],
+            &[],
+            env,
+        )?;
+        run_git(root, &["update-ref", &branch_ref, &merge_commit])?;
+        if let Some(t) = self.trunk.as_ref() {
+            let sources: Vec<String> = srcs.iter().map(|w| w.0.clone()).collect();
+            #[cfg(test)]
+            let target_path = if self.test_into_targets_default {
+                t.ws_path.clone()
+            } else {
+                ws_path.clone()
+            };
+            #[cfg(not(test))]
+            let target_path = ws_path.clone();
+            let verdict = Self::run_into_ws_update(
+                t,
+                root,
+                name,
+                &target_path,
+                &prev,
+                &merge_commit,
+                sources,
+            )?;
+            self.stats.into_ws_merges += 1;
+            if self.step_into.is_none() {
+                self.step_into = verdict;
+            }
+        }
+        if destroy && !fault.is_some() {
+            for src in srcs {
+                self.do_destroy(root, src, env)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Run and judge the production target update of an `--into ws:<name>`
+    /// merge (see [`Self::do_merge_into_ws`]). `Some` = a violation.
+    #[allow(clippy::too_many_arguments)]
+    fn run_into_ws_update(
+        t: &TrunkTier,
+        root: &Path,
+        name: &str,
+        target_path: &Path,
+        prev: &str,
+        merge_commit: &str,
+        sources: Vec<String>,
+    ) -> std::io::Result<Option<BystanderClass>> {
+        let default_head = |p: &Path| -> std::io::Result<(String, String)> {
+            let head = git_capture(p, &["rev-parse", "HEAD"])?;
+            let args = ["symbolic-ref", "-q", "HEAD"];
+            let sym = git_output(Command::new("git").current_dir(p).args(args), &args)?;
+            Ok((head, String::from_utf8_lossy(&sym.stdout).trim().to_owned()))
+        };
+        let trunk_before = default_head(&t.ws_path)?;
+        let trunk_disk_before = trunk::capture_worktree(&t.ws_path)?;
+        let base = trunk::capture_tree(root, prev)?;
+        let user = trunk::capture_worktree(target_path)?;
+        let req = TrunkUpdateRequest {
+            default_ws_path: target_path.to_path_buf(),
+            repo_root: root.to_path_buf(),
+            branch: INTO_WS_TARGET_BRANCH.to_owned(),
+            epoch_before: prev.to_owned(),
+            epoch_after: merge_commit.to_owned(),
+            sources,
+            maw_fp: None,
+            ws_name: name.to_owned(),
+            target_updates_epoch: false,
+        };
+        let out = t.updater.update(&req)?;
+        if std::env::var("MAW_INPROC_DEBUG").is_ok() {
+            eprintln!(
+                "[in_proc] into ws:{name} update {}..{} crashed={} error={:?}\n{}",
+                &prev[..8.min(prev.len())],
+                &merge_commit[..8.min(merge_commit.len())],
+                out.crashed,
+                out.error,
+                out.output
+            );
+        }
+        if !out.completed() {
+            return Ok(Some(BystanderClass::into_ws(
+                "IntoTargetUpdateFailed",
+                name,
+                format!(
+                    "the unfaulted target update of ws:{name} did not complete (crashed={}, \
+                     error={:?}):\n{}",
+                    out.crashed, out.error, out.output
+                ),
+            )));
+        }
+        let trunk_after = default_head(&t.ws_path)?;
+        if trunk_after != trunk_before {
+            return Ok(Some(BystanderClass::into_ws(
+                "IntoRootMoved",
+                DEFAULT_WS,
+                format!(
+                    "merge --into ws:{name} moved the default workspace: HEAD {} ({}) -> {} ({})",
+                    trunk_before.0, trunk_before.1, trunk_after.0, trunk_after.1
+                ),
+            )));
+        }
+        let trunk_disk_after = trunk::capture_worktree(&t.ws_path)?;
+        if trunk_disk_after != trunk_disk_before {
+            let changed = trunk_disk_before
+                .keys()
+                .chain(trunk_disk_after.keys())
+                .find(|k| trunk_disk_before.get(*k) != trunk_disk_after.get(*k))
+                .cloned()
+                .unwrap_or_default();
+            return Ok(Some(BystanderClass::into_ws(
+                "IntoRootMoved",
+                DEFAULT_WS,
+                format!("merge --into ws:{name} changed the default worktree at '{changed}'"),
+            )));
+        }
+        let target = default_head(target_path)?;
+        let want_sym = format!("refs/heads/{INTO_WS_TARGET_BRANCH}");
+        if target.0 != merge_commit || target.1 != want_sym {
+            return Ok(Some(BystanderClass::into_ws(
+                "IntoTargetNotAtTip",
+                name,
+                format!(
+                    "after merge --into ws:{name} its worktree is at {} ({}), not at its branch \
+                     tip {merge_commit} ({want_sym})",
+                    target.0, target.1
+                ),
+            )));
+        }
+        let merged = trunk::capture_tree(root, merge_commit)?;
+        let disk = trunk::capture_worktree(target_path)?;
+        let j = trunk::judge_replay(&base, &user, &merged, &disk, &out.output);
+        if let Some(m) = j.mismatches.into_iter().next() {
+            return Ok(Some(BystanderClass::into_ws(
+                "IntoTargetReplayMismatch",
+                format!("{name}/{}", m.path),
+                m.detail,
+            )));
+        }
+        Ok(None)
+    }
+
+    /// bn-1ldwy: the first `--into ws:<name>` violation of this step, then
+    /// every planted workspace's bystanders. `None` = clean.
+    fn check_bystander(&mut self) -> Option<StepVerdict> {
+        if let Some(c) = self.step_into.take() {
+            return Some(StepVerdict::Bystander(c));
+        }
+        self.bystander
+            .check()
+            .first()
+            .map(|v| StepVerdict::Bystander(BystanderClass::from_violation(v)))
+    }
+
     /// Run the dirty-trunk oracles on the post-step state (bn-1h9ue).
     /// `None` = clean (or no trunk tier).
     fn check_trunk(&mut self, step: &PlannedStep) -> Option<StepVerdict> {
@@ -1895,6 +2243,8 @@ impl TrunkTier {
             epoch_after: epoch_after.to_owned(),
             sources: sources.to_vec(),
             maw_fp,
+            ws_name: DEFAULT_WS.to_owned(),
+            target_updates_epoch: true,
         };
         let out = self.updater.update(&req)?;
         stats.trunk_updates += 1;
@@ -2783,8 +3133,20 @@ mod fail_closed_tests {
             replay_judgements: 1,
             replay_checks: 3,
             trunk_drains: 0,
+            bystander_checks: 6,
+            into_ws_merges: 0,
         };
         assert_eq!(ok.vacuity(), None);
+        // bn-1ldwy: no plant ever judged.
+        assert_eq!(
+            DriveStats {
+                bystander_checks: 0,
+                ..ok
+            }
+            .vacuity()
+            .map(|h| h.site),
+            Some("vacuous_bystander")
+        );
         // bn-1h9ue: merged over a dirty trunk but judged no entry; judged an
         // update but rendered no per-path verdict.
         let site_of = |s: DriveStats| s.vacuity().map(|h| h.site);
@@ -3100,6 +3462,94 @@ mod trunk_tier_tests {
             std::fs::read_to_string(ws_path.join("shared/file-0.txt")).unwrap(),
             "two\n"
         );
+    }
+
+    /// bn-1ldwy: `merge_round` retargeted `--into ws:<attached>`.
+    fn into_round(n: usize, content: &str) -> Vec<(Op, FaultSpec)> {
+        let mut ops = merge_round(n, content, FaultSpec::None);
+        if let Some((Op::Merge { into, .. }, _)) = ops.last_mut() {
+            *into = Target::Workspace(crate::scenario::INTO_WS_TARGET.to_owned());
+        }
+        ops
+    }
+
+    /// bn-1ldwy: `--into ws:<name>` merges update only the attached target:
+    /// it ends on its branch at the merged commit with the merged bytes, the
+    /// default worktree and `main` never move, and every bystander survives.
+    #[test]
+    fn into_ws_merges_update_only_their_target() {
+        let up = FakeUpdater::new(false, false);
+        let mut d = InProcDriver::with_trunk_updater(up.clone()).unwrap();
+        let root = d.repo_root().to_path_buf();
+        let main_before = git_capture(&root, &["rev-parse", "refs/heads/main"]).unwrap();
+        let mut ops = into_round(0, "one\n");
+        ops.extend(into_round(1, "two\n"));
+        ops.extend(merge_round(2, "three\n", FaultSpec::None));
+        let out = d.drive(&plan(ops));
+        assert!(
+            matches!(out.verdict, StepVerdict::Clean),
+            "{:?}",
+            out.verdict
+        );
+        assert_eq!(out.stats.into_ws_merges, 2, "{:?}", out.stats);
+        assert_eq!(out.stats.trunk_updates, 1, "{:?}", out.stats);
+        assert!(out.stats.bystander_checks > 0, "{:?}", out.stats);
+        let target = root.join("ws").join(crate::scenario::INTO_WS_TARGET);
+        assert_eq!(
+            std::fs::read_to_string(target.join("shared/file-0.txt")).unwrap(),
+            "two\n"
+        );
+        let into_calls: Vec<TrunkUpdateRequest> = up
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| !r.target_updates_epoch)
+            .cloned()
+            .collect();
+        assert_eq!(into_calls.len(), 2);
+        assert!(into_calls.iter().all(|r| {
+            r.ws_name == crate::scenario::INTO_WS_TARGET
+                && r.branch == INTO_WS_TARGET_BRANCH
+                && r.default_ws_path == target
+        }));
+        // Only the third (default) merge moved main.
+        assert_eq!(
+            git_capture(&root, &["rev-parse", "refs/heads/main^"]).unwrap(),
+            main_before
+        );
+    }
+
+    /// bn-1ldwy red-first (the bn-38xw0 `--into` class): an `--into
+    /// ws:<name>` update that runs over the DEFAULT worktree must trip.
+    #[test]
+    fn into_ws_update_over_the_default_trips() {
+        let up = FakeUpdater::new(false, false);
+        let mut d = InProcDriver::with_trunk_updater(up).unwrap();
+        d.test_into_targets_default = true;
+        let out = d.drive(&plan(into_round(0, "one\n")));
+        match &out.verdict {
+            StepVerdict::Bystander(b) => assert_eq!(b.kind, "IntoRootMoved", "{b:?}"),
+            other => panic!("expected IntoRootMoved, got {other:?}"),
+        }
+    }
+
+    /// bn-1ldwy red-first (the bn-38xw0 sweep class): a target update that
+    /// removes untracked empty directories (the fake's `clean` mode, as the
+    /// production snapshot clean does) must trip the bystander oracle even
+    /// with a clean trunk, which no other oracle judges.
+    #[test]
+    fn update_that_sweeps_empty_dirs_trips_bystander() {
+        let up = FakeUpdater::new(true, false);
+        let mut d = InProcDriver::with_trunk_updater(up).unwrap();
+        let out = d.drive(&plan(merge_round(0, "one\n", FaultSpec::None)));
+        match &out.verdict {
+            StepVerdict::Bystander(b) => {
+                assert_eq!(b.kind, "BystanderLost", "{b:?}");
+                assert_eq!(b.entity, "default/sg1-bystander-empty", "{b:?}");
+            }
+            other => panic!("expected BystanderLost, got {other:?}"),
+        }
     }
 
     /// A target update that throws the dirty trunk away (reset + clean, no
