@@ -672,7 +672,6 @@ pub(super) fn snapshot_working_copy_preserving_tree(
 
 /// Clean only after the caller has durably recorded how to replay `snapshot`.
 pub(super) fn clean_snapshotted_working_copy(ws_path: &Path, snapshot: &SnapshotRef) -> Result<()> {
-    const ADMIN_EXCLUDES: [&str; 4] = [".maw", "repo.git", ".manifold", ".git"];
     let ref_name = &snapshot.ref_name;
     // Step 5: Clean the working tree so the subsequent checkout succeeds.
     //
@@ -697,28 +696,20 @@ pub(super) fn clean_snapshotted_working_copy(ws_path: &Path, snapshot: &Snapshot
             stderr.trim()
         );
     }
-    // `git clean -fd` removes untracked files captured in the stash. Exclude
-    // the admin/git dirs so it can never delete the repository (bn-3bkn): in
-    // the consolidated layout the root checkout contains the untracked
-    // `repo.git/` common git dir, which clean would otherwise wipe.
-    let mut clean_args: Vec<String> = vec!["clean".into(), "-fd".into()];
-    for p in ADMIN_EXCLUDES {
-        clean_args.push("-e".into());
-        clean_args.push(p.into());
-    }
-    let clean_output = Command::new("git")
-        .args(&clean_args)
-        .current_dir(ws_path)
-        .output()
-        .context("failed to run git clean -fd during snapshot")?;
-    if !clean_output.status.success() {
-        let stderr = String::from_utf8_lossy(&clean_output.stderr);
-        bail!(
-            "git clean -fd failed during snapshot (snapshot preserved at {}): {}",
-            ref_name,
-            stderr.trim()
-        );
-    }
+    // Remove the untracked files captured in the stash, and nothing else.
+    //
+    // bn-2r4s3: this used to be a recursive clean that also removed untracked
+    // DIRECTORIES. A snapshot cannot represent an empty directory, so every
+    // empty untracked directory in the target (on the consolidated layout:
+    // the repo root, on every merge over a dirty trunk) was deleted for good.
+    // Only the files the snapshot holds are removed, then the directories
+    // their removal itself left empty; a directory that was already empty is
+    // never touched. The admin/git dirs (bn-3bkn: the consolidated root holds
+    // the untracked `repo.git/` common git dir) were unstaged before the
+    // snapshot, so they are not in it and are never removed.
+    remove_captured_untracked_files(ws_path, snapshot).with_context(|| {
+        format!("removing untracked files during snapshot (snapshot preserved at {ref_name})")
+    })?;
 
     maw::fp!("FP_SNAPSHOT_AFTER_CLEAN")?;
 
@@ -729,6 +720,84 @@ pub(super) fn clean_snapshotted_working_copy(ws_path: &Path, snapshot: &Snapshot
     );
 
     Ok(())
+}
+
+/// Remove the untracked files (and symlinks) that `snapshot` captured (the
+/// paths it adds over `HEAD`) and nothing else (bn-2r4s3).
+///
+/// A directory is removed only when the removal of a captured file left it
+/// empty, walking up towards (never including) `ws_path`; a directory that
+/// was already empty is never touched, and neither is an untracked file the
+/// snapshot does not hold (one written after it was taken). After the
+/// preceding `git reset --hard HEAD` these files are usually gone already
+/// (they were staged when the snapshot was taken); this removes any that a
+/// reset over an unstaged index left behind, so the replay can recreate them.
+fn remove_captured_untracked_files(ws_path: &Path, snapshot: &SnapshotRef) -> Result<()> {
+    let out = Command::new("git")
+        .args([
+            "diff-tree",
+            "-r",
+            "-z",
+            "--name-only",
+            "--no-renames",
+            "--diff-filter=A",
+            "HEAD",
+            &snapshot.oid,
+        ])
+        .current_dir(ws_path)
+        .output()
+        .context("failed to list the snapshot's added paths")?;
+    if !out.status.success() {
+        bail!(
+            "git diff-tree HEAD {} failed: {}",
+            snapshot.oid,
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    for raw in out.stdout.split(|b| *b == 0).filter(|p| !p.is_empty()) {
+        let rel = PathBuf::from(bytes_to_os_string(raw));
+        // Never through a symlinked (or missing) parent: such a path is not
+        // the captured file.
+        if has_non_dir_parent(ws_path, &rel) {
+            continue;
+        }
+        let full = ws_path.join(&rel);
+        match full.symlink_metadata() {
+            // A directory now (or a gitlink's checkout): not a captured file.
+            Ok(meta) if meta.is_dir() => continue,
+            Ok(_) => std::fs::remove_file(&full)
+                .with_context(|| format!("failed to remove untracked {}", full.display()))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(e).with_context(|| format!("failed to stat {}", full.display()));
+            }
+        }
+        // Drop the directories this removal emptied; stop at the first one
+        // that still holds anything (including an empty subdirectory).
+        let mut dir = rel.parent();
+        while let Some(d) = dir.filter(|d| !d.as_os_str().is_empty()) {
+            if std::fs::remove_dir(ws_path.join(d)).is_err() {
+                break;
+            }
+            dir = d.parent();
+        }
+    }
+    Ok(())
+}
+
+/// True when some parent component of `rel` under `root` is not a real
+/// directory (a symlink, a file, or missing).
+fn has_non_dir_parent(root: &Path, rel: &Path) -> bool {
+    let comps: Vec<_> = rel.components().collect();
+    let mut cur = root.to_path_buf();
+    for c in comps.iter().take(comps.len().saturating_sub(1)) {
+        cur.push(c);
+        match cur.symlink_metadata() {
+            Ok(m) if m.is_dir() => {}
+            _ => return true,
+        }
+    }
+    false
 }
 
 /// Checkout a workspace to a target commit or branch (native, no shell-out).
@@ -3115,6 +3184,110 @@ mod tests {
                 "snapshot must not delete admin/git dir `{d}` (bn-3bkn)"
             );
         }
+    }
+
+    /// bn-2r4s3: the clean after a snapshot removes only the untracked files
+    /// the snapshot captured. A snapshot cannot hold an empty directory, so a
+    /// clean that removed untracked directories (`git clean -fd`) deleted the
+    /// user's empty directories for good (merge into a dirty target, advance).
+    #[test]
+    fn snapshot_clean_keeps_empty_untracked_dirs() {
+        let (_dir, root, _base_oid) = setup_repo();
+        let keep = ["emptytop", "deep/a/b", "newdir/emptysub"];
+        for d in keep {
+            fs::create_dir_all(root.join(d)).expect("mkdir");
+        }
+        fs::write(root.join("newdir/f.txt"), "untracked\n").expect("write");
+        fs::create_dir_all(root.join("gone/x")).expect("mkdir");
+        fs::write(root.join("gone/x/g.txt"), "untracked\n").expect("write");
+        fs::write(root.join("README.md"), "# user edit\n").expect("write");
+
+        let snapshot = snapshot_working_copy(&root, &root, "test-ws")
+            .expect("snapshot should succeed")
+            .expect("dirty workspace should return Some");
+
+        for d in keep {
+            assert!(root.join(d).is_dir(), "clean deleted empty dir `{d}`");
+        }
+        // Captured untracked files are cleaned away (they are in the
+        // snapshot), with the directories only they occupied.
+        assert!(!root.join("newdir/f.txt").exists());
+        assert!(
+            !root.join("gone").exists(),
+            "dir emptied by the clean should go"
+        );
+        let status = Command::new("git")
+            .args(["status", "--porcelain"])
+            .current_dir(&root)
+            .output()
+            .expect("git status");
+        assert!(
+            status.stdout.is_empty(),
+            "clean tree expected, got: {}",
+            String::from_utf8_lossy(&status.stdout)
+        );
+
+        let result = replay_snapshot(&root, &snapshot).expect("replay");
+        assert!(matches!(result, SnapshotReplayResult::Clean), "{result:?}");
+        assert_eq!(
+            fs::read_to_string(root.join("newdir/f.txt")).expect("read"),
+            "untracked\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("gone/x/g.txt")).expect("read"),
+            "untracked\n"
+        );
+        for d in keep {
+            assert!(root.join(d).is_dir(), "replay lost empty dir `{d}`");
+        }
+    }
+
+    /// bn-2r4s3: the clean removes exactly the untracked files the snapshot
+    /// captured, even when the reset left them on disk (index not staged),
+    /// prunes only the directories that removal emptied, and leaves alone an
+    /// untracked file the snapshot does not hold and every pre-existing empty
+    /// directory.
+    #[test]
+    fn clean_removes_only_captured_untracked_files() {
+        let (_dir, root, _base_oid) = setup_repo();
+        fs::create_dir_all(root.join("u/keep_empty")).expect("mkdir");
+        fs::write(root.join("u/f.txt"), "captured\n").expect("write");
+        fs::create_dir_all(root.join("solo/x")).expect("mkdir");
+        fs::write(root.join("solo/x/g.txt"), "captured\n").expect("write");
+        fs::create_dir_all(root.join("emptytop")).expect("mkdir");
+        fs::write(root.join("README.md"), "# user edit\n").expect("write");
+
+        let snapshot = snapshot_working_copy_preserving_tree(&root, &root, "test-ws")
+            .expect("snapshot")
+            .expect("dirty");
+        // Unstage, so `git reset --hard` leaves the captured untracked files.
+        let out = Command::new("git")
+            .args(["reset", "-q"])
+            .current_dir(&root)
+            .output()
+            .expect("git reset");
+        assert!(out.status.success());
+        // Written after the snapshot: not captured, must not be removed.
+        fs::write(root.join("u/late.txt"), "not captured\n").expect("write");
+
+        clean_snapshotted_working_copy(&root, &snapshot).expect("clean");
+
+        assert!(!root.join("u/f.txt").exists(), "captured file not removed");
+        assert!(
+            !root.join("solo").exists(),
+            "dir emptied by the clean should go"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("u/late.txt")).expect("late file kept"),
+            "not captured\n"
+        );
+        assert!(root.join("u/keep_empty").is_dir());
+        assert!(root.join("emptytop").is_dir());
+        assert_ne!(
+            fs::read_to_string(root.join("README.md")).expect("read"),
+            "# user edit\n",
+            "tracked edit should be reset"
+        );
     }
 
     /// bn-1eg2u: the filtered replay commit that `split_directory_collisions`
