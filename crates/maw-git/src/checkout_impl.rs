@@ -659,7 +659,9 @@ fn restore_missing_lfs_from_tree(
         }
 
         let full_path = workdir.join(&rel_path);
-        if full_path.exists() {
+        if has_symlinked_parent(workdir, Path::new(&rel_path))
+            || !matches!(full_path.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+        {
             continue; // Already on disk — the normal smudge pass handles it.
         }
 
@@ -753,11 +755,21 @@ fn smudge_lfs_pointers(
 
         let full_path = workdir.join(path_str);
 
+        // A kept file/symlink can obstruct a target directory. The post-pass
+        // sees the full index, including these deliberately unmaterialized
+        // entries, and must not restore or smudge through that obstacle.
+        if has_symlinked_parent(workdir, Path::new(path_str)) {
+            continue;
+        }
+
         // If the file doesn't exist on disk (e.g. git-lfs smudge failed
         // during `git checkout` because the object was missing), read the
         // blob from the ODB and write the pointer text to disk. This
         // ensures LFS-tracked files always have SOMETHING on disk.
-        let meta = std::fs::metadata(&full_path);
+        let meta = std::fs::symlink_metadata(&full_path);
+        if meta.as_ref().is_ok_and(|m| !m.is_file()) {
+            continue;
+        }
         if meta.is_err() {
             // File missing — read the committed blob (should be pointer text).
             let blob_oid = entry.id;
@@ -884,7 +896,9 @@ fn remove_stale_files(
             Ok(_) => std::fs::remove_file(&full).map_err(|e| GitError::BackendError {
                 message: format!("failed to remove stale file '{}': {e}", rel.to_str_lossy()),
             })?,
-            Err(_) => {}
+            // Nothing was removed, so no parent was emptied by this sweep.
+            // Preserve a directory that was already empty before checkout.
+            Err(_) => continue,
         }
         // Prune now-empty parent directories, innermost first, stopping at
         // the first one that is not empty (or not a directory).
@@ -1698,6 +1712,65 @@ mod tests {
         for d in survivors {
             assert!(root.join(d).is_dir(), "checkout deleted empty dir {d}");
         }
+    }
+
+    #[test]
+    fn checkout_keeps_already_empty_parent_of_missing_stale_file() {
+        let (_dir, root, _) = crate::test_support::init_test_repo_with_commit();
+        fs::create_dir(root.join("d")).unwrap();
+        fs::write(root.join("d/file"), "tracked\n").unwrap();
+        let c1 = crate::test_support::commit_all(&root, "add file");
+        git(&root, &["rm", "-q", "-r", "d"]);
+        let c2 = crate::test_support::commit_all(&root, "remove file");
+        git(&root, &["checkout", "-q", "--detach", &c1]);
+        fs::remove_file(root.join("d/file")).unwrap();
+        let repo = GixRepo::open(&root).unwrap();
+        super::checkout_tree(&repo, c2.parse().unwrap(), &root).unwrap();
+        assert!(
+            root.join("d").is_dir(),
+            "already-empty directory was deleted"
+        );
+    }
+
+    #[cfg(all(unix, feature = "lfs"))]
+    #[test]
+    fn lfs_post_checkout_does_not_write_through_kept_symlink() {
+        let (_dir, root, _) = crate::test_support::init_test_repo_with_commit();
+        fs::write(root.join(".gitignore"), "assets\n").unwrap();
+        fs::write(root.join(".gitattributes"), "*.bin filter=lfs\n").unwrap();
+        // Keep the fixture independent of an installed git-lfs executable.
+        git(&root, &["config", "filter.lfs.process", ""]);
+        git(&root, &["config", "filter.lfs.required", "false"]);
+        git(&root, &["config", "filter.lfs.clean", "cat"]);
+        git(&root, &["config", "filter.lfs.smudge", "cat"]);
+        let c1 = crate::test_support::commit_all(&root, "attributes");
+        fs::create_dir(root.join("assets")).unwrap();
+        let pointer = format!(
+            "version https://git-lfs.github.com/spec/v1\noid sha256:{}\nsize 0\n",
+            "0".repeat(64)
+        );
+        for name in ["missing.bin", "existing.bin"] {
+            fs::write(root.join("assets").join(name), &pointer).unwrap();
+        }
+        git(&root, &["add", "-f", "assets"]);
+        let c2 = crate::test_support::commit_all(&root, "LFS assets");
+        git(&root, &["checkout", "-q", "--detach", &c1]);
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(outside.path().join("existing.bin"), &pointer).unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.join("assets")).unwrap();
+        let repo = GixRepo::open(&root).unwrap();
+        let report = super::checkout_tree_report(&repo, c2.parse().unwrap(), &root).unwrap();
+        assert_eq!(report.kept_files, vec![std::path::PathBuf::from("assets")]);
+        super::lfs_smudge_worktree_at(&root, &c2).unwrap();
+        assert_eq!(
+            fs::read_to_string(outside.path().join("existing.bin")).unwrap(),
+            pointer,
+            "LFS pass overwrote content behind a kept symlink"
+        );
+        assert!(
+            !outside.path().join("missing.bin").exists(),
+            "LFS pass created a file behind a kept symlink"
+        );
     }
 
     /// `checkout_detach` back from c2 to c1 removes the file added in c2.

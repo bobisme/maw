@@ -533,6 +533,88 @@ fn assert_ignored_file_kept(ws: &Path, context: &str) {
 }
 
 #[test]
+#[cfg(feature = "failpoints")]
+fn snapshot_failed_fallback_keeps_already_empty_tracked_parent() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    setup(root, |w| {
+        std::fs::remove_file(w.join("d/a.txt")).unwrap();
+        std::fs::remove_dir(w.join("d")).unwrap();
+    });
+    std::fs::remove_file(root.join("d/a.txt")).unwrap();
+    let out = merge_w(root, Some("FP_UPDATE_DEFAULT_BEFORE_SNAPSHOT=error"));
+    let text = combined(&out);
+    assert!(out.status.success(), "{text}");
+    assert!(
+        root.join("d").is_dir(),
+        "already-empty directory lost: {text}"
+    );
+    assert!(!root.join("d/a.txt").exists());
+}
+
+#[test]
+#[cfg(feature = "lfs")]
+fn merge_lfs_post_pass_preserves_content_behind_kept_symlink() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let pointer = format!(
+        "version https://git-lfs.github.com/spec/v1\noid sha256:{}\nsize 0\n",
+        "0".repeat(64)
+    );
+    setup(root, |w| {
+        git_quiet(w, &["config", "filter.lfs.process", ""]);
+        git_quiet(w, &["config", "filter.lfs.required", "false"]);
+        git_quiet(w, &["config", "filter.lfs.clean", "cat"]);
+        git_quiet(w, &["config", "filter.lfs.smudge", "cat"]);
+        std::fs::write(w.join(".gitattributes"), "*.bin filter=lfs\n").unwrap();
+        std::fs::create_dir(w.join(".env")).unwrap();
+        for name in ["missing.bin", "existing.bin"] {
+            std::fs::write(w.join(".env").join(name), &pointer).unwrap();
+        }
+        git_quiet(w, &["add", "-f", ".env"]);
+    });
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("existing.bin"), &pointer).unwrap();
+    std::os::unix::fs::symlink(outside.path(), root.join(".env")).unwrap();
+    let out = merge_w(root, None);
+    let text = combined(&out);
+    assert!(out.status.success(), "{text}");
+    assert!(text.contains("directory_change"), "{text}");
+    assert_eq!(
+        std::fs::read_link(root.join(".env")).unwrap(),
+        outside.path()
+    );
+    assert_eq!(
+        std::fs::read_to_string(outside.path().join("existing.bin")).unwrap(),
+        pointer
+    );
+    assert!(!outside.path().join("missing.bin").exists());
+}
+
+#[test]
+fn take_command_treats_kept_filename_as_literal_pathspec() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    let path = ":(glob)**";
+    setup(root, |w| {
+        std::fs::write(w.join(path), "merged file\n").unwrap();
+    });
+    std::fs::create_dir(root.join(path)).unwrap();
+    std::fs::write(root.join(path).join(".env"), "secret\n").unwrap();
+    let out = merge_w(root, None);
+    let text = combined(&out);
+    assert!(out.status.success(), "{text}");
+    std::fs::write(root.join("base.txt"), "edits after merge\n").unwrap();
+    let aside = assert_take_command(&text, path, root);
+    assert_eq!(read(root, "base.txt"), "edits after merge\n");
+    assert_eq!(read(root, path), "merged file\n");
+    assert_eq!(
+        std::fs::read_to_string(aside.join(".env")).unwrap(),
+        "secret\n"
+    );
+}
+
+#[test]
 fn clean_target_take_command_for_kept_directory_works_as_printed() {
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path();

@@ -8616,14 +8616,15 @@ pub fn report_kept_paths(
             Ok(_) => "file",
             Err(_) => "absent",
         };
-        let restore =
-            format!("git -C {ws_quoted} restore --source={target_oid} --worktree -- {quoted}");
+        let restore = format!(
+            "git --literal-pathspecs -C {ws_quoted} restore --source={target_oid} --worktree -- {quoted}"
+        );
         eprintln!("    {}", path.display());
         if *mode == Some(maw_git::EntryMode::Tree) {
             eprintln!("      merged ({source_label}): directory");
             eprintln!("      yours (on disk now): {disk}");
             eprintln!(
-                "      list the merged files: git -C {ws_quoted} ls-tree -r --name-only {target_oid} -- {quoted}"
+                "      list the merged files: git --literal-pathspecs -C {ws_quoted} ls-tree -r --name-only {target_oid} -- {quoted}"
             );
             eprintln!(
                 "      take the merged version (move yours aside first): mkdir -- {abs} && {restore}"
