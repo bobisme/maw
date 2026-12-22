@@ -20,10 +20,14 @@ Run this when:
 
 ## Steps
 
-1. Read the review and all threads: `maw exec $WS -- seal review <review-id>`
-2. For each thread with reviewer feedback, categorize by severity and decide:
+1. Run `edict protocol review-round <review-id> --workspace "$WS" --reviewer "$EDICT_PROJECT-security" --format json`.
+   When `focused_rereview` is true, read `maw exec "$WS" -- seal reviews verify <review-id> --reviewer "$EDICT_PROJECT-security" --format json`.
+   Use `blocking_threads` and the corresponding `prior_blockers` for this
+   reviewer. For unknown links or older Seal follow [legacy scope](security-review.md#verification-scope).
+   Leave advisory threads for finish. Never infer blockers from the open count.
+2. Reply on each blocking thread. Leave resolution to the verifying reviewer:
 
-   **Fix** (CRITICAL or HIGH severity — must resolve before merge):
+   **Fix** (including regressions and outstanding blockers):
    - Make the code change in the workspace
    - Reply on the thread: `maw exec $WS -- seal reply <thread-id> --agent $AGENT "Fixed: <description>"`
 
@@ -31,11 +35,7 @@ Run this when:
    - Reply explaining why: `maw exec $WS -- seal reply <thread-id> --agent $AGENT "Won't fix: <rationale>"`
    - Be specific — reference docs, compiler output, or design intent
 
-   **Defer** (good idea, but out of scope for this change):
-   - Create a tracking bone: `bn create --title "<title>" --tag deferred --kind task`
-   - Reply: `maw exec $WS -- seal reply <thread-id> --agent $AGENT "Deferred to <bone-id> for follow-up"`
-
-3. After handling all threads:
+3. After handling the blockers:
    a. Verify fixes compile: `maw exec $WS -- cargo check` (or equivalent for the project)
    b. Commit the fixes in your workspace:
       - `maw exec $WS -- git add -A`
@@ -56,7 +56,7 @@ Run this when:
 
       Set `review_id=<review-id>`, `ws=$WS`, `request_anchor=$req`, and
       `kind=review-response`, then follow [security-review](security-review.md)'s
-      **Launch contract**. Agentbus failure or a missing Seal vote blocks the work;
+      **Preconditions** and **Launch contract**. Agentbus failure or a missing Seal vote blocks the work;
       do not announce again or substitute another review.
 
       Each round of fixes gets its own anchor. Never wait on the anchor of the previous round.

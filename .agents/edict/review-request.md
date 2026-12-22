@@ -78,15 +78,16 @@ bn bone comment add <bone-id> "Review anchor: $request_anchor for $review_id"
 kind=review-request
 ```
 
-Immediately follow [security-review](security-review.md)'s **Launch contract**
+Immediately follow [security-review](security-review.md)'s **Preconditions** and **Launch contract**
 with these variables. It creates a uniquely named and labelled Vessel Codex
-session using `gpt-daybreak-blue-latest`, assigns
+session using `gpt-6-sol` with Daybreak enabled and `high` reasoning, assigns
 `review://$EDICT_PROJECT/$review_id`, waits with Agentbus, verifies the Seal
 vote, reports the anchored Rite verdict, terminates the dedicated Vessel
 session, and only then releases the claim.
 
-For a re-review after fixes, keep the same Seal review. First retarget it to
-the fixed commits — `seal reviews request` alone leaves the review's target
+For a re-review after fixes, keep the same Seal review and reply on each
+linked blocker before retargeting. Retarget to the fixed commits —
+`seal reviews request` alone leaves the review's target
 commit pinned at the old, pre-fix anchor — then re-request:
 
 ```bash
@@ -99,7 +100,7 @@ request_anchor=$(rite send --agent "$AGENT" "$EDICT_PROJECT" \
 kind=review-response
 ```
 
-Then run the same direct launch with the fresh `request_anchor` and current
+Then repeat the [preconditions](security-review.md#preconditions) and direct launch with the fresh `request_anchor` and current
 workspace `head`. Never start a second review for ordinary feedback fixes.
 
 ## Terminal rules
