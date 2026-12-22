@@ -60,6 +60,10 @@ pub struct EffectiveConflictState {
     /// Tool-authored placeholder blobs found in the workspace HEAD tree
     /// (bn-28d1). May be non-empty even when no sidecar exists.
     pub placeholder_paths: Vec<PathBuf>,
+    /// Conflicts of a `ws advance` that have no markers, or an advance that
+    /// did not finish (bn-k02to). No evidence on disk can settle these; they
+    /// stay until the user accepts them (see [`super::advance_conflicts`]).
+    pub advance_paths: Vec<PathBuf>,
     /// True when a sidecar existed but every recorded conflict had been
     /// manually resolved and committed (no markers on recorded paths, no
     /// placeholder blobs in HEAD) — the stale sidecar was cleared.
@@ -69,7 +73,9 @@ pub struct EffectiveConflictState {
 impl EffectiveConflictState {
     /// True when the workspace has any genuine unresolved conflict.
     pub const fn is_conflicted(&self) -> bool {
-        !self.recorded_paths.is_empty() || !self.placeholder_paths.is_empty()
+        !self.recorded_paths.is_empty()
+            || !self.placeholder_paths.is_empty()
+            || !self.advance_paths.is_empty()
     }
 
     /// Number of genuine unresolved conflict paths across both evidence
@@ -82,6 +88,7 @@ impl EffectiveConflictState {
     pub fn unresolved_paths(&self) -> Vec<PathBuf> {
         let mut set: BTreeSet<PathBuf> = self.recorded_paths.iter().cloned().collect();
         set.extend(self.placeholder_paths.iter().cloned());
+        set.extend(self.advance_paths.iter().cloned());
         set.into_iter().collect()
     }
 }
@@ -116,7 +123,10 @@ pub fn effective_conflict_state(
 /// conflict because verification failed).
 pub fn effective_recorded_conflict_count(root: &Path, ws_name: &str, ws_path: &Path) -> u32 {
     compute(root, ws_name, ws_path, false).map_or_else(
-        |_| super::resolve::recorded_conflict_count(root, ws_name),
+        |_| {
+            let unreadable = super::advance_conflicts::read(ws_path).is_err();
+            super::resolve::recorded_conflict_count(root, ws_name) + u32::from(unreadable)
+        },
         |state| u32::try_from(state.conflict_count()).unwrap_or(u32::MAX),
     )
 }
@@ -215,6 +225,9 @@ fn compute(
     };
 
     let mut state = EffectiveConflictState {
+        advance_paths: super::advance_conflicts::read(ws_path)?
+            .map(|r| r.paths())
+            .unwrap_or_default(),
         recorded_paths: recorded,
         placeholder_paths: head_scan.clone().unwrap_or_default(),
         cleared_stale_sidecar: false,

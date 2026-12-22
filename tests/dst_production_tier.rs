@@ -3183,3 +3183,165 @@ fn bn_1jfui_subproc_sigkill_lands_at_commit_and_prepare_sites() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// bn-k02to: dirty overlapping `ws advance`
+// ---------------------------------------------------------------------------
+
+/// The exact merge of two sides that only replaced whole lines of `base`:
+/// `Some(bytes)`, or `None` if both replaced the same line. (`git merge-file`
+/// is stricter: it also conflicts on edits to ADJACENT lines, which maw's
+/// merge engine combines.)
+#[cfg(feature = "assurance")]
+fn linewise_merge(base: &str, ours: &str, theirs: &str) -> Option<String> {
+    let mut out = String::new();
+    for ((b, o), t) in base.lines().zip(ours.lines()).zip(theirs.lines()) {
+        out.push_str(match (o == b, t == b) {
+            (_, true) => o,
+            (true, false) => t,
+            (false, false) => return None,
+        });
+        out.push('\n');
+    }
+    Some(out)
+}
+
+/// One seed: `main` and a persistent workspace each change a random set of
+/// lines in the same files, the workspace WITHOUT committing. Advance it,
+/// then merge it. Returns `(clean overlaps, conflicts)` judged.
+///
+/// The content oracle: after the advance every file is byte-for-byte the
+/// line-wise merge, or is reported as a conflict (exit non-zero, path
+/// in the JSON) with both sides on disk; after the merge main has exactly
+/// what the workspace had, so nothing main gained was reverted.
+#[cfg(feature = "assurance")]
+fn dirty_advance_seed(seed: u64, layout: Layout) -> (u64, u64) {
+    const FILES: [&str; 4] = ["f0.txt", "f1.txt", "dir/f2.txt", "f 3 \u{e9}.txt"];
+    const LINES: u64 = 24;
+
+    // splitmix64: the same plan for a seed on every platform.
+    let mut state = seed;
+    let mut next = move |bound: u64| {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        (z ^ (z >> 31)) % bound
+    };
+    let render = |edits: &std::collections::BTreeMap<u64, String>| -> String {
+        (0..LINES)
+            .map(|n| {
+                edits
+                    .get(&n)
+                    .map_or_else(|| format!("line {n}\n"), |e| format!("{e}\n"))
+            })
+            .collect()
+    };
+    let base = render(&std::collections::BTreeMap::new());
+    let mut side = |who: &str| -> Vec<String> {
+        FILES
+            .iter()
+            .map(|_| {
+                let edits = (0..next(3))
+                    .map(|i| (next(LINES), format!("{who} {i}")))
+                    .collect();
+                render(&edits)
+            })
+            .collect()
+    };
+    let (main_side, ws_side) = (side("MAIN"), side("WORKSPACE"));
+
+    let ctx = format!("seed={seed} layout={}", layout.label());
+    let repo = TestRepo::with_layout(layout);
+    repo.seed_files(&FILES.map(|f| (f, base.as_str())));
+    for ws in ["dirty", "lander"] {
+        repo.maw_ok(&["ws", "create", ws, "--from", "main", "--persistent"]);
+    }
+    for (i, f) in FILES.iter().enumerate() {
+        repo.add_file("lander", f, &main_side[i]);
+        repo.add_file("dirty", f, &ws_side[i]);
+    }
+    repo.add_file("lander", "landed.txt", "landed\n");
+    repo.add_file("dirty", "mine.txt", "mine\n");
+    repo.git_in_workspace("lander", &["add", "-A"]);
+    repo.git_in_workspace("lander", &["commit", "-qm", "lander"]);
+    let merge = |ws: &str| {
+        repo.maw_ok(&["ws", "merge", ws, "--into", "default", "--message", "dst"]);
+    };
+    merge("lander");
+
+    let out = repo.maw_raw_exact(&["ws", "advance", "dirty", "--format", "json"]);
+    let shown = output_text(&out);
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|e| panic!("{ctx}: bad JSON ({e}):\n{shown}"));
+    let reported: Vec<&str> = json["conflicts"]
+        .as_array()
+        .expect("conflicts")
+        .iter()
+        .filter_map(|c| c["path"].as_str())
+        .collect();
+    assert_eq!(out.status.success(), reported.is_empty(), "{ctx}:\n{shown}");
+
+    let (mut merged, mut conflicted) = (0, 0);
+    for (i, f) in FILES.iter().enumerate() {
+        let disk = repo.read_file("dirty", f).expect("file on disk");
+        if reported.contains(f) {
+            // Every edit of both sides is still there to choose from.
+            let edits = main_side[i].lines().chain(ws_side[i].lines());
+            for line in edits.filter(|l| !l.starts_with("line ")) {
+                assert!(disk.contains(line), "{ctx}: {f} lost {line:?}:\n{disk}");
+            }
+            let overlap = main_side[i] != base && ws_side[i] != base;
+            assert!(overlap, "{ctx}: {f} is a false conflict:\n{shown}");
+            conflicted += 1;
+        } else {
+            let want = linewise_merge(&base, &main_side[i], &ws_side[i])
+                .unwrap_or_else(|| panic!("{ctx}: {f} silently kept one side:\n{shown}"));
+            assert_eq!(disk, want, "{ctx}: {f} is not the 3-way merge:\n{shown}");
+            merged += u64::from(main_side[i] != base && ws_side[i] != base);
+        }
+    }
+
+    if !reported.is_empty() {
+        let check = repo.maw_raw_exact(&["ws", "merge", "dirty", "--into", "default", "--check"]);
+        assert!(!check.status.success(), "{ctx}: conflicts pass the gate");
+        repo.maw_ok(&["ws", "resolve", "dirty", "--keep", "both"]);
+    }
+    let resolved: Vec<Option<String>> = FILES.map(|f| repo.read_file("dirty", f)).into();
+    merge("dirty");
+    for (i, f) in FILES.iter().enumerate() {
+        let on_main = repo.git(&["show", &format!("refs/heads/main:{f}")]);
+        assert_eq!(
+            Some(on_main.trim_end()),
+            resolved[i].as_deref().map(str::trim_end),
+            "{ctx}: {f} on main"
+        );
+        for line in main_side[i].lines().filter(|l| l.starts_with("MAIN")) {
+            assert!(on_main.contains(line), "{ctx}: main lost {line:?} in {f}");
+        }
+    }
+    (merged, conflicted)
+}
+
+/// The generated op streams only advance a workspace whose work is committed
+/// (`OpKind::Advance` in maw-scenario), and no oracle reads the content of a
+/// dirty workspace, so the tier above could not see bn-k02to. The streams are
+/// pinned by digest for the soak campaign, so this shape gets its own run.
+#[cfg(feature = "assurance")]
+#[test]
+fn dst_dirty_overlapping_advance_keeps_both_sides() {
+    let count = env_count("DST_TRACES", 16);
+    let (mut merged, mut conflicted) = (0, 0);
+    for layout in [Layout::Consolidated, Layout::LegacyV2] {
+        for seed in 0..count {
+            let (m, c) = dirty_advance_seed(seed, layout);
+            merged += m;
+            conflicted += c;
+        }
+    }
+    eprintln!("dst-dirty-advance: {merged} clean overlaps, {conflicted} conflicts judged");
+    assert!(
+        merged > 0 && conflicted > 0,
+        "LIVENESS FAILURE (bn-k02to): {merged} clean overlaps, {conflicted} conflicts"
+    );
+}

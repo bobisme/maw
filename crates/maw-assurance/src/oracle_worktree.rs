@@ -38,7 +38,7 @@
 //! |----|--------|
 //! | `WsCreate` (ok) | **clean** — create's contract is clean-at-epoch |
 //! | `Commit` (ok) | **clean** — the driver runs `git add -A` then commit |
-//! | `Sync` / `Advance` (ok) | **clean** — both refuse a dirty worktree, so success implies clean-in / clean-out |
+//! | `Sync` / `Advance` (ok) | **clean** — `Sync` refuses a dirty worktree. `Advance` replays uncommitted files instead (bn-k02to), but the generator only advances clean, committed workspaces, so success implies clean-in / clean-out here |
 //! | `Sync` / `Advance` (fail) | **dirty** — refused (dirty) or crashed mid-checkout |
 //! | `EditFiles` | **dirty** — deliberate |
 //! | `Recover` | **dirty** — a restored worktree carries snapshot bytes by design |
@@ -275,7 +275,8 @@ impl CleanMaterialization {
                     self.expected_dirty.remove(&ws.0);
                 }
             }
-            // Both refuse a dirty worktree, so success implies clean-in and
+            // `Sync` refuses a dirty worktree, and the generator only emits
+            // `Advance` for a clean one, so success implies clean-in and
             // (by contract) clean-out. Failure means refused-because-dirty or
             // crashed mid-checkout: either way, stop asserting.
             Op::Sync { ws } | Op::Advance { ws } => {

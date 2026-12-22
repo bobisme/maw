@@ -17,7 +17,7 @@ It gives each agent an isolated workspace, tracks agent lifecycle in Manifold me
 - **Deterministic simulation testing**: seeded DST harness replays multi-agent merge scenarios with invariant oracles checking all guarantees every trace.
 - **AST-aware conflict detection**: tree-sitter powered semantic analysis for Rust, Python, TypeScript, JavaScript, and Go reduces false-positive conflicts.
 - **Crash-resilient recovery**: `maw ws recover --search` finds and restores snapshots, dangling refs, and destroyed workspaces. Every destructive operation leaves a recovery anchor.
-- **Persistent workspaces**: long-lived agent workspaces survive epoch advances via `maw ws advance`, rebasing uncommitted work onto the new epoch with structured conflict reporting.
+- **Persistent workspaces**: long-lived agent workspaces survive epoch advances via `maw ws advance`, merging uncommitted work onto the new epoch file by file and reporting what conflicts.
 - **Machine-readable everything**: `--format json` on every command. Agents parse structured output, humans get pretty tables -- same data, different rendering.
 
 ## Why better than raw git worktrees

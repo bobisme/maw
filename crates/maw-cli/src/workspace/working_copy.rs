@@ -7,8 +7,8 @@
 //!    for backward compatibility but deprecated in favor of the snapshot layer.
 //!    (`checkout_epoch` was removed in bn-8flz — it was dead/unreferenced code.)
 //!
-//! 2. **Snapshot-based composable helpers** (`snapshot_working_copy`,
-//!    `checkout_to`, `replay_snapshot`, `cleanup_snapshot`) — the preferred
+//! 2. **Snapshot-based composable helpers** (`snapshot_working_copy_preserving_tree`,
+//!    `checkout_to`, `replay_snapshot_three_way`, `cleanup_snapshot`) — the preferred
 //!    working-copy preservation primitives. Uses `git stash create` + pinned
 //!    refs (no stash-stack pollution) and leaves conflict markers in the
 //!    working tree instead of rolling back.
@@ -68,8 +68,8 @@ pub fn snapshot_ref_name(ws_name: &str) -> String {
 
 /// A durable snapshot of a workspace's uncommitted state.
 ///
-/// Created by [`snapshot_working_copy()`] and consumed by
-/// [`replay_snapshot()`].
+/// Created by [`snapshot_working_copy_preserving_tree()`] and consumed by
+/// [`replay_snapshot_three_way()`].
 #[derive(Clone, Debug)]
 pub struct SnapshotRef {
     /// The git OID of the stash commit.
@@ -276,7 +276,7 @@ fn rewrite_record_dir(root: &Path, workspace: &str, filename_ts: &str) -> PathBu
 
 /// Atomically write a JSON value to a file (write-tmp + fsync + rename).
 #[allow(dead_code)]
-fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+pub(super) fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     let dir = path
         .parent()
         .with_context(|| format!("no parent directory for {}", path.display()))?;
@@ -506,23 +506,8 @@ pub fn detect_conflicts_in_worktree(ws_path: &Path) -> Result<Vec<WorkingCopyCon
 // Snapshot-based composable helpers (working-copy preservation)
 // ===========================================================================
 
-/// Snapshot the working copy if it has uncommitted changes.
-///
-/// Returns `Ok(None)` if the working tree is clean (fast path — no snapshot
-/// overhead). Returns `Ok(Some(SnapshotRef))` if dirty state was captured.
-///
-/// Algorithm:
-/// 1. `git status --porcelain` — if empty, return None.
-/// 2. `git add -A` — stage untracked files so stash captures them.
-/// 3. `git stash create` — create a stash commit without touching the stash stack.
-/// 4. `git update-ref refs/manifold/snapshot/<ws_name> <oid>` — pin to durable ref.
-/// 5. `git reset` — unstage everything (clean index for subsequent checkout).
-///
-/// If a prior snapshot ref exists, it is overwritten (with a warning).
-// TODO(gix): replace CLI calls with GitRepo trait methods when git add -A, stash create,
-// reset, reset --hard, and clean -fd are supported. Currently gix stash_create only
-// captures index state (not working tree modifications).
-#[instrument(skip_all, fields(workspace = ws_name))]
+/// Snapshot, then clean the working copy, in one step.
+#[cfg(test)]
 pub fn snapshot_working_copy(
     ws_path: &Path,
     repo_root: &Path,
@@ -535,8 +520,23 @@ pub fn snapshot_working_copy(
     Ok(snapshot)
 }
 
-/// Capture and pin dirty content without changing the worktree. Merge must
-/// persist its replay intent before calling `clean_snapshotted_working_copy`.
+/// Capture and pin dirty content without changing the worktree files.
+///
+/// Returns `Ok(None)` if the working tree is clean (fast path — no snapshot
+/// overhead). Callers must durably record what they are about to do before
+/// calling [`clean_snapshotted_working_copy`].
+///
+/// Algorithm:
+/// 1. Query the HEAD-to-worktree status — if empty, return None.
+/// 2. `git add -A` — stage untracked files so stash captures them.
+/// 3. `git stash create` — create a stash commit without touching the stash stack.
+/// 4. `git update-ref refs/manifold/snapshot/<ws_name> <oid>` — pin to durable ref.
+///
+/// If a prior snapshot ref exists, it is overwritten (with a warning).
+// TODO(gix): replace CLI calls with GitRepo trait methods when git add -A, stash create,
+// reset, reset --hard, and clean -fd are supported. Currently gix stash_create only
+// captures index state (not working tree modifications).
+#[instrument(skip_all, fields(workspace = ws_name))]
 pub(super) fn snapshot_working_copy_preserving_tree(
     ws_path: &Path,
     repo_root: &Path,
@@ -843,7 +843,7 @@ fn has_non_dir_parent(root: &Path, rel: &Path) -> bool {
 /// # Precondition
 ///
 /// The working tree MUST be clean before calling this function — either
-/// because there were no changes, or because [`snapshot_working_copy()`]
+/// because there were no changes, or because [`snapshot_working_copy_preserving_tree()`]
 /// already captured and cleaned the dirty state.
 ///
 /// Returns the directories the checkout kept in place instead of replacing
@@ -871,27 +871,14 @@ pub fn checkout_to(
     )
 }
 
-/// Replay a snapshot onto the current working tree.
+/// Write a snapshot's changed files over the current working tree, whole file
+/// by whole file.
 ///
-/// Uses `stash_apply()` to reapply the captured changes. Unlike the
-/// legacy stash-based helpers, this does NOT pop from the stash stack (the
-/// snapshot was created with `stash_create`, not `git stash push`).
-///
-/// Returns:
-/// - `SnapshotReplayResult::Clean` if all changes applied without conflict.
-/// - `SnapshotReplayResult::Conflicts(list)` if there are conflict markers
-///   in the working tree. The conflicts are left as markers (working-copy-preserving —
-///   conflicts are data, not errors).
-pub fn replay_snapshot(ws_path: &Path, snapshot: &SnapshotRef) -> Result<SnapshotReplayResult> {
-    let result = replay_snapshot_raw(ws_path, snapshot);
-    // bn-3fcbu: whatever `stash_apply` wrote, the executable bit of each
-    // replayed file must be the 3-way result, not the snapshot's stale mode.
-    reconcile_replayed_exec_bits(ws_path, snapshot, "HEAD");
-    result
-}
-
-/// [`replay_snapshot`] without the bn-3fcbu mode reconciliation; callers
-/// must run [`reconcile_replayed_exec_bits`] against the right "ours" commit.
+/// This is NOT a merge: it never looks at the version on disk, so it silently
+/// reverts any path the checkout changed (bn-k02to, bn-1xmk). It is private
+/// for that reason and only correct for paths the checkout left alone;
+/// everything else goes through [`replay_snapshot_three_way`]. Callers must
+/// also run [`reconcile_replayed_exec_bits`] against the right "ours" commit.
 fn replay_snapshot_raw(ws_path: &Path, snapshot: &SnapshotRef) -> Result<SnapshotReplayResult> {
     let repo = maw_git::GixRepo::open(ws_path)
         .map_err(|e| anyhow::anyhow!("failed to open repo at {}: {e}", ws_path.display()))?;
@@ -928,33 +915,62 @@ fn replay_snapshot_raw(ws_path: &Path, snapshot: &SnapshotRef) -> Result<Snapsho
     }
 }
 
-/// Replay a snapshot with merge-aware 3-way merge for overlapping files.
-///
-/// When the target workspace has uncommitted edits that overlap with files
-/// just merged from a workspace, a plain `stash_apply` would naively overwrite
-/// the merge result with the stash content. This function instead uses
-/// `git merge-file` for proper 3-way merging:
-///
-/// 1. Computes the overlap: stash paths whose committed content changed
-///    between `anchor_epoch` and `epoch_after`.
-/// 2. If **no overlap**: delegates to [`replay_snapshot()`].
-/// 3. If **overlap exists**:
-///    - Applies the stash for non-overlapping files (restores user edits).
-///    - For each overlapping file, runs `git merge-file --diff3` with:
-///      - BASE: content from `anchor_epoch` (the common ancestor)
-///      - OURS: content from the merge result (current working tree)
-///      - THEIRS: content from the stash (the user's local edits)
-///    - Clean merges are written directly; conflicts get diff3 markers.
-#[expect(
-    clippy::too_many_lines,
-    reason = "snapshot replay keeps merge-protection cases in ordered control flow"
-)]
+/// [`replay_snapshot_three_way`] for the dirty target of a merge: the merged
+/// side of a conflict is labelled with the source workspace names.
 pub fn replay_snapshot_with_merge_protection(
     ws_path: &Path,
     snapshot: &SnapshotRef,
     anchor_epoch: &str,
     epoch_after: &str,
     source_workspace_names: &[String],
+    target_workspace_name: &str,
+) -> Result<SnapshotReplayResult> {
+    let merge_label = if source_workspace_names.len() == 1 {
+        format!("{} (merged workspace)", source_workspace_names[0])
+    } else {
+        format!("{} (merged workspaces)", source_workspace_names.join(", "))
+    };
+    replay_snapshot_three_way(
+        ws_path,
+        snapshot,
+        anchor_epoch,
+        epoch_after,
+        &merge_label,
+        target_workspace_name,
+    )
+}
+
+/// Replay a snapshot with merge-aware 3-way merge for overlapping files.
+///
+/// When the workspace has uncommitted edits that overlap with files the
+/// checkout of `epoch_after` just changed, a plain `stash_apply` would naively
+/// overwrite the new version with the stash content. This function instead
+/// does a proper 3-way merge:
+///
+/// 1. Computes the overlap: stash paths whose committed content changed
+///    between `anchor_epoch` and `epoch_after`.
+/// 2. If **no overlap**: applies the stash as is.
+/// 3. If **overlap exists**:
+///    - Applies the stash for non-overlapping files (restores user edits).
+///    - For each overlapping file, runs a diff3 merge with:
+///      - BASE: content from `anchor_epoch` (the common ancestor)
+///      - OURS: content from the checkout (current working tree)
+///      - THEIRS: content from the stash (the user's local edits)
+///    - Clean merges are written directly; conflicts get diff3 markers.
+///
+/// `anchor_epoch` must be the commit the snapshot was taken on (its first
+/// parent, [`snapshot_base`]). `merge_label` names the OURS side in conflict
+/// markers; `target_workspace_name` names THEIRS.
+#[expect(
+    clippy::too_many_lines,
+    reason = "snapshot replay keeps merge-protection cases in ordered control flow"
+)]
+pub fn replay_snapshot_three_way(
+    ws_path: &Path,
+    snapshot: &SnapshotRef,
+    anchor_epoch: &str,
+    epoch_after: &str,
+    merge_label: &str,
     target_workspace_name: &str,
 ) -> Result<SnapshotReplayResult> {
     // Step 1: Get the list of paths changed in the stash.
@@ -1132,11 +1148,6 @@ pub fn replay_snapshot_with_merge_protection(
     // Step 5: For each overlapping file, run a proper 3-way merge using
     // `git merge-file`. This cleanly merges non-overlapping edits and only
     // produces conflict markers for true conflicts. (bn-2fk0)
-    let merge_label = if source_workspace_names.len() == 1 {
-        format!("{} (merged workspace)", source_workspace_names[0])
-    } else {
-        format!("{} (merged workspaces)", source_workspace_names.join(", "))
-    };
     let local_label = format!("{target_workspace_name} (local edits)");
 
     // Load `.gitattributes` for merge driver selection. The anchor state
@@ -1159,7 +1170,7 @@ pub fn replay_snapshot_with_merge_protection(
                     .unwrap_or(b""),
                 merge_content,
                 b"",
-                &merge_label,
+                merge_label,
                 &local_label,
             );
             write_replay_output(&full, &markers, "write delete/modify conflict markers")?;
@@ -1205,7 +1216,7 @@ pub fn replay_snapshot_with_merge_protection(
             &base_content,
             merge_content,
             &stash_content,
-            &merge_label,
+            merge_label,
             &local_label,
             driver.as_deref(),
         ) {
@@ -1238,7 +1249,7 @@ pub fn replay_snapshot_with_merge_protection(
                             &base_content,
                             merge_content,
                             &stash_content,
-                            &merge_label,
+                            merge_label,
                             &local_label,
                         );
                         write_replay_output(
@@ -1280,7 +1291,7 @@ pub fn replay_snapshot_with_merge_protection(
                     &base_content,
                     merge_content,
                     &stash_content,
-                    &merge_label,
+                    merge_label,
                     &local_label,
                 );
                 write_replay_output(&full, &markers, "write fallback conflict markers")?;
@@ -2309,64 +2320,33 @@ fn load_stash_replay_attrs(ws_path: &Path, anchor_epoch: &str) -> Option<maw_lfs
     repo.load_gitattributes_at_commit(anchor_epoch)
 }
 
-/// Get the list of file paths changed in a stash commit relative to its parent.
+/// The paths a snapshot changes relative to its base (its first parent):
+/// exactly the set `stash_apply` writes or deletes.
 ///
-/// Stash commits have 2-3 parents:
-///   - Parent 1: HEAD at stash time
-///   - Parent 2: index state
-///   - Parent 3 (optional): untracked files
-///
-/// We use `git stash show --include-untracked --name-only` as the primary
-/// method since it handles all three parents. Falls back to `diff_trees` if
-/// stash show fails.
-// TODO(gix): gix has no stash-aware diff that walks the optional untracked
-// third parent of a stash commit. Keep the `git stash show` CLI call as the
-// primary path; the fallback now uses gix's `diff_trees`.
+/// This must not miss one: a path left out is replayed whole over the
+/// checked-out version. `git stash show --name-only`, used before bn-k02to,
+/// did miss some: it lists only the new name of a renamed file, and quotes
+/// names with non-ASCII characters. A read failure is an error for the same
+/// reason.
 fn stash_changed_paths(ws_path: &Path, stash_oid: &str) -> Result<Vec<PathBuf>> {
-    // Primary: git stash show --include-untracked captures all stash content
-    // including untracked files (third parent).
-    let show_output = Command::new("git")
-        .args([
-            "stash",
-            "show",
-            "--include-untracked",
-            "--name-only",
-            stash_oid,
-        ])
-        .current_dir(ws_path)
-        .output()
-        .context("failed to run git stash show")?;
-
-    if show_output.status.success() {
-        let paths: Vec<PathBuf> = String::from_utf8_lossy(&show_output.stdout)
-            .lines()
-            .filter(|l| !l.is_empty())
-            .map(PathBuf::from)
-            .collect();
-        if !paths.is_empty() {
-            return Ok(paths);
-        }
-    }
-
-    // Fallback: diff stash commit's tree against its first parent's tree
-    // (misses untracked files captured as the stash's third parent, but
-    // better than nothing).
-    if let Ok(repo) = maw_git::GixRepo::open(ws_path)
-        && let Ok(stash_gix) = stash_oid.parse::<maw_git::GitOid>()
-        && let Ok(stash_commit) = repo.read_commit(stash_gix)
-        && let Some(parent_gix) = stash_commit.parents.first().copied()
-        && let Ok(parent_commit) = repo.read_commit(parent_gix)
-    {
-        let entries = repo
-            .diff_trees(Some(parent_commit.tree_oid), stash_commit.tree_oid)
-            .unwrap_or_default();
-        let paths: Vec<PathBuf> = entries.into_iter().map(|e| PathBuf::from(e.path)).collect();
-        if !paths.is_empty() {
-            return Ok(paths);
-        }
-    }
-
-    Ok(Vec::new())
+    let repo = maw_git::GixRepo::open(ws_path)
+        .map_err(|e| anyhow::anyhow!("failed to open repo at {}: {e}", ws_path.display()))?;
+    let oid: maw_git::GitOid = stash_oid
+        .parse()
+        .map_err(|e| anyhow::anyhow!("invalid snapshot OID '{stash_oid}': {e}"))?;
+    let read = |oid| {
+        repo.read_commit(oid)
+            .map_err(|e| anyhow::anyhow!("read commit {oid}: {e}"))
+    };
+    let snapshot = read(oid)?;
+    let base = *snapshot
+        .parents
+        .first()
+        .ok_or_else(|| anyhow::anyhow!("snapshot {stash_oid} has no parent"))?;
+    let entries = repo
+        .diff_trees(Some(read(base)?.tree_oid), snapshot.tree_oid)
+        .map_err(|e| anyhow::anyhow!("diff snapshot {stash_oid} against its base: {e}"))?;
+    Ok(entries.into_iter().map(|e| PathBuf::from(e.path)).collect())
 }
 
 /// Read a file's content from a specific git commit.
@@ -2488,6 +2468,50 @@ fn write_diff3_markers(
     }
     out.extend_from_slice(format!(">>>>>>> {local_label}\n").as_bytes());
     out
+}
+
+/// The commit a snapshot was taken on (its first parent): the only correct
+/// merge base for replaying it.
+pub fn snapshot_base(ws_path: &Path, snapshot: &SnapshotRef) -> Result<String> {
+    let repo = maw_git::GixRepo::open(ws_path)
+        .map_err(|e| anyhow::anyhow!("failed to open repo at {}: {e}", ws_path.display()))?;
+    let oid: maw_git::GitOid = snapshot
+        .oid
+        .parse()
+        .map_err(|e| anyhow::anyhow!("invalid snapshot OID '{}': {e}", snapshot.oid))?;
+    repo.read_commit(oid)
+        .map_err(|e| anyhow::anyhow!("read snapshot commit {}: {e}", snapshot.oid))?
+        .parents
+        .first()
+        .map(ToString::to_string)
+        .ok_or_else(|| anyhow::anyhow!("snapshot {} has no parent", snapshot.oid))
+}
+
+/// Files the user edited (present in the snapshot) that existed in `base` and
+/// that `target` deleted. The replay leaves the user's version on disk for
+/// these, which would quietly undo the deletion at the next merge.
+pub fn local_edits_of_deleted_paths(
+    ws_path: &Path,
+    snapshot: &SnapshotRef,
+    base: &str,
+    target: &str,
+) -> Result<Vec<PathBuf>> {
+    let repo = maw_git::GixRepo::open(ws_path)
+        .map_err(|e| anyhow::anyhow!("failed to open repo at {}: {e}", ws_path.display()))?;
+    let exists = |rev: &str, path: &Path| -> Result<bool> {
+        let oid = repo
+            .rev_parse(rev)
+            .map_err(|e| anyhow::anyhow!("resolve '{rev}': {e}"))?;
+        let rel = path.to_string_lossy().replace('\\', "/");
+        Ok(read_tree_side(&repo, oid, &rel)?.is_some())
+    };
+    let mut out = Vec::new();
+    for path in stash_changed_paths(ws_path, &snapshot.oid)? {
+        if exists(&snapshot.oid, &path)? && exists(base, &path)? && !exists(target, &path)? {
+            out.push(path);
+        }
+    }
+    Ok(out)
 }
 
 /// Delete the snapshot ref for a workspace.
@@ -3297,7 +3321,9 @@ mod tests {
             String::from_utf8_lossy(&status.stdout)
         );
 
-        let result = replay_snapshot(&root, &snapshot).expect("replay");
+        let base = snapshot_base(&root, &snapshot).expect("base");
+        let result = replay_snapshot_three_way(&root, &snapshot, &base, &base, "epoch", "test-ws")
+            .expect("replay");
         assert!(matches!(result, SnapshotReplayResult::Clean), "{result:?}");
         assert_eq!(
             fs::read_to_string(root.join("newdir/f.txt")).expect("read"),
@@ -3470,7 +3496,10 @@ mod tests {
         );
 
         // Step 3: Replay.
-        let replay_result = replay_snapshot(&root, &snapshot).expect("operation should succeed");
+        let base = snapshot_base(&root, &snapshot).expect("base");
+        let replay_result =
+            replay_snapshot_three_way(&root, &snapshot, &base, &target_oid, "epoch", "test-ws")
+                .expect("operation should succeed");
         assert!(
             matches!(replay_result, SnapshotReplayResult::Clean),
             "replay should be clean for non-overlapping changes"
@@ -3548,20 +3577,27 @@ mod tests {
         checkout_to(&root, &target_oid, None).expect("operation should succeed");
 
         // Replay — should produce conflict.
-        let replay_result = replay_snapshot(&root, &snapshot).expect("operation should succeed");
-        match replay_result {
-            SnapshotReplayResult::Conflicts(conflicts) => {
-                assert!(!conflicts.is_empty(), "should have at least one conflict");
-                assert!(
-                    conflicts.iter().any(|c| c.path.contains("README.md")),
-                    "README.md should be in conflicts list"
-                );
-            }
-            SnapshotReplayResult::Clean => {
-                // If git resolved the conflict automatically (fast-forward
-                // or clean merge), that's also acceptable. The key property
-                // is that we didn't abort.
-            }
+        let base = snapshot_base(&root, &snapshot).expect("base");
+        let replay_result =
+            replay_snapshot_three_way(&root, &snapshot, &base, &target_oid, "epoch", "test-ws")
+                .expect("operation should succeed");
+        let SnapshotReplayResult::Conflicts(conflicts) = replay_result else {
+            panic!("same-line edits must conflict, not overwrite the new epoch's version");
+        };
+        assert_eq!(conflicts.len(), 1, "{conflicts:?}");
+        assert_eq!(conflicts[0].path, "README.md");
+        assert_eq!(conflicts[0].conflict_type, "content");
+        let on_disk = fs::read_to_string(root.join("README.md")).expect("read README");
+        for expected in [
+            "<<<<<<< epoch\n",
+            "# Epoch 2 version\n",
+            "# User conflicting version\n",
+            ">>>>>>> test-ws (local edits)",
+        ] {
+            assert!(
+                on_disk.contains(expected),
+                "missing {expected:?} in:\n{on_disk}"
+            );
         }
 
         // Snapshot ref should still exist (not cleaned up on conflict).

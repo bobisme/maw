@@ -15,6 +15,7 @@ use maw_core::model::layout::{LayoutFlavor, MAW_DIR, V2_WORKSPACES_DIR};
 use maw_core::model::types::WorkspaceId;
 
 mod advance;
+mod advance_conflicts;
 mod annotate;
 pub(crate) mod capture;
 mod clean;
@@ -1356,17 +1357,22 @@ pub enum WorkspaceCommands {
     /// workspaces should be merged or destroyed instead.
     ///
     /// The advance operation:
-    ///   1. Stashes any uncommitted changes in the workspace
+    ///   1. Snapshots any uncommitted changes in the workspace
     ///   2. Updates the workspace HEAD to the new epoch
-    ///   3. Re-applies the stashed changes
-    ///   4. Reports any conflicts as structured data
+    ///   3. Merges the snapshot onto it (3-way, per file)
+    ///   4. Reports any conflicts as structured data and exits non-zero
+    ///
+    /// A workspace with both commits and uncommitted changes is refused and
+    /// left alone: commit first, then advance.
     ///
     /// Examples:
     ///   maw ws advance my-agent              # advance to latest epoch
     ///   maw ws advance my-agent --format json  # machine-parseable output
     ///
-    /// On conflict, the workspace is left with conflict markers for manual
-    /// resolution. Resolve conflicts in the workspace files, then continue.
+    /// On conflict, both sides are left in conflict markers where possible, and
+    /// your files as they were are pinned (see the printed maw ws recover
+    /// command). maw ws merge refuses the workspace until every conflict is
+    /// resolved: maw ws resolve <name> --list shows them and what to run.
     #[command(verbatim_doc_comment)]
     Advance {
         /// Name of the persistent workspace to advance

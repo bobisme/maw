@@ -2,6 +2,13 @@
 
 All notable changes to maw.
 
+## Unreleased
+
+**Data loss fixed**
+- **`maw ws advance` merges uncommitted files with the new epoch instead of overwriting them (bn-k02to).** For any file changed on both sides, it kept the workspace's whole old copy, reported success, and the next `maw ws merge` of that workspace reverted main. Edits to different lines now both survive. Same-line edits, a file added on both sides, and a file deleted on one side and changed on the other are conflicts: advance exits non-zero, JSON has `success: false` with the paths and a new `recovery_ref`, and your files as they were stay pinned there. `maw ws merge` refuses the workspace until every conflict is resolved. Conflicts without markers (a file main deleted, a binary file, a symlink, a file/directory clash) are resolved by putting the version you want on disk and running `maw ws resolve <ws> --accept-current -- <path>`. An advance that was killed, or could not record its conflicts, also leaves the workspace refused. `maw ws advance` itself refuses while earlier conflicts are unresolved.
+- **Uncommitted renames and files with non-ASCII names are merged too (bn-k02to).** The replay's list of changed files missed the old name of a renamed file and misread names that git quotes, so those files were still overwritten. This also affected uncommitted edits in the target of a merge.
+- **`maw ws advance` on a workspace with commits and uncommitted files names the files and says to commit or stash (bn-k02to).** It refused before too, without the reason.
+
 ## v1.0.0-pre.19 (2026-09-30)
 
 Nineteenth dogfood pre-release. It fixes data-loss bugs in the replay of uncommitted trunk edits and in `maw ws recover --restore-file`; the worst, found by the codex sweep, can delete files outside the repository and is in pre.18 and earlier. It also makes uncommitted trunk edits survive more merge and crash paths, and restarts the SG1 soak on a stricter harness. **Upgrading is recommended.** One behaviour change: `undo` is now a reserved workspace name.

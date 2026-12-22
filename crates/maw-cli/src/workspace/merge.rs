@@ -3264,7 +3264,7 @@ fn assert_sources_clean_for_merge(
 
         // Gate 1 (bn-m6ad/bn-3pgl/bn-3oau): recorded sidecar conflicts with
         // remaining evidence. Bypassable by --force.
-        if !force && !state.recorded_paths.is_empty() {
+        if !force && (!state.recorded_paths.is_empty() || !state.advance_paths.is_empty()) {
             let unresolved = state.unresolved_paths();
             let file_list = unresolved
                 .iter()
@@ -3274,7 +3274,7 @@ fn assert_sources_clean_for_merge(
             bail!(
                 "Workspace '{ws_name}' has {} unresolved conflict(s):\n\
                  {file_list}\n  \
-                 Resolve them: maw ws resolve {ws_name} --list, then --keep <side>\n  \
+                 Resolve them: maw ws resolve {ws_name} --list, then --keep <side> or --accept-current as it says\n  \
                  To force merge anyway: maw ws merge {ws_name} --into {into_target} --force --message \"<msg>\"",
                 unresolved.len()
             );
@@ -3436,7 +3436,7 @@ fn append_only_refusal_message(root: &Path, violations: &[(PathBuf, &'static str
 // bn-1etl: Gate 2 message classification
 // ---------------------------------------------------------------------------
 
-fn shell_quote_path(path: &Path) -> String {
+pub fn shell_quote_path(path: &Path) -> String {
     let value = path.display().to_string();
     if !value.is_empty()
         && value.chars().all(|character| {
@@ -7314,7 +7314,7 @@ fn guard_unbound_sources_against_active_change_ancestry(
 /// 2. CHECKOUT — native `checkout_to()` with branch attachment (tree is clean
 ///    after snapshot; uses `checkout_tree + set_head_to_branch`, no shell-out).
 ///    (bn-8flz)
-/// 3. REPLAY — `replay_snapshot()` applies the snapshot. Conflicts become
+/// 3. REPLAY — `replay_snapshot_with_merge_protection()` applies the snapshot. Conflicts become
 ///    markers in the working tree (working-copy-preserving — conflicts are data, not errors).
 /// 4. CLEANUP — if replay was clean, delete the snapshot ref. If conflicts,
 ///    KEEP the ref as a recovery anchor and print conflicted file list.
@@ -7761,7 +7761,7 @@ pub fn update_default_workspace(
     };
 
     // Always route through the merge-protection replay when there is a
-    // snapshot. It self-delegates to the plain `replay_snapshot` when nothing
+    // snapshot. It applies the snapshot as is when nothing
     // overlaps, and otherwise runs driver-aware 3-way merges. This closes the
     // mode-(b) gap where a dirty trunk file whose committed content changed
     // (e.g. absorbed out-of-maw commits) was restored by a bare `stash_apply`
@@ -7805,6 +7805,7 @@ pub fn update_default_workspace(
                     default_ws_path,
                     durable_recovery_ref.as_deref(),
                     &snapshot.oid,
+                    "To keep what is on disk, do nothing: the working copy is consistent.",
                 );
             }
             if !marker_conflicts.is_empty() {
@@ -8408,13 +8409,14 @@ pub fn report_unreplayed_snapshot(
 /// a deletion), or two different symlink targets. They have no conflict
 /// markers, so name both sides of each path and give the exact command that
 /// puts the user's side back from the pinned recovery snapshot.
-fn report_replay_type_conflicts(
+pub fn report_replay_type_conflicts(
     conflicts: &[&super::working_copy::WorkingCopyConflict],
     ws_name: &str,
     source_label: &str,
     ws_path: &Path,
     recovery_ref: Option<&str>,
     snapshot_oid: &str,
+    keep_hint: &str,
 ) {
     use super::working_copy::{EntryKind, KeptSide};
 
@@ -8501,7 +8503,7 @@ fn report_replay_type_conflicts(
         }
     }
     eprintln!();
-    eprintln!("  To keep what is on disk, do nothing: the working copy is consistent.");
+    eprintln!("  {keep_hint}");
 }
 
 /// The top-most path of the file <-> directory group `conflict` belongs to
@@ -8832,7 +8834,7 @@ fn refuse_uncaptured_checkout(
 /// `refs/manifold/recovery/<ws>/<ts>` so `maw ws recover` surfaces it as a
 /// pinned row. Returns the ref name on success. Best-effort: logs and returns
 /// `None` on failure.
-fn pin_recovery_ref_from_oid(repo_root: &Path, ws_name: &str, oid: &str) -> Option<String> {
+pub fn pin_recovery_ref_from_oid(repo_root: &Path, ws_name: &str, oid: &str) -> Option<String> {
     let git_oid = match GitOid::new(oid) {
         Ok(o) => o,
         Err(e) => {

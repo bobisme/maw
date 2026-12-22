@@ -536,6 +536,25 @@ pub fn run(
         }
     }
 
+    // bn-k02to: conflicts of `ws advance` without markers. There is no side
+    // to pick from the file, only what is on disk to accept.
+    let accepted_rest;
+    let mut paths = paths;
+    if accept_current {
+        if paths.is_empty() && !effective.advance_paths.is_empty() {
+            bail!("{}", advance_conflicts_message(workspace, &ws_path)?);
+        }
+        if super::advance_conflicts::read(&ws_path)?.is_some() {
+            accepted_rest = super::advance_conflicts::accept(&ws_path, workspace, paths)?;
+            if accepted_rest.is_empty() {
+                return Ok(());
+            }
+            paths = &accepted_rest;
+        }
+    }
+    let advance_record = super::advance_conflicts::read(&ws_path)?;
+    let advance_count = advance_record.as_ref().map_or(0, |r| r.conflicts.len());
+
     // bn-3rah: prefer the structured sidecar when present. Falls back to the
     // legacy marker-scan below only when the sidecar file does not exist.
     // This keeps pre-gjm8 workspaces working unchanged.
@@ -550,6 +569,13 @@ pub fn run(
     if sidecar_path.exists() {
         match super::resolve_structured::read_conflict_tree_sidecar(&root, workspace) {
             Some(tree) => {
+                if let Some(record) = &advance_record {
+                    // stderr: `--list --format json` prints one document.
+                    eprint!(
+                        "{}",
+                        super::advance_conflicts::instructions(workspace, record)
+                    );
+                }
                 return super::resolve_structured::run_structured_with_state(
                     &root,
                     workspace,
@@ -699,18 +725,23 @@ pub fn run(
                 }
             }
         }
-        if list {
+        if list && advance_count == 0 {
             return list_conflicts_empty(workspace, format);
         }
-        bail!(
-            "Workspace '{workspace}' has no recorded rebase conflicts to resolve.\n  \
-             (`maw ws merge {workspace} --check` agrees it is ready to merge.)\n  \
-             If you expected conflicts, run `maw ws sync {workspace}` first."
-        );
+        if !list && advance_count > 0 {
+            bail!("{}", advance_conflicts_message(workspace, &ws_path)?);
+        }
+        if !list {
+            bail!(
+                "Workspace '{workspace}' has no recorded rebase conflicts to resolve.\n  \
+                 (`maw ws merge {workspace} --check` agrees it is ready to merge.)\n  \
+                 If you expected conflicts, run `maw ws sync {workspace}` first."
+            );
+        }
     }
 
     if list {
-        return list_conflicts(&ws_path, workspace, paths, format);
+        return list_conflicts(&ws_path, workspace, paths, format, advance_record.as_ref());
     }
 
     if accept_current {
@@ -879,7 +910,7 @@ pub fn run(
         println!(
             r#"{{"status":"ok","workspace":"{workspace}","resolved":{resolved_count},"partially_resolved":[{}],"conflicts_remaining":{},"skipped":[{}]}}"#,
             partial_json.join(","),
-            remaining_conflicts.len(),
+            remaining_conflicts.len() + advance_count,
             skipped_json.join(",")
         );
     } else {
@@ -911,7 +942,13 @@ pub fn run(
         if resolved_count == 0 && skipped.is_empty() && partially_resolved.is_empty() {
             println!("Nothing to resolve.");
         }
-        if conflicts_cleared {
+        if let Some(record) = &advance_record {
+            println!("Still to resolve, without conflict markers:");
+            print!(
+                "{}",
+                super::advance_conflicts::instructions(workspace, record)
+            );
+        } else if conflicts_cleared {
             println!("All conflict markers resolved.");
             println!(
                 "IMPORTANT: conflict resolution does not verify the build or tests.\n  \
@@ -985,6 +1022,17 @@ fn list_placeholder_conflicts(
     Ok(())
 }
 
+/// Why `--keep` cannot settle the workspace's advance conflicts, and what can.
+fn advance_conflicts_message(workspace: &str, ws_path: &Path) -> Result<String> {
+    let record = super::advance_conflicts::read(ws_path)?
+        .ok_or_else(|| anyhow::anyhow!("the advance conflicts were just resolved; retry"))?;
+    Ok(format!(
+        "Workspace '{workspace}' has {} conflict(s) without conflict markers; name the paths to accept:\n{}",
+        record.conflicts.len(),
+        super::advance_conflicts::instructions(workspace, &record).trim_end()
+    ))
+}
+
 /// Render an empty `--list` result (no recorded conflicts) in the same shape
 /// as [`list_conflicts`] for both text and JSON. bn-16x2.
 fn list_conflicts_empty(workspace: &str, format: OutputFormat) -> Result<()> {
@@ -1005,6 +1053,7 @@ fn list_conflicts(
     workspace: &str,
     filter_paths: &[String],
     format: OutputFormat,
+    advance_record: Option<&super::advance_conflicts::AdvanceConflictRecord>,
 ) -> Result<()> {
     let all_files = find_conflicted_files(ws_path)?;
 
@@ -1050,14 +1099,39 @@ fn list_conflicts(
                 blocks_json.join(",")
             ));
         }
+        for c in advance_record.iter().flat_map(|r| &r.conflicts) {
+            file_entries.push(
+                serde_json::json!({
+                    "path": c.path,
+                    "block_count": 0,
+                    "blocks": [],
+                    "conflict_type": c.conflict_type,
+                })
+                .to_string(),
+            );
+        }
         println!(
             r#"{{"workspace":"{workspace}","conflict_count":{},"files":[{}]}}"#,
-            files.len(),
+            file_entries.len(),
             file_entries.join(",")
         );
         return Ok(());
     }
 
+    if let Some(record) = advance_record {
+        println!(
+            "{} conflict(s) without conflict markers in '{workspace}':",
+            record.conflicts.len()
+        );
+        print!(
+            "{}",
+            super::advance_conflicts::instructions(workspace, record)
+        );
+        if files.is_empty() {
+            return Ok(());
+        }
+        println!();
+    }
     if files.is_empty() {
         println!("No conflicted files in '{workspace}'.");
         return Ok(());
