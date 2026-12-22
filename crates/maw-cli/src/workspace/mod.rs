@@ -33,6 +33,7 @@ pub(crate) mod epoch_drift;
 pub(crate) mod ff_absorb;
 mod history;
 pub(crate) mod invariant_audit;
+pub(crate) mod kept;
 mod lfs_materialize;
 pub(crate) mod lifecycle;
 mod list;

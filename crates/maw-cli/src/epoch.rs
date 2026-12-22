@@ -76,6 +76,8 @@ pub fn sync() -> Result<()> {
         );
     }
 
+    crate::workspace::kept::refuse_trunk_dropping_kept(&root, branch_oid.as_str())?;
+
     // Update epoch ref unconditionally. This handles both cases:
     // - epoch behind branch (direct commits advanced branch)
     // - epoch ahead of branch (merge commit was dropped/reset)

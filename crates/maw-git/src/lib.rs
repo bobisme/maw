@@ -28,6 +28,7 @@ mod diff_impl;
 mod gix_repo;
 mod index_impl;
 mod init_impl;
+mod kept_impl;
 #[cfg(feature = "lfs")]
 mod lfs_clean;
 mod objects_impl;
@@ -67,5 +68,6 @@ pub use error::GitError;
 pub use repo::GitRepo;
 pub use types::{
     ChangeType, CheckoutReport, CommitInfo, DiffEntry, EntryMode, FileStatus, GitOid, IndexEntry,
-    OidParseError, RefEdit, RefName, RefNameError, StatusEntry, TreeEdit, TreeEntry, WorktreeInfo,
+    KeptConflict, KeptKind, OidParseError, RefEdit, RefName, RefNameError, StatusEntry, TreeEdit,
+    TreeEntry, WorktreeInfo,
 };

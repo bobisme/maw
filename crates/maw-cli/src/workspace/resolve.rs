@@ -509,12 +509,78 @@ pub fn run(
     format: OutputFormat,
 ) -> Result<()> {
     let root = repo_root()?;
-    let ws_path = maw_core::model::layout::LayoutFlavor::detect_with_env(&root)
-        .workspace_path(&root, workspace);
+    let flavor = maw_core::model::layout::LayoutFlavor::detect_with_env(&root);
+    let config = super::MawConfig::load_or_warn(&root);
+    let ws_path = flavor.target_workspace_path(&root, workspace, config.default_workspace());
+    // bn-k8848: in the consolidated layout the default workspace is the repo
+    // root. It has no rebase conflicts, only kept paths.
+    let is_root = ws_path == root;
     if !ws_path.exists() {
         bail!(
             "Workspace '{}' not found at {}\n  To fix: check workspace name with `maw ws list`",
             workspace,
+            ws_path.display()
+        );
+    }
+
+    // bn-k8848: kept dir<->file conflicts (a checkout kept the user's entry
+    // in place of the merged one) are listed with their commands, and
+    // `--accept-current -- <path>` on one accepts the user's entry: the
+    // merged entry is no longer held back, so the workspace's real state
+    // there (usually a deletion of the merged entry) is captured.
+    if list {
+        let kept = super::kept::print_section(&ws_path, workspace, format == OutputFormat::Json);
+        if is_root {
+            if kept == 0 || format == OutputFormat::Json {
+                return list_conflicts_empty(workspace, format);
+            }
+            return Ok(());
+        }
+    }
+    let remaining: Vec<String>;
+    let paths: &[String] = if accept_current && keep.is_empty() && !paths.is_empty() {
+        let kept = super::kept::current(&ws_path)?;
+        // A path can also be a conflict of `ws advance` (bn-k02to): then it
+        // goes on to be accepted there too.
+        let advance = super::advance_conflicts::read(&ws_path)?
+            .map(|r| r.paths())
+            .unwrap_or_default();
+        let is_kept = |p: &str| kept.iter().any(|c| c.path == Path::new(p));
+        let kept_paths: Vec<&String> = paths.iter().filter(|p| is_kept(p)).collect();
+        let rest: Vec<&String> = paths
+            .iter()
+            .filter(|p| !is_kept(p) || advance.iter().any(|a| a.starts_with(p.as_str())))
+            .collect();
+        if !kept_paths.is_empty() {
+            let repo = maw_git::GixRepo::open(&ws_path)
+                .map_err(|e| anyhow::anyhow!("cannot open workspace '{workspace}': {e}"))?;
+            let as_paths: Vec<PathBuf> = kept_paths.iter().map(PathBuf::from).collect();
+            let forgotten = repo
+                .forget_kept_paths(&as_paths)
+                .map_err(|e| anyhow::anyhow!("cannot accept the kept path(s): {e}"))?;
+            for p in &forgotten {
+                println!(
+                    "Accepted your entry at '{}' in '{workspace}': the merged version is no \
+                     longer held back; the next merge of '{workspace}' carries your entry \
+                     there (deleting the merged version).",
+                    p.display()
+                );
+            }
+        }
+        if rest.is_empty() {
+            return Ok(());
+        }
+        remaining = rest.into_iter().cloned().collect();
+        &remaining
+    } else {
+        paths
+    };
+    if is_root {
+        bail!(
+            "'{workspace}' is the main checkout: only its kept paths can be resolved here, with \
+             --accept-current -- <path>.\n  \
+             See them: maw ws resolve {workspace} --list\n  \
+             Edit conflict markers in {} by hand.",
             ws_path.display()
         );
     }

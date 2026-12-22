@@ -574,6 +574,80 @@ impl GixRepo {
         crate::checkout_impl::directories_checkout_would_keep(self, oid, workdir)
     }
 
+    /// The kept dir<->file conflicts recorded for this worktree that are
+    /// still in force, after bringing the record and the index's
+    /// skip-worktree bits in line with the disk (bn-k8848). See
+    /// [`crate::KeptConflict`].
+    ///
+    /// # Errors
+    /// Returns a `GitError` if the record is unreadable or malformed, or the
+    /// index cannot be updated.
+    pub fn kept_conflicts(&self) -> Result<Vec<crate::types::KeptConflict>, GitError> {
+        crate::kept_impl::reconcile(self)
+    }
+
+    /// Record `paths` (worktree-relative) as kept in place of the merged
+    /// entries of `merged_in`, before a partial update that will not write
+    /// them (bn-k8848). The index is left alone: `unstage_all`, or any later
+    /// status, marks the merged entries skip-worktree. The kind of each path
+    /// comes from the disk; a path with nothing on disk is skipped.
+    ///
+    /// # Errors
+    /// Returns a `GitError` if the record cannot be read or written.
+    pub fn note_kept_paths(
+        &self,
+        paths: &[std::path::PathBuf],
+        merged_in: GitOid,
+    ) -> Result<(), GitError> {
+        let Some(workdir) = self.workdir.as_ref() else {
+            return Ok(());
+        };
+        let new: Vec<crate::types::KeptConflict> = paths
+            .iter()
+            .filter_map(|p| {
+                let meta = std::fs::symlink_metadata(workdir.join(p)).ok()?;
+                let kind = if meta.is_dir() && !meta.file_type().is_symlink() {
+                    crate::types::KeptKind::Directory
+                } else {
+                    crate::types::KeptKind::File
+                };
+                Some(crate::types::KeptConflict {
+                    path: p.clone(),
+                    kind,
+                    merged_in,
+                })
+            })
+            .collect();
+        crate::kept_impl::note(self, new)
+    }
+
+    /// Whether commit `at` still has the merged entry that `conflict` hides
+    /// (bn-k8848).
+    ///
+    /// # Errors
+    /// Returns a `GitError` if the commit or its tree cannot be read.
+    pub fn has_kept_merged_side(
+        &self,
+        at: GitOid,
+        conflict: &crate::types::KeptConflict,
+    ) -> Result<bool, GitError> {
+        crate::kept_impl::has_merged_side(self, at, conflict)
+    }
+
+    /// Drop `paths` from this worktree's kept conflicts and clear the
+    /// skip-worktree bit of their merged entries, so the worktree's real
+    /// state there is seen and captured again (bn-k8848). Returns the paths
+    /// that were recorded.
+    ///
+    /// # Errors
+    /// Returns a `GitError` if the record or the index cannot be updated.
+    pub fn forget_kept_paths(
+        &self,
+        paths: &[std::path::PathBuf],
+    ) -> Result<Vec<std::path::PathBuf>, GitError> {
+        crate::kept_impl::forget(self, paths)
+    }
+
     /// Move detached HEAD to `oid` **without touching the working tree**.
     ///
     /// Atomic HEAD write (temp file + rename) plus a reflog entry (bn-20sa),

@@ -350,6 +350,10 @@ fn gix_status_tracked_only(repo: &GixRepo) -> Result<Vec<StatusEntry>, GitError>
 pub fn count_dirty_tracked(repo: &GixRepo) -> Result<usize, GitError> {
     use std::os::unix::fs::MetadataExt;
 
+    // bn-k8848: a kept path's merged entry stays hidden while the user's
+    // entry is there, and shows again once it is gone.
+    crate::kept_impl::reconcile_quietly(repo);
+
     let workdir = repo
         .workdir
         .as_ref()
@@ -378,6 +382,15 @@ pub fn count_dirty_tracked(repo: &GixRepo) -> Result<usize, GitError> {
                 dirty += 1;
                 last_conflict_path = Some(path_bytes.to_vec());
             }
+            continue;
+        }
+
+        // bn-k8848: like git, never compare a skip-worktree entry (a kept
+        // path's merged entry) against the worktree.
+        if entry
+            .flags
+            .contains(gix::index::entry::Flags::SKIP_WORKTREE)
+        {
             continue;
         }
 
@@ -700,6 +713,9 @@ fn with_cli_fallback<T>(
 /// Whether HEAD/index/worktree differ in tracked content (untracked files
 /// do not count). Falls back to git when gix cannot walk the tree.
 pub fn is_dirty(repo: &GixRepo) -> Result<bool, GitError> {
+    // bn-k8848: a kept path's merged entry stays hidden while the user's
+    // entry is there, and shows again once it is gone.
+    crate::kept_impl::reconcile_quietly(repo);
     with_cli_fallback(
         "is_dirty",
         || gix_is_dirty(repo),
@@ -713,6 +729,9 @@ pub fn is_dirty(repo: &GixRepo) -> Result<bool, GitError> {
 
 /// Index→worktree status incl. untracked files (see [`gix_status`]).
 pub fn status(repo: &GixRepo) -> Result<Vec<StatusEntry>, GitError> {
+    // bn-k8848: a kept path's merged entry stays hidden while the user's
+    // entry is there, and shows again once it is gone.
+    crate::kept_impl::reconcile_quietly(repo);
     with_cli_fallback(
         "status",
         || gix_status(repo),
@@ -724,6 +743,9 @@ pub fn status(repo: &GixRepo) -> Result<Vec<StatusEntry>, GitError> {
 /// [`gix_status_head_to_worktree`]). Falls back to git when gix cannot walk
 /// the tree, e.g. a tracked directory replaced by a symlink (bn-1dlkd).
 pub fn status_head_to_worktree(repo: &GixRepo) -> Result<Vec<StatusEntry>, GitError> {
+    // bn-k8848: a kept path's merged entry stays hidden while the user's
+    // entry is there, and shows again once it is gone.
+    crate::kept_impl::reconcile_quietly(repo);
     with_cli_fallback(
         "status_head_to_worktree",
         || gix_status_head_to_worktree(repo),
@@ -733,6 +755,9 @@ pub fn status_head_to_worktree(repo: &GixRepo) -> Result<Vec<StatusEntry>, GitEr
 
 /// Tracked-only index→worktree status (see [`gix_status_tracked_only`]).
 pub fn status_tracked_only(repo: &GixRepo) -> Result<Vec<StatusEntry>, GitError> {
+    // bn-k8848: a kept path's merged entry stays hidden while the user's
+    // entry is there, and shows again once it is gone.
+    crate::kept_impl::reconcile_quietly(repo);
     with_cli_fallback(
         "status_tracked_only",
         || gix_status_tracked_only(repo),

@@ -510,3 +510,43 @@ impl CheckoutReport {
             .collect()
     }
 }
+
+/// Which side of a kept dir<->file conflict is on disk (bn-k8848).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeptKind {
+    /// The merged tree has a file, symlink or executable at the path; the
+    /// user's real directory was kept there.
+    Directory,
+    /// The merged tree has a directory at the path; the user's file or
+    /// symlink was kept there.
+    File,
+}
+
+impl KeptKind {
+    /// Short name used in the record file and in machine-readable output.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Directory => "directory",
+            Self::File => "file",
+        }
+    }
+}
+
+/// A path a checkout kept in place of the merged entry, recorded durably per
+/// worktree until the user's entry is gone or the user accepts it
+/// (bn-k8848).
+///
+/// While it is recorded, the merged index entries at (kind `Directory`) or
+/// under (kind `File`) the path carry git's skip-worktree bit, so neither
+/// git nor maw reads the user's entry as a deletion or change of the merged
+/// one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeptConflict {
+    /// Worktree-relative path.
+    pub path: std::path::PathBuf,
+    /// What the user has on disk there.
+    pub kind: KeptKind,
+    /// The commit (or tree) the merged entry was checked out from.
+    pub merged_in: GitOid,
+}

@@ -130,6 +130,9 @@ pub fn run(args: &PushArgs) -> Result<()> {
     // Step 3: Push the branch
     // Step 3: Push the branch (only if needed)
     if branch_needs_push {
+        // bn-k8848: never publish a deletion the user could not see.
+        crate::workspace::kept::refuse_trunk_dropping_kept(&root, &format!("refs/heads/{branch}"))?;
+
         // Pre-push: upload any new LFS objects to the remote's LFS server.
         // Feature-gated; no-op unless `lfs` is enabled at build time.
         #[cfg(feature = "lfs")]

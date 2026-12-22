@@ -160,6 +160,9 @@ pub fn run(args: &ReleaseArgs) -> Result<()> {
         );
     };
 
+    // bn-k8848: never publish a deletion the user could not see.
+    crate::workspace::kept::refuse_trunk_dropping_kept(&root, &release_oid)?;
+
     // Get commit info for reporting
     let commit_info = get_commit_info(&root, &release_oid)?;
     println!("  {branch} -> {commit_info}");

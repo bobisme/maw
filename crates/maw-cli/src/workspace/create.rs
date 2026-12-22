@@ -579,6 +579,7 @@ fn resolve_epoch(root: &std::path::Path, revision: Option<&str>) -> Result<Epoch
         {
             let branch_id = EpochId::new(branch_oid.as_str())
                 .map_err(|e| anyhow::anyhow!("Invalid branch OID: {e}"))?;
+            super::kept::refuse_trunk_dropping_kept(root, branch_oid.as_str())?;
             manifold_refs::write_epoch_current(root, &branch_oid)
                 .map_err(|e| anyhow::anyhow!("Failed to resync epoch: {e}"))?;
             eprintln!(

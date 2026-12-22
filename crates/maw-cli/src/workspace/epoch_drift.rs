@@ -418,6 +418,8 @@ where
         });
     }
 
+    super::kept::refuse_trunk_dropping_kept(root, new_epoch.as_str())?;
+
     // Interleaving hook for the bn-32g8 regression test: a writer that
     // bypasses the lock moves the epoch between classification and the write.
     maw::fp!("FP_DOCTOR_ADVANCE_BEFORE_WRITE")?;

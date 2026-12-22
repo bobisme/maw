@@ -37,5 +37,8 @@ pub fn unstage_all(repo: &GixRepo) -> Result<(), GitError> {
             message: format!("failed to write index: {e}"),
         })?;
 
+    // bn-k8848: the index came from HEAD's tree, without the skip-worktree
+    // bits of the kept paths' merged entries; put them back.
+    crate::kept_impl::reconcile_quietly(repo);
     Ok(())
 }

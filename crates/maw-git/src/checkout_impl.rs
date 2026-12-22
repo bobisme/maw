@@ -45,6 +45,9 @@ pub fn checkout_tree_report_captured(
     repo.invalidate_attrs_cache();
 
     let tree_oid = tree_of(repo, oid)?;
+    // bn-k8848: before anything changes, so that an unreadable record stops
+    // the checkout instead of being replaced.
+    let old_conflicts = crate::kept_impl::read_record(repo)?;
 
     // Build index from tree using the high-level API (handles protect_options internally).
     let mut index_file =
@@ -67,15 +70,34 @@ pub fn checkout_tree_report_captured(
     // it is overwritten with the target index below. If no index is readable,
     // the tracked set is empty → we never delete a file we can't prove was
     // tracked, which is the safe (no-data-loss) default. (bn-29x0)
-    let old_tracked: HashSet<BString> = repo.repo.open_index().map_or_else(
-        |_| HashSet::new(),
+    // bn-k8848: with each entry's id, mode and skip-worktree bit, to tell a
+    // kept path's MERGED entry (new or changed, or already kept) from one
+    // the target did not change (then the entry in the way is the user's own
+    // change, and stays visible as one).
+    let old_entries: std::collections::HashMap<
+        BString,
+        (gix::ObjectId, gix::index::entry::Mode, bool),
+    > = repo.repo.open_index().map_or_else(
+        |_| std::collections::HashMap::new(),
         |idx| {
             idx.entries()
                 .iter()
-                .map(|entry| entry.path(&idx).to_owned())
+                .map(|entry| {
+                    (
+                        entry.path(&idx).to_owned(),
+                        (
+                            entry.id,
+                            entry.mode,
+                            entry
+                                .flags
+                                .contains(gix::index::entry::Flags::SKIP_WORKTREE),
+                        ),
+                    )
+                })
                 .collect()
         },
     );
+    let old_tracked: HashSet<BString> = old_entries.keys().cloned().collect();
 
     // bn-13aze: a target file (or symlink) where the worktree has a real
     // directory holding uncommitted content (ignored or untracked files,
@@ -220,18 +242,73 @@ pub fn checkout_tree_report_captured(
 
     // bn-13aze: the kept directories' paths hold the target's entries in
     // the index; an empty stat makes git compare them against the worktree.
+    //
+    // bn-k8848: a MERGED entry held back (new or changed relative to the
+    // pre-checkout index, or already kept there) gets the skip-worktree bit:
+    // the user's directory (or file) in its place is not a deletion of it,
+    // and no `git add -A`, `git commit -a` or maw capture may read it as
+    // one. The kept path is recorded for this worktree (see `kept_impl`).
+    // An entry the target did not change stays visible: the user's entry
+    // there is their own change.
+    let mut new_conflicts: Vec<crate::types::KeptConflict> = Vec::new();
     if !held_back.is_empty() {
+        let mut marked: HashSet<BString> = HashSet::new();
         for (id, flags, mode, path) in &held_back {
+            let merged = old_entries
+                .get(path)
+                .is_none_or(|(old_id, old_mode, old_sw)| {
+                    *old_sw || old_id != id || old_mode != mode
+                });
+            let mut flags = *flags;
+            if merged {
+                flags.insert(
+                    gix::index::entry::Flags::SKIP_WORKTREE | gix::index::entry::Flags::EXTENDED,
+                );
+                marked.insert(path.clone());
+            }
             index_file.dangerously_push_entry(
                 gix::index::entry::Stat::default(),
                 *id,
-                *flags,
+                flags,
                 *mode,
                 path.as_bstr(),
             );
         }
         index_file.sort_entries();
+        for k in &kept {
+            if marked.contains(k)
+                && let Ok(p) = gix::path::try_from_bstr(k.as_bstr())
+            {
+                new_conflicts.push(crate::types::KeptConflict {
+                    path: p.into_owned(),
+                    kind: crate::types::KeptKind::Directory,
+                    merged_in: oid,
+                });
+            }
+        }
+        for f in &kept_files {
+            let any_marked = marked
+                .iter()
+                .any(|m| m.len() > f.len() && m.starts_with(f.as_slice()) && m[f.len()] == b'/');
+            if any_marked && let Ok(p) = gix::path::try_from_bstr(f.as_bstr()) {
+                new_conflicts.push(crate::types::KeptConflict {
+                    path: p.into_owned(),
+                    kind: crate::types::KeptKind::File,
+                    merged_in: oid,
+                });
+            }
+        }
     }
+    // bn-k8848: the record goes down before the index that carries the
+    // bits, so a crash between the two leaves a record the next reconcile
+    // re-applies, never bits nobody can account for.
+    crate::kept_impl::replace_after_checkout(
+        repo,
+        workdir,
+        old_conflicts,
+        new_conflicts,
+        &index_file,
+    )?;
 
     // Write the index to disk. gix::worktree::state::checkout updates
     // stat info in the in-memory index but does not persist it.
@@ -1306,6 +1383,7 @@ mod tests {
     use std::process::Command;
 
     use crate::GixRepo;
+    use crate::repo::GitRepo as _;
     use crate::types::{EntryMode, GitOid};
 
     /// Run a git command in `dir`, panic on failure, return stdout trimmed.
@@ -2151,8 +2229,220 @@ mod tests {
             "index holds the target's file: {ls}"
         );
         super::set_head(&repo, c2.parse().expect("oid")).expect("set head");
-        // `git` trims: " D d", an unstaged deletion (index = target).
+        // bn-k8848: the index's merged entry is skip-worktree, so the
+        // user's directory is not an unstaged deletion of it.
+        assert_eq!(git(&root, &["status", "--porcelain"]), "");
+        assert_eq!(git(&root, &["ls-files", "-v", "--", "d"]), "S d");
+    }
+
+    // -----------------------------------------------------------------------
+    // bn-k8848: a kept path's merged entry is never captured as a change
+    // -----------------------------------------------------------------------
+
+    /// Check `setup_dir_to_file`'s c2 out over a directory `d/` holding an
+    /// ignored file, and move HEAD there: the state a sibling is left in by
+    /// `maw ws sync` after a merge turned `d/` into a file.
+    fn kept_dir_state() -> (tempfile::TempDir, std::path::PathBuf, String) {
+        let (dir, root, _c1, c2) = setup_dir_to_file();
+        fs::write(root.join("d/.env"), "SECRET=1\n").unwrap();
+        let repo = GixRepo::open(&root).expect("open");
+        super::checkout_tree_report(&repo, c2.parse().expect("oid"), &root).expect("checkout");
+        super::set_head(&repo, c2.parse().expect("oid")).expect("set head");
+        (dir, root, c2)
+    }
+
+    #[test]
+    fn kept_directory_is_not_captured_as_a_deletion() {
+        let (_dir, root, c2) = kept_dir_state();
+        let repo = GixRepo::open(&root).expect("open");
+        assert!(
+            repo.status_head_to_worktree().expect("status").is_empty(),
+            "the kept directory reads as a change"
+        );
+        assert!(!repo.is_dirty().expect("dirty"));
+        assert_eq!(repo.count_dirty_tracked().expect("count"), 0);
+        assert!(
+            crate::stash_impl::worktree_state_commit(&repo, "snap")
+                .expect("snapshot")
+                .is_none(),
+            "a snapshot captured the kept directory"
+        );
+        // `git add -A` + `git commit -a` (the agent workflow) carry nothing.
+        fs::write(root.join("other"), "o\n").unwrap();
+        git(&root, &["add", "-A"]);
+        git(&root, &["commit", "-q", "-a", "-m", "agent commit"]);
+        assert_eq!(git(&root, &["show", "HEAD:d"]), "merged file");
+        let kept = repo.kept_conflicts().expect("kept");
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].path, std::path::PathBuf::from("d"));
+        assert_eq!(kept[0].kind, crate::types::KeptKind::Directory);
+        assert_eq!(kept[0].merged_in.to_string(), c2);
+    }
+
+    #[test]
+    fn removing_the_kept_directory_is_a_real_deletion() {
+        let (_dir, root, _c2) = kept_dir_state();
+        fs::remove_file(root.join("d/.env")).unwrap();
+        fs::remove_dir(root.join("d")).unwrap();
+        let repo = GixRepo::open(&root).expect("open");
+        let status = repo.status_head_to_worktree().expect("status");
+        assert_eq!(status.len(), 1, "{status:?}");
+        assert_eq!(status[0].path, "d");
+        assert_eq!(status[0].status, crate::types::FileStatus::Deleted);
+        assert!(repo.kept_conflicts().expect("kept").is_empty());
+        assert_eq!(git(&root, &["ls-files", "-v", "--", "d"]), "H d");
         assert_eq!(git(&root, &["status", "--porcelain"]), "D d");
+    }
+
+    #[test]
+    fn putting_the_merged_file_back_resolves_the_kept_directory() {
+        let (_dir, root, c2) = kept_dir_state();
+        fs::rename(root.join("d"), root.join("d.mine")).unwrap();
+        git(
+            &root,
+            &[
+                "restore",
+                "--ignore-skip-worktree-bits",
+                &format!("--source={c2}"),
+                "--worktree",
+                "--",
+                "d",
+            ],
+        );
+        let repo = GixRepo::open(&root).expect("open");
+        assert!(repo.status_head_to_worktree().expect("status").is_empty());
+        assert!(repo.kept_conflicts().expect("kept").is_empty());
+        assert_eq!(git(&root, &["ls-files", "-v", "--", "d"]), "H d");
+    }
+
+    #[test]
+    fn kept_bit_survives_an_index_reset_from_head() {
+        let (_dir, root, _c2) = kept_dir_state();
+        let repo = GixRepo::open(&root).expect("open");
+        crate::index_impl::unstage_all(&repo).expect("unstage");
+        assert_eq!(git(&root, &["ls-files", "-v", "--", "d"]), "S d");
+        // Even an index rewritten behind maw's back (`git reset`) gets the
+        // bit back on the next status.
+        git(&root, &["update-index", "--no-skip-worktree", "--", "d"]);
+        assert!(repo.status_head_to_worktree().expect("status").is_empty());
+        assert_eq!(git(&root, &["ls-files", "-v", "--", "d"]), "S d");
+    }
+
+    /// The record outlives the skip-worktree bit: with the index locked, a
+    /// removed directory (or an accepted one) stays recorded, and the next
+    /// call finishes the job.
+    #[test]
+    fn a_locked_index_never_orphans_the_bit() {
+        for accept in [false, true] {
+            let (_dir, root, _c2) = kept_dir_state();
+            let repo = GixRepo::open(&root).expect("open");
+            let paths = [std::path::PathBuf::from("d")];
+            if !accept {
+                fs::remove_dir_all(root.join("d")).unwrap();
+            }
+            let lock = root.join(".git/index.lock");
+            fs::write(&lock, "").unwrap();
+            if accept {
+                assert!(repo.forget_kept_paths(&paths).is_err());
+            } else {
+                assert!(repo.kept_conflicts().is_err());
+            }
+            assert!(
+                root.join(".git")
+                    .join(crate::kept_impl::RECORD_FILE)
+                    .exists()
+            );
+            fs::remove_file(&lock).unwrap();
+            if accept {
+                assert_eq!(repo.forget_kept_paths(&paths).expect("forget"), paths);
+            }
+            assert!(repo.kept_conflicts().expect("kept").is_empty());
+            assert_eq!(git(&root, &["ls-files", "-v", "--", "d"]), "H d");
+            assert_eq!(git(&root, &["status", "--porcelain"]), "D d");
+        }
+    }
+
+    /// A damaged record is never read as "no conflicts" or overwritten.
+    #[test]
+    fn a_malformed_record_stops_the_checkout_and_is_left_alone() {
+        let (_dir, root, c2) = kept_dir_state();
+        let record = root.join(".git").join(crate::kept_impl::RECORD_FILE);
+        fs::write(&record, "garbage").unwrap();
+        let repo = GixRepo::open(&root).expect("open");
+        assert!(repo.kept_conflicts().is_err());
+        let c2 = c2.parse().expect("oid");
+        assert!(super::checkout_tree_report(&repo, c2, &root).is_err());
+        assert!(
+            repo.note_kept_paths(&[std::path::PathBuf::from("d")], c2)
+                .is_err()
+        );
+        assert_eq!(fs::read_to_string(&record).unwrap(), "garbage");
+        assert_eq!(git(&root, &["ls-files", "-v", "--", "d"]), "S d");
+    }
+
+    #[test]
+    fn a_later_checkout_keeps_the_record_and_the_bit() {
+        let (_dir, root, c2) = kept_dir_state();
+        fs::write(root.join("other"), "o\n").unwrap();
+        let c3 = crate::test_support::commit_all(&root, "c3: other");
+        let repo = GixRepo::open(&root).expect("open");
+        super::checkout_tree_report(&repo, c2.parse().expect("oid"), &root).expect("back");
+        super::checkout_tree_report(&repo, c3.parse().expect("oid"), &root).expect("fwd");
+        super::set_head(&repo, c3.parse().expect("oid")).expect("set head");
+        assert_eq!(git(&root, &["ls-files", "-v", "--", "d"]), "S d");
+        assert_eq!(git(&root, &["status", "--porcelain"]), "");
+        assert_eq!(repo.kept_conflicts().expect("kept").len(), 1);
+    }
+
+    /// The user's own change stays visible: a tracked file the target did
+    /// NOT change, replaced by the user with a directory, is the user's
+    /// deletion of it (bn-13aze keeps the directory; the entry is not
+    /// hidden).
+    #[test]
+    fn users_own_directory_over_an_unchanged_file_stays_a_visible_change() {
+        let (_dir, root, _) = crate::test_support::init_test_repo_with_commit();
+        fs::write(root.join("f"), "v1\n").unwrap();
+        let c1 = crate::test_support::commit_all(&root, "c1: f");
+        fs::remove_file(root.join("f")).unwrap();
+        fs::create_dir(root.join("f")).unwrap();
+        let repo = GixRepo::open(&root).expect("open");
+        let report =
+            super::checkout_tree_report(&repo, c1.parse().expect("oid"), &root).expect("checkout");
+        assert_eq!(report.kept_directories, vec![std::path::PathBuf::from("f")]);
+        assert_eq!(git(&root, &["ls-files", "-v", "--", "f"]), "H f");
+        assert_eq!(git(&root, &["status", "--porcelain"]), "D f");
+        assert!(repo.kept_conflicts().expect("kept").is_empty());
+    }
+
+    /// The symmetric case: the merged entries under a kept FILE are hidden.
+    #[test]
+    fn kept_file_hides_the_merged_entries_under_it() {
+        let (_dir, root, _) = crate::test_support::init_test_repo_with_commit();
+        fs::write(root.join(".gitignore"), "log\n").unwrap();
+        let c1 = crate::test_support::commit_all(&root, "c1");
+        fs::create_dir(root.join("log")).unwrap();
+        fs::write(root.join("log/x"), "merged x\n").unwrap();
+        git(&root, &["add", "-f", "log/x"]);
+        git(&root, &["commit", "-q", "-m", "c2: log/x"]);
+        let c2 = git(&root, &["rev-parse", "HEAD"]);
+        git(&root, &["checkout", "--quiet", "--force", "--detach", &c1]);
+        fs::write(root.join("log"), "user log\n").unwrap();
+        let repo = GixRepo::open(&root).expect("open");
+        let report = super::checkout_tree_report(&repo, c2.parse().expect("oid"), &root)
+            .expect("checkout c2");
+        assert_eq!(report.kept_files, vec![std::path::PathBuf::from("log")]);
+        super::set_head(&repo, c2.parse().expect("oid")).expect("set head");
+        assert_eq!(git(&root, &["ls-files", "-v", "--", "log"]), "S log/x");
+        assert!(repo.status_head_to_worktree().expect("status").is_empty());
+        let kept = repo.kept_conflicts().expect("kept");
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].kind, crate::types::KeptKind::File);
+        // The user removes their file: the merged entries read as deleted.
+        fs::remove_file(root.join("log")).unwrap();
+        let status = repo.status_head_to_worktree().expect("status");
+        assert_eq!(status.len(), 1, "{status:?}");
+        assert_eq!(status[0].path, "log/x");
+        assert!(repo.kept_conflicts().expect("kept").is_empty());
     }
 
     /// bn-13aze item 2: a tracked file the user replaced with an EMPTY
@@ -2219,8 +2509,11 @@ mod tests {
         // An untracked symlink in the way is kept too (never followed).
         #[cfg(unix)]
         {
-            git(&root, &["checkout", "--quiet", "--force", "--detach", &c1]);
+            // bn-k8848: git refuses (even with --force) to check out over a
+            // skip-worktree entry whose path the user's file occupies; move
+            // the file out of the way first.
             fs::remove_file(root.join(".env")).unwrap();
+            git(&root, &["checkout", "--quiet", "--force", "--detach", &c1]);
             std::os::unix::fs::symlink("elsewhere", root.join(".env")).unwrap();
             let repo = GixRepo::open(&root).expect("open");
             let report = super::checkout_tree_report(&repo, c2.parse().expect("oid"), &root)

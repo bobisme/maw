@@ -256,6 +256,7 @@ pub fn advance(name: &str, format: OutputFormat) -> Result<()> {
             println!();
         }
 
+        let kept_before = super::kept::current(&ws_path)?;
         let outcome = rebase_workspace_for_advance(
             &root,
             name,
@@ -274,7 +275,21 @@ pub fn advance(name: &str, format: OutputFormat) -> Result<()> {
         // Epoch ref is updated by rebase_workspace_run. The rebase records its
         // conflicts and carries on; report them (bn-1c98f).
         let report = super::invariant_audit::finish(&root, &invariant_pre, &[name], "ws advance")?;
-        let conflicts = unresolved_conflicts(&root, name, &ws_path)?;
+        let mut conflicts = unresolved_conflicts(&root, name, &ws_path)?;
+        // Directories or files this advance kept in place of the epoch's
+        // entry (bn-k8848), reported as on the path without commits.
+        for c in super::kept::current(&ws_path)? {
+            let path = c.path.display().to_string();
+            if !kept_before.iter().any(|b| b.path == c.path)
+                && !conflicts.iter().any(|x| x.path == path)
+            {
+                conflicts.push(WorkingCopyConflict {
+                    path,
+                    conflict_type: "directory_change".to_owned(),
+                    type_conflict: None,
+                });
+            }
+        }
         if !conflicts.is_empty() || outcome.conflicts > 0 {
             return finish_with_conflicts(
                 &AdvanceResult {
@@ -421,11 +436,21 @@ pub fn advance(name: &str, format: OutputFormat) -> Result<()> {
         &new_epoch,
     );
     let mut conflicts = replayed?;
+    // bn-k8848: a kept path has its own record, which stops a merge that would
+    // change the epoch's entry there. It needs no accepting here: that would
+    // make deleting the epoch's entry the only way to merge. If its record
+    // cannot be read, it is recorded as a conflict of this advance.
+    let in_force = super::kept::current(&ws_path).unwrap_or_default();
+    let mut protected = Vec::new();
     for path in kept {
+        let recorded = in_force.iter().any(|c| c.path == path);
         let path = path.display().to_string();
         // The replay may already have reported the same clash.
         if conflicts.iter().any(|c| c.path == path) {
             continue;
+        }
+        if recorded {
+            protected.push(path.clone());
         }
         conflicts.push(WorkingCopyConflict {
             path,
@@ -442,6 +467,7 @@ pub fn advance(name: &str, format: OutputFormat) -> Result<()> {
         &new_epoch,
         pin.as_deref(),
         &conflicts,
+        &protected,
     );
     let success = conflicts.is_empty();
     let recovery_ref = if success { None } else { pin };
@@ -667,7 +693,9 @@ fn replay_dirty_files(
 /// a file where the marker scan finds markers goes to the rebase sidecar,
 /// which clears itself once they are gone; every other one to the advance
 /// record, which only the user clears. If the outcome cannot be recorded, the
-/// `interrupted` record stays, so the workspace is still refused.
+/// `interrupted` record stays, so the workspace is still refused. The
+/// `protected` paths have a record of their own (see [`super::kept`]).
+#[allow(clippy::too_many_arguments)]
 fn finish_advance(
     root: &Path,
     ws_path: &Path,
@@ -676,8 +704,14 @@ fn finish_advance(
     new_epoch: &str,
     pin: Option<&str>,
     conflicts: &[WorkingCopyConflict],
+    protected: &[String],
 ) {
-    match record_outcome(root, ws_path, name, old_epoch, new_epoch, pin, conflicts) {
+    let unresolved: Vec<WorkingCopyConflict> = conflicts
+        .iter()
+        .filter(|c| !protected.contains(&c.path))
+        .cloned()
+        .collect();
+    match record_outcome(root, ws_path, name, old_epoch, new_epoch, pin, &unresolved) {
         Ok(record) => {
             if !record.conflicts.is_empty() {
                 eprintln!(

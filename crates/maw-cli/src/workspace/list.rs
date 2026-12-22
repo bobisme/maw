@@ -76,6 +76,10 @@ pub struct WorkspaceInfo {
     /// marker + fix hint. Read-only — never re-runs the hook.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) post_sync_hook: Option<super::post_sync_hook::PostSyncHookInfo>,
+    /// bn-k8848: paths a checkout kept the user's entry at in place of the
+    /// merged one (`directory_change` conflicts), with working commands.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) kept_conflicts: Vec<super::kept::KeptConflictInfo>,
 }
 
 /// Compact merge-check result for ws list output.
@@ -384,6 +388,11 @@ pub fn list(verbose: bool, check: bool, format: OutputFormat) -> Result<()> {
                 } else {
                     super::post_sync_hook::latest_info(&root, &name)
                 },
+                kept_conflicts: if missing {
+                    Vec::new()
+                } else {
+                    super::kept::infos(&ws.path, &name)
+                },
                 name,
             }
         })
@@ -589,7 +598,27 @@ fn text_annotation(ws: &WorkspaceInfo, check_annotation: Option<&str>) -> String
         .filter(|h| h.failed)
         .map(|_| " hook:FAIL".to_string())
         .unwrap_or_default();
-    format!("{base}{lifecycle_tag}{hook_tag}")
+    // bn-k8848: kept dir<->file conflicts; the details and commands are
+    // printed below the list by `print_list_text`.
+    let kept_tag = if ws.kept_conflicts.is_empty() {
+        String::new()
+    } else {
+        format!(" kept-conflicts:{}", ws.kept_conflicts.len())
+    };
+    format!("{base}{lifecycle_tag}{hook_tag}{kept_tag}")
+}
+
+/// bn-k8848: kept dir<->file conflicts, with their commands.
+fn print_kept_conflicts(workspaces: &[WorkspaceInfo]) {
+    for ws in workspaces.iter().filter(|ws| !ws.kept_conflicts.is_empty()) {
+        println!();
+        println!(
+            "Kept conflicts: {} has {} path(s) where your entry was kept in place of the merged one.",
+            ws.name,
+            ws.kept_conflicts.len()
+        );
+        print!("{}", super::kept::render_infos(&ws.kept_conflicts, "  "));
+    }
 }
 
 /// Print workspace list in minimal text format (agent-friendly).
@@ -684,6 +713,8 @@ fn print_list_text(
             );
         }
     }
+
+    print_kept_conflicts(workspaces);
 
     // bn-1lhb: name each workspace whose last post-sync hook failed, with the
     // stored log path so the reader can inspect what broke at rebase time.
@@ -1176,6 +1207,7 @@ mod tests {
             lifecycle_state: Some(lifecycle_state),
             fix_command,
             post_sync_hook: None,
+            kept_conflicts: Vec::new(),
         }
     }
 

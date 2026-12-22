@@ -197,13 +197,12 @@ fn merge_dir_to_file_keeps_ignored_content_of_clean_target() {
         "no conflict report:\n{text}"
     );
     assert_printed_command_prints(&text, "d", root, "merged d\n");
-    // HEAD and the index hold the merged file; the worktree shows the
-    // user's side as an unstaged change.
+    // HEAD and the index hold the merged file. bn-k8848: the index entry
+    // carries git's skip-worktree bit, so the user's directory never reads
+    // as a deletion of it (no ` D d` for a `git commit -a` to carry).
     assert_eq!(git_out(root, &["show", "HEAD:d"]), "merged d\n");
-    assert_eq!(
-        git_out(root, &["status", "--porcelain", "--", "d"]),
-        " D d\n"
-    );
+    assert_eq!(git_out(root, &["status", "--porcelain", "--", "d"]), "");
+    assert_eq!(git_out(root, &["ls-files", "-v", "--", "d"]), "S d\n");
 }
 
 /// Same, with a dirty target: an uncommitted edit elsewhere, an edit of the

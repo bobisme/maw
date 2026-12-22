@@ -100,6 +100,13 @@ fn accept(repo: &TestRepo, paths: &[&str]) -> Output {
 /// every conflict has: failure exit, JSON, kept snapshot, recoverable copy,
 /// and no merge until it is resolved. Returns the JSON and stderr.
 fn advance_conflicts(repo: &TestRepo, want: &[(&str, &str)]) -> (serde_json::Value, String) {
+    let result = advance_reports(repo, want);
+    assert_held_back(repo);
+    result
+}
+
+/// [`advance_conflicts`] without the check that a merge is refused.
+fn advance_reports(repo: &TestRepo, want: &[(&str, &str)]) -> (serde_json::Value, String) {
     let out = repo.maw_raw_exact(&["ws", "advance", "w1", "--format", "json"]);
     let all = text(&out);
     assert!(!out.status.success(), "conflict must exit non-zero:\n{all}");
@@ -127,7 +134,6 @@ fn advance_conflicts(repo: &TestRepo, want: &[(&str, &str)]) -> (serde_json::Val
     assert!(ref_exists(repo, SNAPSHOT_REF), "snapshot ref dropped");
     let pin = json["recovery_ref"].as_str().expect("recovery_ref");
     assert!(ref_exists(repo, pin), "recovery pin {pin} missing");
-    assert_held_back(repo);
     (json, String::from_utf8_lossy(&out.stderr).into_owned())
 }
 
@@ -374,9 +380,10 @@ fn resolving_markers_leaves_the_markerless_conflict() {
 }
 
 /// An ignored file keeps a directory where the epoch has a file: found after
-/// the replay, but reported and held back like any other conflict.
+/// the replay, but reported and pinned like any other conflict. A merge goes
+/// ahead and leaves the epoch's file alone (bn-k8848).
 #[test]
-fn kept_directory_is_pinned_and_held_back() {
+fn kept_directory_is_pinned_and_never_deletes_the_epochs_file() {
     let repo = TestRepo::new();
     repo.seed_files(&[
         (".gitignore", "*.ign\n"),
@@ -391,12 +398,17 @@ fn kept_directory_is_pinned_and_held_back() {
     let _ = std::fs::remove_dir(repo.workspace_path("w2").join("p"));
     repo.add_file("w2", "p", "a file now\n");
     land_w2(&repo);
-    let (json, _) = advance_conflicts(&repo, &[("p", "directory_change")]);
+    let (json, _) = advance_reports(&repo, &[("p", "directory_change")]);
     assert_eq!(recovered(&repo, &json, "a.txt").trim_end(), "mine");
     assert_eq!(
         repo.read_file("w1", "p/keep.ign").as_deref(),
         Some("ignored\n")
     );
+    assert!(repo.maw_ok(&["ws", "status"]).contains("kept conflict p"));
+    let out = merge(&repo, "w1");
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(main_file(&repo, "p").trim_end(), "a file now");
+    assert_eq!(main_file(&repo, "a.txt").trim_end(), "mine");
 }
 
 /// If the conflicts cannot be recorded, the write-ahead record still holds

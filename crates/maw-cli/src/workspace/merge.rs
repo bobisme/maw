@@ -2684,6 +2684,11 @@ pub fn show_conflicts(workspaces: &[String], format: OutputFormat) -> Result<()>
         workspace_dirs.insert(ws_id.clone(), backend.workspace_path(ws_id));
     }
 
+    // bn-k8848: kept dir<->file conflicts, with their commands.
+    for (ws_id, ws_path) in &workspace_dirs {
+        super::kept::print_section(ws_path, ws_id.as_str(), format == OutputFormat::Json);
+    }
+
     // PREPARE
     let prepare_result = run_prepare_phase(&root, &check_dir, &sources, &workspace_dirs);
     drop(temp_check_dir);
@@ -3308,6 +3313,11 @@ fn assert_sources_clean_for_merge(
                 marker_paths.len()
             );
         }
+
+        // Gate 3 (bn-k8848): a change at a path a checkout kept the user's
+        // entry in place of the merged one. Not bypassable by --force: it
+        // would delete committed work the user never had on disk.
+        super::kept::refuse_merge_touching_kept(root, ws_name, ws_path)?;
     }
 
     Ok(())
@@ -3730,6 +3740,8 @@ fn reconcile_epoch_with_branch(
             maw::merge::prepare::MERGE_RECOVER_CMD
         );
     }
+
+    super::kept::refuse_trunk_dropping_kept(root, branch_oid.as_str())?;
 
     let ff_paths = super::ff_absorb::compute_ff_changed_paths(&repo, &epoch_git, &branch_git)?;
 
@@ -4785,12 +4797,20 @@ fn sync_ff_paths_in_worktree(
         // the target), and the conflict is reported below.
         let kept_all = ws_repo
             .directories_checkout_would_keep(target_git, ws_path)
-            .unwrap_or_default();
+            .map_err(|e| {
+                format!("cannot tell which of its files to keep ({e}); nothing was written")
+            })?;
         let at_or_under = |rel: &Path, k: &Path| rel == k || rel.starts_with(k);
         let kept: Vec<PathBuf> = kept_all
             .into_iter()
             .filter(|k| to_apply.iter().any(|rel| at_or_under(rel, k)))
             .collect();
+        // bn-k8848: recorded before HEAD moves. From then on the index holds
+        // the target's entries there, and without the record the next capture
+        // would read the user's entry as their deletion.
+        ws_repo
+            .note_kept_paths(&kept, target_git)
+            .map_err(|e| format!("cannot record the kept paths ({e}); nothing was written"))?;
         let mut deletions = Vec::new();
         let mut upserts = Vec::new();
         for rel in to_apply {
@@ -5188,25 +5208,40 @@ fn sync_target_worktree_to_epoch(
     // untracked content (or an empty one) where the target has a file, and
     // an ignored or untracked file where the target needs a directory; the
     // target's entries there are committed and reported below.
-    let kept: Vec<PathBuf> = ws_repo
+    // bn-k8848: recorded before HEAD moves, as in `sync_ff_paths_in_worktree`.
+    let kept = ws_repo
         .directories_checkout_would_keep(target_git, target_ws_path)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|k| {
-            diff.iter()
-                .any(|e| Path::new(&e.path) == k.as_path() || Path::new(&e.path).starts_with(k))
-        })
-        .collect();
+        .and_then(|all| {
+            let kept: Vec<PathBuf> = all
+                .into_iter()
+                .filter(|k| diff.iter().any(|e| Path::new(&e.path).starts_with(k)))
+                .collect();
+            ws_repo.note_kept_paths(&kept, target_git)?;
+            Ok(kept)
+        });
+    let kept = match kept {
+        Ok(kept) => kept,
+        Err(e) => {
+            eprintln!(
+                "  WARNING: '{target_workspace_name}' was not updated to the absorbed commits: \
+                 cannot record the paths to keep ({e})\n    Check: maw doctor"
+            );
+            return;
+        }
+    };
     for entry in diff {
         let rel = std::path::PathBuf::from(&entry.path);
         let full = target_ws_path.join(&rel);
-        if kept.iter().any(|k| rel == *k || rel.starts_with(k)) {
-            continue;
-        }
         // Mode-faithful materialization (symlink / exec bit), matching the
         // `git reset --keep <oid>` this replaced; a plain write corrupts
         // symlinks and drops the executable bit (see `ff_materialize_blob`).
         match ws_repo.read_blob_at_path(target_git, &entry.path) {
+            // bn-k8848 (finding 5): only the WRITES at and under a kept path
+            // are skipped, as in `sync_ff_paths_in_worktree`. A deletion of
+            // an old committed file under a kept directory still runs (the
+            // file is tracked and committed; left behind it would linger as
+            // an untracked file nobody made).
+            Ok(Some(_)) if kept.iter().any(|k| rel == *k || rel.starts_with(k)) => {}
             Ok(Some((mode, _oid, content))) => {
                 let content = if matches!(
                     mode,
@@ -8618,8 +8653,10 @@ pub fn report_kept_paths(
             Ok(_) => "file",
             Err(_) => "absent",
         };
+        // bn-k8848: the merged entry carries git's skip-worktree bit while it
+        // is kept; git refuses the path without `--ignore-skip-worktree-bits`.
         let restore = format!(
-            "git --literal-pathspecs -C {ws_quoted} restore --source={target_oid} --worktree -- {quoted}"
+            "git --literal-pathspecs -C {ws_quoted} restore --ignore-skip-worktree-bits --source={target_oid} --worktree -- {quoted}"
         );
         eprintln!("    {}", path.display());
         if *mode == Some(maw_git::EntryMode::Tree) {
@@ -8647,6 +8684,18 @@ pub fn report_kept_paths(
     }
     eprintln!();
     eprintln!("  The take command refuses, changing nothing, while your version is in the way.");
+    // bn-k8848: the conflict is recorded, so `maw ws status`, `ws list` and
+    // `ws resolve --list` show it until it is resolved, and no capture of
+    // this workspace reads your entry as a deletion of the merged one.
+    eprintln!(
+        "  Until then the merged version stays as committed. To keep yours and delete the \
+         merged version in the next merge of '{ws_name}' instead:"
+    );
+    let all: Vec<String> = reported.iter().map(|(p, _)| shell_quote_path(p)).collect();
+    eprintln!(
+        "    maw ws resolve {ws_name} --accept-current -- {}",
+        all.join(" ")
+    );
     reported.into_iter().map(|(p, _)| p).collect()
 }
 

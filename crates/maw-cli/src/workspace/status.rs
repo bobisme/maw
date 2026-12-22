@@ -1,3 +1,5 @@
+use std::fmt::Write as _;
+
 use std::path::Path;
 
 use anyhow::Result;
@@ -88,6 +90,10 @@ pub struct WorkspaceEntry {
     /// surfaces agree. Read-only — never re-runs the hook.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) post_sync_hook: Option<super::post_sync_hook::PostSyncHookInfo>,
+    /// bn-k8848: paths a checkout kept the user's entry at in place of the
+    /// merged one (`directory_change` conflicts), with working commands.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) kept_conflicts: Vec<super::kept::KeptConflictInfo>,
 }
 
 #[expect(
@@ -298,6 +304,7 @@ pub fn status(format: OutputFormat) -> Result<()> {
                 } else {
                     super::post_sync_hook::latest_info(&root, ws.id.as_str())
                 },
+                kept_conflicts: super::kept::infos(&ws.path, ws.id.as_str()),
             }
         })
         .collect();
@@ -406,11 +413,18 @@ fn print_status_text(
     println!("workspaces:");
     for ws in workspaces {
         let default_marker = if ws.is_default { "  (default)" } else { "" };
-        let conflict_marker = if ws.rebase_conflicts > 0 {
+        let mut conflict_marker = if ws.rebase_conflicts > 0 {
             format!(" [conflicted: {} rebase conflict(s)]", ws.rebase_conflicts)
         } else {
             String::new()
         };
+        if !ws.kept_conflicts.is_empty() {
+            let _ = write!(
+                conflict_marker,
+                " [kept-conflicts: {}]",
+                ws.kept_conflicts.len()
+            );
+        }
         let stale_marker = if ws.state.contains("stale") {
             " [stale]"
         } else {
@@ -456,6 +470,8 @@ fn print_status_text(
         if let Some(fix) = ws.fix_command.as_deref() {
             println!("    Fix: {fix}");
         }
+        // bn-k8848: kept dir<->file conflicts, with their commands.
+        print!("{}", super::kept::render_infos(&ws.kept_conflicts, "    "));
         // bn-1lhb: post-sync hook failure detail line.
         if let Some(hook) = ws.post_sync_hook.as_ref().filter(|h| h.failed) {
             let detail = if hook.timed_out {
@@ -641,6 +657,8 @@ fn print_status_pretty(
         if let Some(fix) = ws.fix_command.as_deref() {
             println!("    {gray}Fix: {fix}{reset}");
         }
+        // bn-k8848: kept dir<->file conflicts, with their commands.
+        print!("{}", super::kept::render_infos(&ws.kept_conflicts, "    "));
     }
 
     // Stale workspace hints

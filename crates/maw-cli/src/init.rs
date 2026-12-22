@@ -1309,6 +1309,17 @@ pub fn run_with(opts: &InitRunOptions) -> anyhow::Result<()> {
                 .is_dir()
             || root.join(REPO_GIT_DIR).is_dir();
 
+        // bn-k8848: a re-run moves the epoch to the trunk.
+        if is_consolidated {
+            crate::workspace::kept::refuse_trunk_dropping_kept(&root, "HEAD")?;
+        } else if is_v2_maw {
+            let config = crate::workspace::MawConfig::load_or_warn(&root);
+            let branch_ref = format!("refs/heads/{}", config.branch());
+            if maw_core::refs::read_ref(&root, &branch_ref)?.is_some() {
+                crate::workspace::kept::refuse_trunk_dropping_kept(&root, &branch_ref)?;
+            }
+        }
+
         if is_consolidated {
             // Already consolidated → idempotent no-op. A second `maw init` must
             // NEVER re-restructure a consolidated repo back to v2 (the bn-2itc
