@@ -497,6 +497,121 @@ fn advance_refuses_while_conflicts_are_unresolved() {
     );
 }
 
+/// Run `advance w1 --format json`; stdout must be one JSON document.
+fn advance_json(repo: &TestRepo) -> (bool, serde_json::Value) {
+    let out = repo.maw_raw_exact(&["ws", "advance", "w1", "--format", "json"]);
+    let json = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|e| panic!("stdout is not JSON ({e}):\n{}", text(&out)));
+    (out.status.success(), json)
+}
+
+fn commit_w1(repo: &TestRepo) {
+    repo.git_in_workspace("w1", &["add", "-A"]);
+    repo.git_in_workspace("w1", &["commit", "-qm", "w1 work"]);
+}
+
+/// bn-1c98f: a commit that conflicts with the epoch is reported as such.
+#[test]
+fn conflicted_rebase_of_commits_is_not_a_success() {
+    let repo = setup();
+    repo.modify_file("w1", "a.txt", &lines(&[(5, "WORKSPACE")]));
+    repo.delete_file("w1", "other.txt");
+    commit_w1(&repo);
+    repo.modify_file("w2", "a.txt", &lines(&[(5, "MAIN")]));
+    repo.modify_file("w2", "other.txt", "changed on main\n");
+    land_w2(&repo);
+
+    // The second run has nothing to advance, but is not a success either.
+    for run in ["advance", "already current"] {
+        let (ok, json) = advance_json(&repo);
+        assert!(!ok, "{run}: {json}");
+        assert_eq!(json["success"], false, "{run}: {json}");
+        let got: Vec<_> = json["conflicts"]
+            .as_array()
+            .expect("conflicts")
+            .iter()
+            .map(|c| (c["path"].as_str(), c["conflict_type"].as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (Some("a.txt"), Some("content")),
+                (Some("other.txt"), Some("delete_mod_conflict"))
+            ],
+            "{run}"
+        );
+        assert_held_back(&repo);
+    }
+    let out = repo.maw_raw_exact(&["ws", "advance", "w1"]);
+    assert!(!out.status.success(), "{}", text(&out));
+    assert!(!text(&out).contains("Nothing to do"), "{}", text(&out));
+
+    repo.maw_ok(&["ws", "resolve", "w1", "--keep", "w1"]);
+    let (ok, json) = advance_json(&repo);
+    assert!(ok && json["success"] == true, "{json}");
+    let out = merge(&repo, "w1");
+    assert!(out.status.success(), "{}", text(&out));
+}
+
+/// A clean rebase of commits stays a success, with only JSON on stdout.
+#[test]
+fn clean_rebase_of_commits_is_a_success() {
+    let repo = setup();
+    repo.modify_file("w1", "a.txt", &lines(&[(5, "WORKSPACE")]));
+    commit_w1(&repo);
+    repo.modify_file("w2", "a.txt", &lines(&[(30, "MAIN")]));
+    land_w2(&repo);
+    let (ok, json) = advance_json(&repo);
+    assert!(ok && json["success"] == true, "{json}");
+    assert_eq!(json["conflicts"], serde_json::json!([]));
+    assert_eq!(
+        repo.read_file("w1", "a.txt").as_deref(),
+        Some(lines(&[(5, "WORKSPACE"), (30, "MAIN")]).as_str())
+    );
+}
+
+/// bn-ss681: committing the file of a markerless conflict does not settle it,
+/// neither at the current epoch nor when there is a new one.
+#[test]
+fn committed_but_unaccepted_conflict_stops_the_next_advance() {
+    let repo = setup();
+    repo.modify_file("w1", "a.txt", &lines(&[(5, "WORKSPACE")]));
+    repo.delete_file("w2", "a.txt");
+    land_w2(&repo);
+    let (first, _) = advance_conflicts(&repo, &[("a.txt", "delete_mod_conflict")]);
+
+    let (ok, json) = advance_json(&repo);
+    assert!(!ok && json["success"] == false, "{json}");
+    assert_eq!(json["conflicts"], first["conflicts"]);
+    assert_eq!(json["recovery_ref"], first["recovery_ref"]);
+
+    repo.maw_ok(&["ws", "create", "w3", "--from", "main"]);
+    repo.add_file("w3", "w3.txt", "w3\n");
+    repo.git_in_workspace("w3", &["add", "-A"]);
+    repo.git_in_workspace("w3", &["commit", "-qm", "w3"]);
+    let out = merge(&repo, "w3");
+    assert!(out.status.success(), "{}", text(&out));
+    // Committed only now: the auto-rebase after w3's merge skips a dirty w1.
+    commit_w1(&repo);
+    let head = repo.workspace_head("w1");
+    let out = repo.maw_raw_exact(&["ws", "advance", "w1"]);
+    assert!(!out.status.success(), "{}", text(&out));
+    assert!(text(&out).contains("nothing was changed"), "{}", text(&out));
+    assert!(
+        text(&out).contains("--accept-current -- a.txt"),
+        "{}",
+        text(&out)
+    );
+    assert_eq!(repo.workspace_head("w1"), head);
+
+    let out = accept(&repo, &["a.txt"]);
+    assert!(out.status.success(), "{}", text(&out));
+    let (ok, json) = advance_json(&repo);
+    assert!(ok && json["success"] == true, "{json}");
+    let out = merge(&repo, "w1");
+    assert!(out.status.success(), "{}", text(&out));
+}
+
 /// A second conflicted advance must not drop the first one's pinned files:
 /// the snapshot ref has a fixed name and is overwritten.
 #[test]

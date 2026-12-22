@@ -36,8 +36,7 @@ use maw_core::refs as manifold_refs;
 
 use super::advance_conflicts::{self, AdvanceConflictEntry, AdvanceConflictRecord};
 use super::sync::rebase::{
-    RebaseConflict, RebaseConflicts, rebase_workspace as rebase_workspace_for_advance,
-    write_rebase_conflicts,
+    RebaseConflict, RebaseConflicts, rebase_workspace_for_advance, write_rebase_conflicts,
 };
 use super::working_copy::{
     SnapshotRef, SnapshotReplayResult, WorkingCopyConflict, clean_snapshotted_working_copy,
@@ -162,6 +161,27 @@ pub fn advance(name: &str, format: OutputFormat) -> Result<()> {
     // Already up to date?
     if old_epoch == current_epoch.as_str() {
         let report = super::invariant_audit::finish(&root, &invariant_pre, &[name], "ws advance")?;
+        let conflicts = unresolved_conflicts(&root, name, &ws_path)?;
+        // Not a success while an earlier advance is unresolved (bn-ss681): a
+        // caller that retries must not take "nothing to do" for "all is well".
+        if !conflicts.is_empty() {
+            return finish_with_conflicts(
+                &AdvanceResult {
+                    workspace: name.to_owned(),
+                    old_epoch: old_epoch.clone(),
+                    new_epoch: old_epoch,
+                    success: false,
+                    message: format!(
+                        "Workspace '{name}' is already at the current epoch, but has {} unresolved conflict(s).",
+                        conflicts.len()
+                    ),
+                    conflicts,
+                    recovery_ref: recorded_recovery_ref(&ws_path)?,
+                    invariant: report.is_enabled().then_some(report),
+                },
+                format,
+            );
+        }
         if format == OutputFormat::Json {
             let result = AdvanceResult {
                 workspace: name.to_owned(),
@@ -210,6 +230,22 @@ pub fn advance(name: &str, format: OutputFormat) -> Result<()> {
         super::sync::checks::committed_ahead_of_epoch(&ws_path, &base_epoch_typed)
             .unwrap_or(u32::MAX); // treat "can't determine" as "has work" → rebase path
 
+    // A conflict without markers, or an advance that did not finish, must be
+    // settled first on this path too (bn-ss681): committing the file is not a
+    // decision, and once replayed it looks like ordinary work. Committed
+    // conflict markers do not stop a rebase: they are carried along, and
+    // reported below.
+    if committed_ahead > 0
+        && let Some(record) = advance_conflicts::read(&ws_path)
+            .map_err(|e| anyhow::anyhow!("Cannot read the conflict state of '{name}': {e:#}"))?
+    {
+        bail!(
+            "Workspace '{name}' has unresolved conflict(s) from an earlier advance; nothing was changed.\n\
+             {}  Then retry: maw ws advance {name}",
+            advance_conflicts::instructions(name, &record)
+        );
+    }
+
     if committed_ahead > 0 {
         // Committed-ahead path: route through rebase_workspace_run.
         // This replays committed commits ONTO new_epoch using the structured
@@ -220,14 +256,14 @@ pub fn advance(name: &str, format: OutputFormat) -> Result<()> {
             println!();
         }
 
-        rebase_workspace_for_advance(
+        let outcome = rebase_workspace_for_advance(
             &root,
             name,
             &old_epoch,
             &new_epoch,
             &ws_path,
             committed_ahead,
-            "advance",
+            !matches!(format, OutputFormat::Json),
         )
         // One message, not a context chain: the cause names the dirty files
         // and how to fix them, and only the outermost context is printed.
@@ -235,8 +271,28 @@ pub fn advance(name: &str, format: OutputFormat) -> Result<()> {
             anyhow::anyhow!("Failed to rebase workspace '{name}' onto new epoch: {e:#}")
         })?;
 
-        // Epoch ref is updated by rebase_workspace_run. Emit a success result.
+        // Epoch ref is updated by rebase_workspace_run. The rebase records its
+        // conflicts and carries on; report them (bn-1c98f).
         let report = super::invariant_audit::finish(&root, &invariant_pre, &[name], "ws advance")?;
+        let conflicts = unresolved_conflicts(&root, name, &ws_path)?;
+        if !conflicts.is_empty() || outcome.conflicts > 0 {
+            return finish_with_conflicts(
+                &AdvanceResult {
+                    workspace: name.to_owned(),
+                    old_epoch: old_epoch.clone(),
+                    new_epoch: new_epoch.clone(),
+                    success: false,
+                    message: format!(
+                        "Workspace '{name}' advanced (with rebase) from epoch {old_short}... to {new_short}... with {} conflict(s).",
+                        conflicts.len().max(outcome.conflicts)
+                    ),
+                    conflicts,
+                    recovery_ref: None,
+                    invariant: report.is_enabled().then_some(report),
+                },
+                format,
+            );
+        }
         let message = format!(
             "Workspace '{name}' advanced (with rebase) from epoch {old_short}... to {new_short}... successfully."
         );
@@ -433,6 +489,64 @@ pub fn advance(name: &str, format: OutputFormat) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Print a result with conflicts and fail, so that scripts see it too.
+fn finish_with_conflicts(result: &AdvanceResult, format: OutputFormat) -> Result<()> {
+    match format {
+        OutputFormat::Json => println!("{}", format.serialize(result)?),
+        OutputFormat::Text => print_advance_text(result),
+        OutputFormat::Pretty => print_advance_pretty(result),
+    }
+    bail!(
+        "Workspace '{0}' has unresolved conflicts.\n  \
+         Resolve them: maw ws resolve {0} --list",
+        result.workspace
+    )
+}
+
+/// Every unresolved conflict of the workspace, from the same evidence that
+/// `ws merge` and `ws status` use.
+fn unresolved_conflicts(
+    root: &Path,
+    name: &str,
+    ws_path: &Path,
+) -> Result<Vec<WorkingCopyConflict>> {
+    use maw_core::model::conflict::Conflict;
+
+    // Read before the state, which clears a sidecar that is out of date.
+    let tree = super::resolve_structured::read_conflict_tree_sidecar(root, name);
+    let state = super::conflict_state::effective_conflict_state(root, name, ws_path)
+        .map_err(|e| anyhow::anyhow!("Cannot read the conflict state of '{name}': {e:#}"))?;
+    let record = advance_conflicts::read(ws_path)?;
+    Ok(state
+        .unresolved_paths()
+        .into_iter()
+        .map(|path| {
+            let shown = path.display().to_string();
+            let recorded = record
+                .iter()
+                .flat_map(|r| &r.conflicts)
+                .find(|c| c.path == shown)
+                .map(|c| c.conflict_type.clone());
+            let conflict_type = recorded.unwrap_or_else(|| {
+                match tree.as_ref().and_then(|t| t.conflicts.get(&path)) {
+                    Some(Conflict::ModifyDelete { .. }) => "delete_mod_conflict",
+                    _ => "content",
+                }
+                .to_owned()
+            });
+            WorkingCopyConflict {
+                path: shown,
+                conflict_type,
+                type_conflict: None,
+            }
+        })
+        .collect())
+}
+
+fn recorded_recovery_ref(ws_path: &Path) -> Result<Option<String>> {
+    Ok(advance_conflicts::read(ws_path)?.and_then(|r| r.recovery_ref))
 }
 
 // ---------------------------------------------------------------------------

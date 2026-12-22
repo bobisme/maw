@@ -265,6 +265,33 @@ pub fn rebase_workspace(
     .map(|_| ())
 }
 
+/// [`rebase_workspace`] for `maw ws advance`: returns the outcome, so that a
+/// rebase that left conflicts is not reported as a success, and prints its
+/// progress only if `print` (stdout must hold nothing but the JSON, bn-1c98f).
+pub fn rebase_workspace_for_advance(
+    root: &Path,
+    ws_name: &str,
+    old_epoch: &str,
+    new_epoch: &str,
+    ws_path: &Path,
+    ahead_count: u32,
+    print: bool,
+) -> Result<RebaseOutcome> {
+    rebase_workspace_run(
+        root,
+        ws_name,
+        old_epoch,
+        new_epoch,
+        ws_path,
+        ahead_count,
+        RebaseRunOptions {
+            print,
+            ..RebaseRunOptions::default()
+        },
+        "advance",
+    )
+}
+
 /// FF-absorb sibling replay (bn-rah2).
 ///
 /// When `maw ws merge` absorbs out-of-maw trunk commits into the epoch, every
