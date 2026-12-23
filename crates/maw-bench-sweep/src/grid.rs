@@ -458,7 +458,7 @@ mod tests {
         let mut seen: std::collections::BTreeSet<(String, String)> =
             std::collections::BTreeSet::new();
         for (cell, arm, _, _) in g.iter_runs() {
-            seen.insert((cell.condition.id.clone(), arm));
+            seen.insert((cell.condition.id, arm));
         }
         // 2 cells × 3 arms = 6 unique pairs.
         assert_eq!(seen.len(), 6);
