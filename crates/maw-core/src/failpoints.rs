@@ -49,6 +49,13 @@ pub enum FailpointAction {
     /// A write failure is ignored: an injector must never crash the process it
     /// is only supposed to perturb.
     Corrupt(std::path::PathBuf),
+    /// Write the given marker file (containing this process's pid), block
+    /// until it is removed, then continue.
+    ///
+    /// For a test that must act while the process is exactly AT a failpoint:
+    /// unlike `sleep`, it does not depend on how fast either side is. Bounded
+    /// like [`Hang`](Self::Hang).
+    Pause(std::path::PathBuf),
     /// Write the given marker file (containing this process's pid), then
     /// BLOCK at the site until killed.
     ///
@@ -87,6 +94,7 @@ impl std::fmt::Debug for FailpointAction {
             Self::Callback(_) => write!(f, "Callback(<fn>)"),
             Self::Corrupt(p) => f.debug_tuple("Corrupt").field(p).finish(),
             Self::Hang(p) => f.debug_tuple("Hang").field(p).finish(),
+            Self::Pause(p) => f.debug_tuple("Pause").field(p).finish(),
         }
     }
 }
@@ -187,18 +195,33 @@ pub fn check(name: &str) -> Result<(), String> {
             let _ = std::fs::write(&path, CORRUPT_BYTES);
             Ok(())
         }
-        Some(FailpointAction::Hang(marker)) => {
-            // Write-then-rename so a watcher never reads a half-written file.
-            let tmp = marker.with_extension("maw-fp-tmp");
-            if std::fs::write(&tmp, std::process::id().to_string()).is_ok() {
-                let _ = std::fs::rename(&tmp, &marker);
+        Some(FailpointAction::Pause(marker)) => {
+            write_marker(&marker);
+            let start = std::time::Instant::now();
+            while marker.exists() {
+                if start.elapsed() >= HANG_LIMIT {
+                    std::process::abort();
+                }
+                std::thread::sleep(Duration::from_millis(20));
             }
+            Ok(())
+        }
+        Some(FailpointAction::Hang(marker)) => {
+            write_marker(&marker);
             let start = std::time::Instant::now();
             while start.elapsed() < HANG_LIMIT {
                 std::thread::sleep(Duration::from_millis(50));
             }
             std::process::abort()
         }
+    }
+}
+
+/// Write-then-rename so a watcher never reads a half-written file.
+fn write_marker(marker: &std::path::Path) {
+    let tmp = marker.with_extension("maw-fp-tmp");
+    if std::fs::write(&tmp, std::process::id().to_string()).is_ok() {
+        let _ = std::fs::rename(&tmp, marker);
     }
 }
 
@@ -274,6 +297,7 @@ impl Drop for ThreadFailpointGuard {
 //           stays an exact-match O(1) lookup with zero added overhead.
 //   action  off | error[:msg] | panic[:msg] | abort | sleep:<ms>
 //           | corrupt:<absolute-path> | hang:<absolute-marker-path>
+//           | pause:<absolute-marker-path>
 //
 // Whitespace around names/actions/`;`/`=` is trimmed. Empty segments and
 // segments without `=` are ignored (forgiving: a stray `;` never aborts the
@@ -379,6 +403,10 @@ fn parse_action(token: &str) -> Option<FailpointAction> {
             let path = rest.filter(|s| !s.is_empty())?;
             let path = std::path::PathBuf::from(path);
             path.is_absolute().then_some(FailpointAction::Hang(path))
+        }
+        "pause" => {
+            let path = std::path::PathBuf::from(rest.filter(|s| !s.is_empty())?);
+            path.is_absolute().then_some(FailpointAction::Pause(path))
         }
         _ => None,
     }
@@ -780,6 +808,17 @@ mod tests {
                 parse_env_spec("FP_X=corrupt:relative/path.txt").is_empty(),
                 "relative corruption targets must be rejected"
             );
+        }
+
+        #[test]
+        fn pause_parsing() {
+            let v = parse_env_spec("FP_COMMIT_BETWEEN_CAS_OPS=pause:/tmp/x/reached");
+            assert!(matches!(
+                v.as_slice(),
+                [(_, FailpointAction::Pause(p))] if p == std::path::Path::new("/tmp/x/reached")
+            ));
+            assert!(parse_env_spec("FP_X=pause").is_empty());
+            assert!(parse_env_spec("FP_X=pause:rel/marker").is_empty());
         }
 
         /// bn-1jfui: `hang:<abs-marker>` parses to a `Hang` action; relative

@@ -4,7 +4,7 @@
 //! new commit out, replay the snapshot, and then "repair" them from a copy
 //! taken before the merge: a write anywhere in between was overwritten.
 //!
-//! Each case pauses maw at one point of the update with a `sleep` failpoint,
+//! Each case pauses maw at one point of the update with a `pause` failpoint,
 //! appends to a file as `bn comment add` does, and lets maw finish.
 
 #![cfg(all(unix, feature = "failpoints"))]
@@ -110,44 +110,35 @@ fn commit_in_w(root: &Path) {
 
 /// Run maw paused at `window`; append `late` to each of `files` while it is.
 fn maw_with_late_writes(root: &Path, args: &[&str], window: &str, files: &[PathBuf]) -> Output {
-    let new = files[0].with_file_name("new.txt");
-    maw_while_paused(root, args, window, &new, || {
+    maw_while_paused(root, args, window, || {
         for f in files {
             append(f, "late\n");
         }
     })
 }
 
-/// Run maw paused at `window`, and `act` while it is. The checkout creates
-/// `new`.
-fn maw_while_paused(
-    root: &Path,
-    args: &[&str],
-    window: &str,
-    new: &Path,
-    act: impl FnOnce(),
-) -> Output {
-    let child = Command::new(MAW)
+/// Run maw paused at `window`, and `act` while it is.
+fn maw_while_paused(root: &Path, args: &[&str], window: &str, act: impl FnOnce()) -> Output {
+    let markers = tempfile::tempdir().expect("tempdir");
+    let marker = markers.path().join("reached");
+    let mut child = Command::new(MAW)
         .current_dir(root)
         .args(args)
-        .env("MAW_FP", format!("{window}=sleep:1500"))
+        .env("MAW_FP", format!("{window}=pause:{}", marker.display()))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn maw");
-    // The sleep starts within the first moments of the update; the merge
-    // itself takes well under a second on this repository.
-    std::thread::sleep(Duration::from_millis(1000));
-    // On a loaded machine, wait for the checkout to have happened.
-    if window == "FP_CLEANUP_AFTER_DEFAULT_CHECKOUT" || window == "FP_CLEANUP_REPLAY_BEFORE_APPLY" {
-        for _ in 0..200 {
-            if new.exists() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(50));
+    // maw waits at the failpoint until the marker is gone.
+    while !marker.exists() {
+        if child.try_wait().expect("poll maw").is_some() {
+            let out = child.wait_with_output().expect("wait maw");
+            panic!("maw never reached {window}:\n{}", combined(&out));
         }
+        std::thread::sleep(Duration::from_millis(10));
     }
     act();
+    std::fs::remove_file(&marker).expect("release maw");
     child.wait_with_output().expect("wait maw")
 }
 
@@ -277,21 +268,12 @@ fn late_deletions_modes_and_ignored_files_are_kept() {
             (root.to_path_buf(), MERGE.to_vec())
         };
 
-        let out = maw_while_paused(
-            root,
-            &args,
-            "FP_SNAPSHOT_AFTER_CLEAN",
-            &target.join("new.txt"),
-            || {
-                std::fs::remove_file(target.join("shared")).expect("rm");
-                std::fs::write(target.join("build.log"), "secret\n").expect("write");
-                std::fs::set_permissions(
-                    target.join("tool"),
-                    std::fs::Permissions::from_mode(0o755),
-                )
+        let out = maw_while_paused(root, &args, "FP_SNAPSHOT_AFTER_CLEAN", || {
+            std::fs::remove_file(target.join("shared")).expect("rm");
+            std::fs::write(target.join("build.log"), "secret\n").expect("write");
+            std::fs::set_permissions(target.join("tool"), std::fs::Permissions::from_mode(0o755))
                 .expect("chmod");
-            },
-        );
+        });
         let text = combined(&out);
         // Advance fails on conflicts; a merge that landed reports them.
         assert_eq!(out.status.success(), !advance, "{text}");
