@@ -7385,8 +7385,9 @@ pub fn update_default_workspace(
     source_workspace_names: &[String],
 ) -> Result<()> {
     use super::working_copy::{
-        SnapshotReplayResult, checkout_to, clean_snapshotted_working_copy, cleanup_snapshot,
-        replay_snapshot_with_merge_protection, snapshot_working_copy_preserving_tree,
+        SnapshotReplayResult, checkout_in_place, checkout_to, clean_snapshotted_working_copy,
+        cleanup_snapshot, merge_in_place, plan_in_place, replay_snapshot_with_merge_protection,
+        snapshot_working_copy_preserving_tree,
     };
 
     let record_workspace_epoch = || {
@@ -7719,6 +7720,10 @@ pub fn update_default_workspace(
     // Persist replay intent BEFORE snapshot cleanup changes the tree. An
     // interrupted cleanup must resume from this snapshot, not snapshot the
     // partially cleaned tree as if it were the user's original edits.
+    // bn-1v7b5: the files to merge if the target can be updated in place,
+    // without touching an uncommitted file the merge leaves alone; and the
+    // report of that checkout. `None`: reset, check out and replay.
+    let mut in_place: Option<(Vec<PathBuf>, maw_git::CheckoutReport)> = None;
     if !resuming && !in_fallback {
         let intent = checkout_intent::CheckoutIntent {
             epoch_after: epoch_after.to_owned(),
@@ -7728,7 +7733,36 @@ pub fn update_default_workspace(
         };
         checkout_intent::write(repo_root, ws_name, &intent)
             .context("cannot record target checkout intent; keep the merge journal and retry maw ws merge --recover")?;
-        if let Some(snapshot) = &snapshot {
+        let planned = branch_is_at(default_ws_path, branch, epoch_after)
+            .then(|| {
+                plan_in_place(
+                    default_ws_path,
+                    snapshot.as_ref(),
+                    &anchor_epoch,
+                    epoch_after,
+                )
+            })
+            .transpose()
+            .map(Option::flatten)
+            .and_then(|plan| {
+                plan.map(|plan| {
+                    checkout_in_place(
+                        default_ws_path,
+                        &anchor_epoch,
+                        epoch_after,
+                        Some(branch),
+                        plan,
+                    )
+                })
+                .transpose()
+            });
+        match planned {
+            Ok(done) => in_place = done,
+            Err(e) => tracing::warn!("in-place update failed, replaying instead: {e:#}"),
+        }
+        if in_place.is_none()
+            && let Some(snapshot) = &snapshot
+        {
             clean_snapshotted_working_copy(default_ws_path, snapshot)?;
         }
     }
@@ -7736,8 +7770,12 @@ pub fn update_default_workspace(
     // Step 2: CHECKOUT — switch to the branch (tree is clean after snapshot).
     // bn-13aze: the directories it keeps in place (ignored or untracked
     // content where the merged tree has a file) are reported below.
-    let kept_directories = match checkout_to(default_ws_path, branch, Some(branch)) {
-        Ok(report) => report.kept(),
+    let checked_out = in_place.as_ref().map_or_else(
+        || checkout_to(default_ws_path, branch, Some(branch)).map(|report| report.kept()),
+        |(_, report)| Ok(report.kept()),
+    );
+    let kept_directories = match checked_out {
+        Ok(kept) => kept,
         Err(e) => {
             // Checkout failed — fall back to force checkout.
             // This can happen when the merge introduces files that exist as
@@ -7782,7 +7820,8 @@ pub fn update_default_workspace(
     maw::fp!("FP_CLEANUP_AFTER_DEFAULT_CHECKOUT")?;
 
     // Step 3: REPLAY — if there was a snapshot, replay it.
-    let Some(snapshot) = snapshot else {
+    let contested = in_place.as_ref().map(|(contested, _)| contested.as_slice());
+    if snapshot.is_none() && contested.is_none_or(<[PathBuf]>::is_empty) {
         // Clean workspace — checkout was enough.
         report_kept();
         if let Some(pin) = &residual_pin {
@@ -7793,6 +7832,12 @@ pub fn update_default_workspace(
             println!("  {}", updated_message());
         }
         return Ok(());
+    }
+    let snapshot_oid = snapshot.as_ref().map_or("", |s| s.oid.as_str());
+    let report_snapshot_ref = || {
+        if let Some(snapshot) = &snapshot {
+            eprintln!("  Snapshot preserved at: {}", snapshot.ref_name);
+        }
     };
 
     // Always route through the merge-protection replay when there is a
@@ -7802,14 +7847,26 @@ pub fn update_default_workspace(
     // (e.g. absorbed out-of-maw commits) was restored by a bare `stash_apply`
     // that bypassed `merge=union` drivers (bn-1xmk).
     let used_merge_protection = true;
-    let replay_result = replay_snapshot_with_merge_protection(
-        default_ws_path,
-        &snapshot,
-        &anchor_epoch,
-        epoch_after,
-        source_workspace_names,
-        ws_name,
-    );
+    let replay_result = match (contested, &snapshot) {
+        (Some(contested), _) => merge_in_place(
+            default_ws_path,
+            snapshot.as_ref(),
+            &anchor_epoch,
+            epoch_after,
+            contested,
+            &source_label,
+            ws_name,
+        ),
+        (None, Some(snapshot)) => replay_snapshot_with_merge_protection(
+            default_ws_path,
+            snapshot,
+            &anchor_epoch,
+            epoch_after,
+            source_workspace_names,
+            ws_name,
+        ),
+        (None, None) => Ok(SnapshotReplayResult::Clean),
+    };
 
     match replay_result {
         Ok(SnapshotReplayResult::Clean) => {
@@ -7839,7 +7896,7 @@ pub fn update_default_workspace(
                     &source_label,
                     default_ws_path,
                     durable_recovery_ref.as_deref(),
-                    &snapshot.oid,
+                    snapshot_oid,
                     "To keep what is on disk, do nothing: the working copy is consistent.",
                 );
             }
@@ -7901,11 +7958,11 @@ pub fn update_default_workspace(
             for c in &conflicts {
                 eprintln!("    [{:>20}] {}", c.conflict_type, c.path);
             }
-            eprintln!("  Snapshot preserved at: {}", snapshot.ref_name);
+            report_snapshot_ref();
             report_unreplayed_snapshot(
                 default_ws_path,
                 ws_name,
-                &snapshot.oid,
+                snapshot_oid,
                 durable_recovery_ref.as_deref(),
             );
             if text_mode {
@@ -7919,8 +7976,10 @@ pub fn update_default_workspace(
         Err(e) => {
             // Replay hard-failed. Snapshot ref is kept for recovery.
             eprintln!("  WARNING: replay_snapshot failed: {e:#}");
-            eprintln!("  Snapshot preserved at: {}", snapshot.ref_name);
-            if pre_merge_dirty.is_empty() {
+            report_snapshot_ref();
+            if snapshot.is_none() {
+                // Edited during the update; the merge above said what it left.
+            } else if pre_merge_dirty.is_empty() {
                 // bn-7xuvm: resumed (no in-memory capture, so no fidelity
                 // repair below): every snapshot path not on disk as
                 // snapshotted, with a command that works as printed. (The
@@ -7929,7 +7988,7 @@ pub fn update_default_workspace(
                 report_unreplayed_snapshot(
                     default_ws_path,
                     ws_name,
-                    &snapshot.oid,
+                    snapshot_oid,
                     durable_recovery_ref.as_deref(),
                 );
             } else {
@@ -7961,14 +8020,19 @@ pub fn update_default_workspace(
     // must be present on disk byte-for-byte. If the replay produced anything
     // else (the events-journal clobber class), repair it from the in-memory
     // pre-merge content and print a loud, actionable recovery pointer.
-    verify_trunk_replay_fidelity(
-        default_ws_path,
-        ws_name,
-        &pre_merge_dirty,
-        &anchor_epoch,
-        epoch_after,
-        durable_recovery_ref.as_deref(),
-    );
+    // bn-1v7b5: an in-place update never touched those files, so anything
+    // different there now is a newer write by another program.
+    if in_place.is_none() {
+        verify_trunk_replay_fidelity(
+            default_ws_path,
+            repo_root,
+            ws_name,
+            &pre_merge_dirty,
+            &anchor_epoch,
+            epoch_after,
+            durable_recovery_ref.as_deref(),
+        );
+    }
 
     report_kept();
 
@@ -7979,6 +8043,16 @@ pub fn update_default_workspace(
     record_workspace_epoch();
 
     Ok(())
+}
+
+/// Whether `branch` points at commit `oid`.
+fn branch_is_at(ws_path: &Path, branch: &str, oid: &str) -> bool {
+    maw_git::GixRepo::open(ws_path).is_ok_and(|repo| {
+        matches!(
+            (repo.rev_parse(branch), repo.rev_parse(oid)),
+            (Ok(a), Ok(b)) if a == b
+        )
+    })
 }
 
 /// The tree of `rev` in the repo at `ws_path`, or `None` if it cannot be read.
@@ -8058,6 +8132,7 @@ fn resume_interrupted_checkout(
                         .snapshot
                         .as_deref()
                         .is_some_and(|snap| tree_of(ws_path, snap) == residual_tree)
+                    || only_known_entries(ws_path, epoch_after, &residual.oid, intent)
                     || only_kept_deletions(ws_path, epoch_after, &residual.oid, &kept_now));
             if !expected {
                 let pin = pin_recovery_ref_from_oid(repo_root, ws_name, &residual.oid)
@@ -8070,6 +8145,7 @@ fn resume_interrupted_checkout(
                 residual_pin = Some(ResidualPin {
                     ref_name: pin,
                     oid: residual.oid.clone(),
+                    replayed: intent.snapshot.clone(),
                 });
             }
             clean_snapshotted_working_copy(ws_path, &residual)?;
@@ -8111,6 +8187,7 @@ fn resume_interrupted_checkout(
                     .map(|oid| ResidualPin {
                         oid: oid.as_str().to_owned(),
                         ref_name: pin,
+                        replayed: intent.snapshot.clone(),
                     });
             }
             // The caller's checkout runs again and reports what it kept.
@@ -8131,6 +8208,56 @@ fn resume_interrupted_checkout(
         tracing::warn!("failed to clean up snapshot ref: {e}");
     }
     Ok((snapshot, intent.recovery_ref.clone(), residual_pin))
+}
+
+/// bn-1v7b5: whether every path where `residual` (a snapshot on `head`)
+/// differs from `head` is there as it was before the interrupted update: as in
+/// its snapshot, or as in its anchor. An interrupted in-place update leaves
+/// such a mix, and nothing else.
+fn only_known_entries(
+    ws_path: &Path,
+    head: &str,
+    residual: &str,
+    intent: &checkout_intent::CheckoutIntent,
+) -> bool {
+    // Path to "<mode> <oid>" of the entry in `to`, for all that differ.
+    let differing = |from: &str, to: &str| -> Option<BTreeMap<Vec<u8>, Vec<u8>>> {
+        let out = std::process::Command::new("git")
+            .current_dir(ws_path)
+            .args([
+                "diff-tree",
+                "-r",
+                "-z",
+                "--no-renames",
+                "--raw",
+                "--no-abbrev",
+            ])
+            .args([from, to])
+            .output()
+            .ok()
+            .filter(|out| out.status.success())?;
+        let mut fields = out.stdout.split(|b| *b == 0).filter(|f| !f.is_empty());
+        let mut entries = BTreeMap::new();
+        // ":<old mode> <new mode> <old oid> <new oid> <status>", then the path.
+        while let Some(meta) = fields.next() {
+            let meta: Vec<&[u8]> = meta.split(|b| *b == b' ').collect();
+            let (Some(mode), Some(oid), Some(path)) = (meta.get(1), meta.get(3), fields.next())
+            else {
+                return None;
+            };
+            entries.insert(path.to_vec(), [mode, b" ".as_slice(), oid].concat());
+        }
+        Some(entries)
+    };
+    let Some(left) = differing(head, residual) else {
+        return false;
+    };
+    let before: Vec<_> = std::iter::once(intent.anchor.as_str())
+        .chain(intent.snapshot.as_deref())
+        .filter_map(|commit| differing(head, commit))
+        .collect();
+    left.iter()
+        .all(|(path, entry)| before.iter().any(|b| b.get(path) == Some(entry)))
 }
 
 /// bn-13aze: whether `residual` (a snapshot on `head`) differs from `head`
@@ -8206,6 +8333,8 @@ struct ResidualPin {
     ref_name: String,
     /// The pinned commit (its first parent is the merged commit).
     oid: String,
+    /// The interrupted run's snapshot, which the replay reproduces.
+    replayed: Option<String>,
 }
 
 /// Whether the worktree entry `disk` is the tree entry `entry` (mode, bytes).
@@ -8242,8 +8371,8 @@ fn disk_matches_tree_entry(
 /// 3-way merge of it correct in all three cases, and a wrong base would
 /// silently revert merged content or duplicate replayed hunks. So it stays
 /// pinned, and only what is genuinely new is listed: a path whose pinned
-/// version is neither the anchor's version (the pre-merge state the replay
-/// reproduces) nor what is on disk now.
+/// version is neither the anchor's nor the snapshot's (the pre-merge state the
+/// replay reproduces) nor what is on disk now.
 fn report_resume_residual(
     ws_path: &Path,
     ws_name: &str,
@@ -8274,13 +8403,16 @@ fn report_resume_residual(
     for change in changes {
         let rel = change.path;
         let pinned_entry = entry_at(pinned, &rel);
-        let anchor_entry = entry_at(anchor, &rel);
-        let same_as_anchor = match (&pinned_entry, &anchor_entry) {
-            (None, None) => true,
-            (Some((pm, po, _)), Some((am, ao, _))) => pm == am && po == ao,
-            _ => false,
-        };
-        if same_as_anchor {
+        // bn-1v7b5: a crashed in-place update leaves the user's files as they
+        // are, so the residual also holds versions the snapshot has.
+        let is_known = std::iter::once(anchor)
+            .chain(pin.replayed.as_deref().and_then(resolve))
+            .any(|commit| match (&pinned_entry, &entry_at(commit, &rel)) {
+                (None, None) => true,
+                (Some((pm, po, _)), Some((am, ao, _))) => pm == am && po == ao,
+                _ => false,
+            });
+        if is_known {
             continue;
         }
         let disk = DiskSide::capture_at(ws_path, Path::new(&rel)).ok();
@@ -9111,8 +9243,13 @@ fn in_directory_collision_group(
 /// see `trunk_replay_content_matches`). This is the guard that turns the
 /// events-journal silent-clobber class into an impossible-to-miss, self-healing
 /// event (bn-1xmk).
+#[expect(
+    clippy::too_many_lines,
+    reason = "one pass per path: compare, pin, repair, report"
+)]
 fn verify_trunk_replay_fidelity(
     ws_path: &Path,
+    repo_root: &Path,
     ws_name: &str,
     pre_merge_dirty: &[(PathBuf, DiskSide)],
     anchor_epoch: &str,
@@ -9193,6 +9330,20 @@ fn verify_trunk_replay_fidelity(
         let logically_equal = pre_bytes.is_some()
             && trunk_replay_content_matches(&repo, path, pre_bytes, final_bytes);
 
+        // bn-1v7b5: what the repair replaces may be a write another program
+        // made during the update. Pin it unless a commit already holds it.
+        let replaced_pin =
+            if logically_equal || entry_is_committed(&repo, epoch_after, path, &final_entry) {
+                None
+            } else {
+                pin_pre_merge_recovery_ref(
+                    repo_root,
+                    ws_name,
+                    epoch_after,
+                    &[(path.clone(), final_entry.clone())],
+                )
+            };
+
         // Repair from the authoritative in-memory content either way: even a
         // "logically equal" mismatch means the worktree ended up holding the
         // wrong *form* (pointer text instead of the real content the user
@@ -9233,6 +9384,14 @@ fn verify_trunk_replay_fidelity(
         } else {
             eprintln!("  Automatic repair FAILED — recover it manually (see below).");
         }
+        if let Some(pin) = &replaced_pin {
+            eprintln!(
+                "  What it replaced (possibly written by another program during the merge) is \
+                 pinned at {pin}\n    \
+                 maw ws recover --ref {pin} --show {}",
+                shell_quote_path(path)
+            );
+        }
         match recovery_ref {
             Some(r) => {
                 eprintln!("  Recovery ref: {r}");
@@ -9254,6 +9413,25 @@ fn verify_trunk_replay_fidelity(
                 eprintln!("  Inspect recovery snapshots: maw ws recover {ws_name}");
             }
         }
+    }
+}
+
+/// Whether `commit` holds exactly `entry`'s content at `path`.
+fn entry_is_committed(
+    repo: &maw_git::GixRepo,
+    commit: &str,
+    path: &Path,
+    entry: &DiskSide,
+) -> bool {
+    let committed = repo.rev_parse(commit).ok().and_then(|oid| {
+        repo.read_blob_at_path(oid, &path.to_string_lossy().replace('\\', "/"))
+            .ok()
+    });
+    match (entry, committed) {
+        (DiskSide::Absent, _) => true,
+        (DiskSide::File { bytes, .. }, Some(Some((_, _, blob)))) => *bytes == blob,
+        (DiskSide::Symlink(link), Some(Some((_, _, blob)))) => symlink_target_bytes(link) == blob,
+        _ => false,
     }
 }
 

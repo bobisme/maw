@@ -39,9 +39,9 @@ use super::sync::rebase::{
     RebaseConflict, RebaseConflicts, rebase_workspace_for_advance, write_rebase_conflicts,
 };
 use super::working_copy::{
-    SnapshotRef, SnapshotReplayResult, WorkingCopyConflict, clean_snapshotted_working_copy,
-    cleanup_snapshot, local_edits_of_deleted_paths, replay_snapshot_three_way, snapshot_base,
-    snapshot_working_copy_preserving_tree,
+    SnapshotRef, SnapshotReplayResult, WorkingCopyConflict, checkout_in_place,
+    clean_snapshotted_working_copy, cleanup_snapshot, local_edits_of_deleted_paths, merge_in_place,
+    plan_in_place, replay_snapshot_three_way, snapshot_base, snapshot_working_copy_preserving_tree,
 };
 use super::{DEFAULT_WORKSPACE, metadata, repo_root, workspace_path};
 
@@ -354,7 +354,14 @@ pub fn advance(name: &str, format: OutputFormat) -> Result<()> {
     let snapshot = snapshot_working_copy_preserving_tree(&ws_path, &root, name)
         .with_context(|| format!("Failed to snapshot workspace '{name}' before advance"))?;
     let pin = begin_advance(&root, &ws_path, name, snapshot.as_ref(), &new_epoch)?;
-    if let Some(snapshot) = &snapshot {
+    // bn-1v7b5: update in place when possible, so that a file the new epoch
+    // leaves alone is never touched: another program may write to it now.
+    let in_place = advance_in_place(&ws_path, snapshot.as_ref(), &new_epoch)
+        .inspect_err(|e| tracing::warn!("in-place update failed, replaying instead: {e:#}"))
+        .unwrap_or_default();
+    if let Some(snapshot) = &snapshot
+        && in_place.is_none()
+    {
         clean_snapshotted_working_copy(&ws_path, snapshot).map_err(|e| {
             anyhow::anyhow!(
                 "Failed to clear workspace '{name}' for the advance: {e:#}\n  \
@@ -374,7 +381,9 @@ pub fn advance(name: &str, format: OutputFormat) -> Result<()> {
     // Step 2: Native checkout_detach to the new epoch (no shell-out, bn-8flz).
     // bn-13aze: it keeps directories holding ignored or untracked content
     // where the new epoch has a file; they are reported after the replay.
-    let kept_directories = {
+    let kept_directories = if let Some(done) = &in_place {
+        done.report.kept()
+    } else {
         let repo = maw_git::GixRepo::open(&ws_path)
             .with_context(|| format!("Failed to open repo for advance of workspace '{name}'"))?;
         let epoch_oid = repo
@@ -420,10 +429,23 @@ pub fn advance(name: &str, format: OutputFormat) -> Result<()> {
 
     // Step 3: Replay the snapshot if there was one, merging every file that
     // the new epoch also changed (bn-k02to).
-    let replayed = snapshot.as_ref().map_or_else(
-        || Ok(vec![]),
-        |snap| replay_dirty_files(&ws_path, name, snap, pin.as_deref(), &anchor, &new_epoch),
-    );
+    let replayed = if snapshot.is_none()
+        && in_place
+            .as_ref()
+            .is_none_or(|done| done.contested.is_empty())
+    {
+        Ok(vec![])
+    } else {
+        replay_dirty_files(
+            &ws_path,
+            name,
+            snapshot.as_ref(),
+            in_place.as_ref(),
+            pin.as_deref(),
+            &anchor,
+            &new_epoch,
+        )
+    };
 
     // bn-13aze: the kept directories the epoch changed are directory_change
     // conflicts (the user's directory on disk, the epoch's file committed).
@@ -629,31 +651,81 @@ fn drop_snapshot(root: &Path, name: &str, pin: Option<&str>) {
     }
 }
 
+/// An advance that updated the worktree in place (bn-1v7b5).
+struct InPlaceAdvance {
+    /// The commit the workspace was at.
+    anchor: String,
+    /// The files still to be merged.
+    contested: Vec<std::path::PathBuf>,
+    report: maw_git::CheckoutReport,
+}
+
+/// Move the workspace from HEAD to `new_epoch` in place; `None` if a file
+/// needs the snapshot replay. See [`plan_in_place`].
+fn advance_in_place(
+    ws_path: &Path,
+    snapshot: Option<&SnapshotRef>,
+    new_epoch: &str,
+) -> Result<Option<InPlaceAdvance>> {
+    let anchor = maw_git::GixRepo::open(ws_path)
+        .and_then(|repo| repo.rev_parse("HEAD"))
+        .map_err(|e| anyhow::anyhow!("resolve HEAD of {}: {e}", ws_path.display()))?
+        .to_string();
+    let Some(plan) = plan_in_place(ws_path, snapshot, &anchor, new_epoch)? else {
+        return Ok(None);
+    };
+    let (contested, report) = checkout_in_place(ws_path, &anchor, new_epoch, None, plan)?;
+    Ok(Some(InPlaceAdvance {
+        anchor,
+        contested,
+        report,
+    }))
+}
+
 /// Merge the snapshotted uncommitted files onto the checked-out `new_epoch`
 /// and report the conflicts. The snapshot stays pinned at `pin`.
 fn replay_dirty_files(
     ws_path: &Path,
     name: &str,
-    snapshot: &SnapshotRef,
+    snapshot: Option<&SnapshotRef>,
+    in_place: Option<&InPlaceAdvance>,
     pin: Option<&str>,
     anchor: &str,
     new_epoch: &str,
 ) -> Result<Vec<WorkingCopyConflict>> {
-    let replayed = replay_snapshot_three_way(
-        ws_path,
-        snapshot,
-        anchor,
-        new_epoch,
-        "epoch (current)",
-        name,
-    )
+    let label = "epoch (current)";
+    let replayed = match (in_place, snapshot) {
+        (Some(done), _) => merge_in_place(
+            ws_path,
+            snapshot,
+            &done.anchor,
+            new_epoch,
+            &done.contested,
+            label,
+            name,
+        ),
+        (None, Some(snapshot)) => {
+            replay_snapshot_three_way(ws_path, snapshot, anchor, new_epoch, label, name)
+        }
+        (None, None) => Ok(SnapshotReplayResult::Clean),
+    }
     .and_then(|r| {
-        let deleted = local_edits_of_deleted_paths(ws_path, snapshot, anchor, new_epoch)?;
+        let deleted = snapshot.map_or_else(
+            || Ok(Vec::new()),
+            |s| local_edits_of_deleted_paths(ws_path, s, anchor, new_epoch),
+        )?;
         Ok((r, deleted))
     });
     let (result, deleted_in_epoch) = match replayed {
         Ok(r) => r,
         Err(e) => {
+            let Some(snapshot) = snapshot else {
+                bail!(
+                    "Workspace '{name}' is at the new epoch, but a file edited during the \
+                     advance could not be merged: {e:#}\n  \
+                     Next: maw ws resolve {name} --list"
+                );
+            };
             super::merge::report_unreplayed_snapshot(ws_path, name, &snapshot.oid, pin);
             bail!(
                 "Workspace '{name}' is at the new epoch, but its uncommitted changes could not \
@@ -789,12 +861,15 @@ fn record_outcome(
 fn report_replay_conflicts(
     ws_path: &Path,
     name: &str,
-    snapshot: &SnapshotRef,
+    snapshot: Option<&SnapshotRef>,
     pin: Option<&str>,
     conflicts: &[WorkingCopyConflict],
     kept_edits: &[String],
 ) {
     let quote = |p: &str| super::merge::shell_quote_path(Path::new(p));
+    // None: every conflict is with an edit made during the advance, and has
+    // markers.
+    let snapshot_oid = snapshot.map_or("", |s| s.oid.as_str());
     let (typed, plain): (Vec<_>, Vec<_>) =
         conflicts.iter().partition(|c| c.type_conflict.is_some());
     if !typed.is_empty() {
@@ -804,7 +879,7 @@ fn report_replay_conflicts(
             "epoch",
             ws_path,
             pin,
-            &snapshot.oid,
+            snapshot_oid,
             "To keep what is on disk, accept it with the command below.",
         );
     }
@@ -833,7 +908,7 @@ fn report_replay_conflicts(
                 eprintln!(
                     "      take yours: git -C {} --literal-pathspecs restore --source={} --worktree -- {}",
                     super::merge::shell_quote_path(ws_path),
-                    snapshot.oid,
+                    snapshot_oid,
                     quote(&c.path)
                 );
             }
@@ -845,6 +920,9 @@ fn report_replay_conflicts(
         eprintln!("    maw ws resolve {name} --keep {name}    # keep your version");
         eprintln!("    maw ws resolve {name} --keep both     # keep both sides");
     }
+    let Some(snapshot) = snapshot else {
+        return;
+    };
     eprintln!();
     eprintln!("  Your files as they were before the advance are preserved:");
     if let Some(r) = pin {

@@ -28,15 +28,59 @@ pub fn checkout_tree_report(
 /// recovery commit), so they do not by themselves make a directory in the
 /// way worth keeping. Ignored files, untracked files not listed and empty
 /// directories still do. (bn-13aze)
-#[expect(
-    clippy::too_many_lines,
-    reason = "checkout is a sequential git plumbing operation"
-)]
 pub fn checkout_tree_report_captured(
     repo: &GixRepo,
     oid: GitOid,
     workdir: &Path,
     captured: &[std::path::PathBuf],
+) -> Result<CheckoutReport, GitError> {
+    checkout_tree_inner(repo, oid, workdir, captured, None)
+}
+
+/// What an in-place update ([`update_worktree`]) leaves alone.
+struct InPlace<'a> {
+    /// The commit the worktree is at (plus uncommitted changes).
+    base: GitOid,
+    /// Paths that differ between the two commits but must not be written.
+    hold: &'a [std::path::PathBuf],
+}
+
+/// Move a worktree from commit `base` to `oid` by writing ONLY the paths that
+/// differ between the two and are not in `hold` (bn-1v7b5). Every other file
+/// is neither read nor written, so uncommitted changes there, including ones
+/// another program makes during the update, survive. HEAD then points at
+/// `branch`, or is detached at `oid`.
+///
+/// The index holds `oid`'s tree; an entry that was not written keeps its old
+/// stat if that still holds, and otherwise has an empty one, so git compares
+/// it with the worktree on its next refresh.
+pub fn update_worktree(
+    repo: &GixRepo,
+    base: GitOid,
+    oid: GitOid,
+    workdir: &Path,
+    hold: &[std::path::PathBuf],
+    branch: Option<&str>,
+) -> Result<CheckoutReport, GitError> {
+    let in_place = InPlace { base, hold };
+    let report = checkout_tree_inner(repo, oid, workdir, &[], Some(&in_place))?;
+    match branch {
+        Some(branch) => set_head_to_branch(repo, branch)?,
+        None => set_head(repo, oid)?,
+    }
+    Ok(report)
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "checkout is a sequential git plumbing operation"
+)]
+fn checkout_tree_inner(
+    repo: &GixRepo,
+    oid: GitOid,
+    workdir: &Path,
+    captured: &[std::path::PathBuf],
+    in_place: Option<&InPlace<'_>>,
 ) -> Result<CheckoutReport, GitError> {
     // This rewrites the working tree, which may add/remove/edit
     // `.gitattributes` files that the memoized LFS matcher read off disk
@@ -97,6 +141,19 @@ pub fn checkout_tree_report_captured(
                 .collect()
         },
     );
+    // The stats that still hold, for the entries an in-place update skips.
+    let old_stats: std::collections::HashMap<BString, _> = in_place
+        .and_then(|_| repo.repo.open_index().ok())
+        .map(|idx| {
+            idx.entries()
+                .iter()
+                .filter_map(|e| {
+                    let stat = crate::index_impl::settled_stat(&idx, e)?;
+                    Some((e.path(&idx).to_owned(), (e.id, e.mode, stat)))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     let old_tracked: HashSet<BString> = old_entries.keys().cloned().collect();
 
     // bn-13aze: a target file (or symlink) where the worktree has a real
@@ -139,6 +196,63 @@ pub fn checkout_tree_report_captured(
         });
     }
 
+    // bn-1v7b5: in place, take every entry that must not be written out of the
+    // checkout: unchanged since the base, or held by the caller.
+    let mut untouched: Vec<(
+        gix::index::entry::Stat,
+        gix::ObjectId,
+        gix::index::entry::Flags,
+        gix::index::entry::Mode,
+        BString,
+    )> = Vec::new();
+    let base_stale: Option<HashSet<BString>> = if let Some(u) = in_place {
+        let base_tree = tree_of(repo, u.base)?;
+        let base_index =
+            repo.repo
+                .index_from_tree(&base_tree)
+                .map_err(|e| GitError::BackendError {
+                    message: format!("failed to create index from tree {base_tree}: {e}"),
+                })?;
+        let base: std::collections::HashMap<BString, _> = base_index
+            .entries()
+            .iter()
+            .map(|e| (e.path(&base_index).to_owned(), (e.id, e.mode)))
+            .collect();
+        let hold: HashSet<BString> = u
+            .hold
+            .iter()
+            .map(|p| {
+                gix::path::to_unix_separators_on_windows(gix::path::into_bstr(p.as_path()))
+                    .into_owned()
+            })
+            .collect();
+        index_file.remove_entries(|_, path, entry| {
+            let path = path.to_owned();
+            let skip = hold.contains(&path) || base.get(&path) == Some(&(entry.id, entry.mode));
+            if skip {
+                let mut flags = entry.flags;
+                if old_entries.get(&path).is_some_and(|(_, _, sw)| *sw) {
+                    flags.insert(
+                        gix::index::entry::Flags::SKIP_WORKTREE
+                            | gix::index::entry::Flags::EXTENDED,
+                    );
+                }
+                let stat = old_stats
+                    .get(&path)
+                    .filter(|(id, mode, _)| (*id, *mode) == (entry.id, entry.mode))
+                    .map(|(_, _, stat)| *stat)
+                    .unwrap_or_default();
+                untouched.push((stat, entry.id, flags, entry.mode, path));
+            }
+            skip
+        });
+        // Only what the base had, and the caller does not hold, is stale:
+        // never a file that is merely in the index.
+        Some(base.into_keys().filter(|p| !hold.contains(p)).collect())
+    } else {
+        None
+    };
+
     // Get checkout options from the repository configuration.
     let mut opts = repo
         .repo
@@ -168,18 +282,23 @@ pub fn checkout_tree_report_captured(
             message: format!("failed to convert object store to Arc: {e}"),
         })?;
 
-    let outcome = gix::worktree::state::checkout(
-        &mut index_file,
-        workdir,
-        objects,
-        &gix::progress::Discard,
-        &gix::progress::Discard,
-        &AtomicBool::new(false),
-        opts,
-    )
-    .map_err(|e| GitError::BackendError {
-        message: format!("checkout failed: {e}"),
-    })?;
+    // gix panics on an index whose every entry was held back.
+    let outcome = if index_file.entries().is_empty() {
+        gix::worktree::state::checkout::Outcome::default()
+    } else {
+        gix::worktree::state::checkout(
+            &mut index_file,
+            workdir,
+            objects,
+            &gix::progress::Discard,
+            &gix::progress::Discard,
+            &AtomicBool::new(false),
+            opts,
+        )
+        .map_err(|e| GitError::BackendError {
+            message: format!("checkout failed: {e}"),
+        })?
+    };
 
     if !outcome.errors.is_empty() {
         let first = &outcome.errors[0];
@@ -238,6 +357,13 @@ pub fn checkout_tree_report_captured(
         {
             index_file.entries_mut()[idx].stat = new_stat;
         }
+    }
+
+    if !untouched.is_empty() {
+        for (stat, id, flags, mode, path) in untouched {
+            index_file.dangerously_push_entry(stat, id, flags, mode, path.as_bstr());
+        }
+        index_file.sort_entries();
     }
 
     // bn-13aze: the kept directories' paths hold the target's entries in
@@ -325,7 +451,11 @@ pub fn checkout_tree_report_captured(
     // Remove tracked working-tree files no longer present in the target tree
     // (matches `git checkout --force`). Untracked files are preserved — see
     // `remove_stale_files` and bn-29x0.
-    remove_stale_files(workdir, &tree_paths, &old_tracked)?;
+    remove_stale_files(
+        workdir,
+        &tree_paths,
+        base_stale.as_ref().unwrap_or(&old_tracked),
+    )?;
 
     let to_paths = |v: &[BString]| -> Vec<std::path::PathBuf> {
         v.iter()
@@ -2360,6 +2490,91 @@ mod tests {
             assert_eq!(git(&root, &["ls-files", "-v", "--", "d"]), "H d");
             assert_eq!(git(&root, &["status", "--porcelain"]), "D d");
         }
+    }
+
+    /// An in-place update writes only the difference between the commits
+    /// (bn-1v7b5): edits, untracked files, deletions and staged files
+    /// elsewhere stay, and so does a held path.
+    #[test]
+    fn update_worktree_touches_only_what_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        git(&root, &["init", "-q", "-b", "main"]);
+        git(&root, &["config", "user.email", "t@t"]);
+        git(&root, &["config", "user.name", "t"]);
+        for f in ["same", "edited", "deleted", "changed", "held", "gone"] {
+            fs::write(root.join(f), "1\n").unwrap();
+        }
+        git(&root, &["add", "-A"]);
+        git(&root, &["commit", "-qm", "1"]);
+        let base = git(&root, &["rev-parse", "HEAD"]);
+        fs::write(root.join("changed"), "2\n").unwrap();
+        fs::write(root.join("held"), "2\n").unwrap();
+        fs::write(root.join("added"), "2\n").unwrap();
+        fs::remove_file(root.join("gone")).unwrap();
+        git(&root, &["add", "-A"]);
+        git(&root, &["commit", "-qm", "2"]);
+        let target = git(&root, &["rev-parse", "HEAD"]);
+        git(&root, &["checkout", "-q", "--detach", &base]);
+
+        fs::write(root.join("edited"), "mine\n").unwrap();
+        fs::write(root.join("held"), "mine\n").unwrap();
+        fs::write(root.join("untracked"), "mine\n").unwrap();
+        fs::remove_file(root.join("deleted")).unwrap();
+        git(&root, &["add", "-A"]);
+        let before = fs::metadata(root.join("same")).unwrap().modified().unwrap();
+
+        let repo = GixRepo::open(&root).expect("open");
+        repo.update_worktree(
+            base.parse().unwrap(),
+            target.parse().unwrap(),
+            &root,
+            &["held".into()],
+            Some("main"),
+        )
+        .expect("update");
+        let read = |f: &str| fs::read_to_string(root.join(f)).ok();
+        assert_eq!(read("changed").as_deref(), Some("2\n"));
+        assert_eq!(read("added").as_deref(), Some("2\n"));
+        assert_eq!(read("gone"), None);
+        assert_eq!(read("edited").as_deref(), Some("mine\n"));
+        assert_eq!(read("held").as_deref(), Some("mine\n"));
+        assert_eq!(read("untracked").as_deref(), Some("mine\n"));
+        assert_eq!(read("deleted"), None);
+        let after = fs::metadata(root.join("same")).unwrap().modified().unwrap();
+        assert_eq!(before, after, "an unchanged file was rewritten");
+        assert_eq!(git(&root, &["rev-parse", "HEAD"]), target);
+        assert_eq!(
+            git(&root, &["status", "--porcelain"]),
+            "D deleted\n M edited\n M held\n?? untracked"
+        );
+    }
+
+    /// Nothing to write: the target only deletes a file.
+    #[test]
+    fn update_worktree_with_nothing_to_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        git(&root, &["init", "-q", "-b", "main"]);
+        git(&root, &["config", "user.email", "t@t"]);
+        git(&root, &["config", "user.name", "t"]);
+        fs::write(root.join("same"), "1\n").unwrap();
+        fs::write(root.join("gone"), "1\n").unwrap();
+        git(&root, &["add", "-A"]);
+        git(&root, &["commit", "-qm", "1"]);
+        let base = git(&root, &["rev-parse", "HEAD"]);
+        git(&root, &["rm", "-q", "gone"]);
+        git(&root, &["commit", "-qm", "2"]);
+        let target = git(&root, &["rev-parse", "HEAD"]);
+        git(&root, &["checkout", "-q", "--detach", &base]);
+
+        let repo = GixRepo::open(&root).expect("open");
+        let (base, oid) = (base.parse().unwrap(), target.parse().unwrap());
+        repo.update_worktree(base, oid, &root, &[], None)
+            .expect("update");
+        assert!(root.join("same").exists() && !root.join("gone").exists());
+        assert_eq!(git(&root, &["rev-parse", "HEAD"]), target);
+        assert_eq!(git(&root, &["status", "--porcelain"]), "");
     }
 
     /// A damaged record is never read as "no conflicts" or overwritten.

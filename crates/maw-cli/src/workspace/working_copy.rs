@@ -42,8 +42,11 @@ use serde::{Deserialize, Serialize};
 use tracing::instrument;
 
 use super::capture::capture_before_destroy;
+pub(super) use in_place::{checkout_in_place, merge_in_place, plan_in_place};
 use maw_core::model::types::GitOid;
 use maw_core::refs as manifold_refs;
+
+mod in_place;
 
 // ---------------------------------------------------------------------------
 // Snapshot ref constants
@@ -1043,44 +1046,7 @@ pub fn replay_snapshot_three_way(
         "stash overlaps with merged paths — using merge-file for overlapping files"
     );
 
-    // Load the manifold config once so the bn-2upt sanity check below can
-    // honor `merge.strict_post_rebase_check` and `merge.post_rebase_size_ratio_max`.
-    // Resolve the repo root from `ws_path`: ws/<name>/ → repo_root.
-    let sanity_cfg = {
-        // Layout-aware repo-root resolution. From `<root>/ws/<n>/` we go
-        // up two levels (parent().parent() → root); from
-        // `<root>/.maw/workspaces/<n>/` we go up three. Try both shapes
-        // and load whichever config exists; missing → defaults.
-        let two_up = ws_path
-            .parent()
-            .and_then(std::path::Path::parent)
-            .map(std::path::Path::to_path_buf);
-        let three_up = two_up
-            .as_deref()
-            .and_then(std::path::Path::parent)
-            .map(std::path::Path::to_path_buf);
-
-        // The consolidated default workspace IS the repo root, so try
-        // `ws_path` itself first.
-        let mut cfg = maw_core::config::ManifoldConfig::default();
-        for candidate_root in [Some(ws_path.to_path_buf()), two_up, three_up]
-            .into_iter()
-            .flatten()
-        {
-            let manifold = maw_core::model::layout::LayoutFlavor::detect_with_env(&candidate_root)
-                .manifold_dir(&candidate_root);
-            if manifold.is_dir() {
-                // bn-hcbc8: this runs after the merge COMMIT, so refusing here
-                // would strand the dirty-trunk snapshot. The merge already
-                // refused an unparseable config up front; if it became
-                // invalid since, warn and keep the fail-closed defaults
-                // (strict sanity check ON).
-                cfg = super::load_manifold_config_or_warn(&candidate_root);
-                break;
-            }
-        }
-        cfg
-    };
+    let sanity_cfg = replay_sanity_config(ws_path);
 
     // Step 3a (bn-2ygs0): a path where the merged side or the user's side is
     // a symlink cannot go through the text merge below: the worktree entry
@@ -1201,106 +1167,26 @@ pub fn replay_snapshot_three_way(
             })?;
         }
 
-        // Look up the merge driver for this path.
-        let rel = path.to_string_lossy().replace('\\', "/");
-        let driver = anchor_attrs
-            .as_ref()
-            .and_then(|m| m.merge_driver(&rel))
-            .or_else(|| target_attrs.as_ref().and_then(|m| m.merge_driver(&rel)));
-
-        // 3-way text merge (pure Rust via gix-merge). Cleanly merges
-        // non-overlapping edits; produces diff3 markers for true conflicts.
-        // If the path has a merge driver (union, ours, binary), that takes
-        // precedence over the default diff3 behavior.
-        match merge_text_three_way(
+        let (out, conflict) = merge_replayed_file(
+            path,
             &base_content,
             merge_content,
             &stash_content,
-            merge_label,
-            &local_label,
-            driver.as_deref(),
-        ) {
-            Ok((merged, false)) => {
-                // Apply the bn-2upt post-merge sanity check to this clean
-                // result before writing. The snapshot-replay path is the
-                // surface that produced bn-3r8s's silent doubling; without
-                // this check, a bug that fabricates 2x or 3x content
-                // through a diff3 misalignment would be written to disk
-                // and the user would only notice when their build fails.
-                let sanity =
-                    super::sync::rebase::PostRebaseSanityConfig::from_merge(&sanity_cfg.merge);
-                let size_check = super::sync::rebase::check_size_delta(
-                    &base_content,
-                    merge_content,
-                    &stash_content,
-                    &merged,
-                    sanity.size_ratio_max,
-                );
-                if let Err(failure) = size_check {
-                    if sanity.strict {
-                        // Strict: reject the suspicious-but-clean result and
-                        // fall through to the marker path so the user gets
-                        // a chance to resolve manually.
-                        eprintln!(
-                            "  WARNING: post-merge sanity check tripped on '{}': {failure}. Routing through conflict markers.",
-                            path.display()
-                        );
-                        let markers = write_diff3_markers(
-                            &base_content,
-                            merge_content,
-                            &stash_content,
-                            merge_label,
-                            &local_label,
-                        );
-                        write_replay_output(
-                            &full,
-                            &markers,
-                            "write post-merge sanity conflict markers",
-                        )?;
-                        conflicts.push(WorkingCopyConflict {
-                            path: path.display().to_string(),
-                            conflict_type: "sanity-flag".to_owned(),
-                            type_conflict: None,
-                        });
-                        continue;
-                    }
-                    eprintln!(
-                        "  WARNING: post-merge sanity check tripped on '{}': {failure}. Accepting (strict_post_rebase_check is off).",
-                        path.display()
-                    );
-                }
-                // Non-overlapping edits merged cleanly — write the result.
-                write_replay_output(&full, &merged, "write merged content")?;
-            }
-            Ok((marker_output, true)) => {
-                // True conflict — write the markers.
-                write_replay_output(&full, &marker_output, "write conflict markers")?;
-                conflicts.push(WorkingCopyConflict {
-                    path: path.display().to_string(),
-                    conflict_type: "content".to_owned(),
-                    type_conflict: None,
-                });
-            }
-            Err(e) => {
-                // Merge failed — fall back to whole-file conflict markers.
-                tracing::warn!(
-                    "text merge failed for {}: {e}; falling back to full-file markers",
-                    path.display()
-                );
-                let markers = write_diff3_markers(
-                    &base_content,
-                    merge_content,
-                    &stash_content,
-                    merge_label,
-                    &local_label,
-                );
-                write_replay_output(&full, &markers, "write fallback conflict markers")?;
-                conflicts.push(WorkingCopyConflict {
-                    path: path.display().to_string(),
-                    conflict_type: "content".to_owned(),
-                    type_conflict: None,
-                });
-            }
+            &ReplayMerge {
+                merge_label,
+                local_label: &local_label,
+                anchor_attrs: anchor_attrs.as_ref(),
+                target_attrs: target_attrs.as_ref(),
+                sanity_cfg: &sanity_cfg,
+            },
+        );
+        write_replay_output(&full, &out, "write replayed content")?;
+        if let Some(conflict_type) = conflict {
+            conflicts.push(WorkingCopyConflict {
+                path: path.display().to_string(),
+                conflict_type: conflict_type.to_owned(),
+                type_conflict: None,
+            });
         }
     }
 
@@ -1325,6 +1211,116 @@ pub fn replay_snapshot_three_way(
         Ok(SnapshotReplayResult::Clean)
     } else {
         Ok(SnapshotReplayResult::Conflicts(conflicts))
+    }
+}
+
+/// The manifold config, for the bn-2upt sanity check on clean replay merges
+/// (`merge.strict_post_rebase_check`, `merge.post_rebase_size_ratio_max`).
+fn replay_sanity_config(ws_path: &Path) -> maw_core::config::ManifoldConfig {
+    // Layout-aware repo-root resolution. From `<root>/ws/<n>/` we go
+    // up two levels (parent().parent() → root); from
+    // `<root>/.maw/workspaces/<n>/` we go up three. Try both shapes
+    // and load whichever config exists; missing → defaults.
+    let two_up = ws_path
+        .parent()
+        .and_then(std::path::Path::parent)
+        .map(std::path::Path::to_path_buf);
+    let three_up = two_up
+        .as_deref()
+        .and_then(std::path::Path::parent)
+        .map(std::path::Path::to_path_buf);
+
+    // The consolidated default workspace IS the repo root, so try
+    // `ws_path` itself first.
+    let mut cfg = maw_core::config::ManifoldConfig::default();
+    for candidate_root in [Some(ws_path.to_path_buf()), two_up, three_up]
+        .into_iter()
+        .flatten()
+    {
+        let manifold = maw_core::model::layout::LayoutFlavor::detect_with_env(&candidate_root)
+            .manifold_dir(&candidate_root);
+        if manifold.is_dir() {
+            // bn-hcbc8: this runs after the merge COMMIT, so refusing here
+            // would strand the dirty-trunk snapshot. The merge already
+            // refused an unparseable config up front; if it became
+            // invalid since, warn and keep the fail-closed defaults
+            // (strict sanity check ON).
+            cfg = super::load_manifold_config_or_warn(&candidate_root);
+            break;
+        }
+    }
+    cfg
+}
+
+/// What the 3-way merge of a replayed file needs besides its three versions.
+struct ReplayMerge<'a> {
+    merge_label: &'a str,
+    local_label: &'a str,
+    anchor_attrs: Option<&'a maw_lfs::AttrsMatcher>,
+    target_attrs: Option<&'a maw_lfs::AttrsMatcher>,
+    sanity_cfg: &'a maw_core::config::ManifoldConfig,
+}
+
+/// Merge the user's version of `path` (`theirs`) with the checked-out one
+/// (`ours`): the bytes to write, and the conflict type if they hold markers.
+///
+/// Edits to different lines merge cleanly; the rest gets diff3 markers. A
+/// merge driver of the path (union, ours, binary) takes precedence.
+fn merge_replayed_file(
+    path: &Path,
+    base: &[u8],
+    ours: &[u8],
+    theirs: &[u8],
+    m: &ReplayMerge<'_>,
+) -> (Vec<u8>, Option<&'static str>) {
+    let markers = || write_diff3_markers(base, ours, theirs, m.merge_label, m.local_label);
+    let rel = path.to_string_lossy().replace('\\', "/");
+    let driver = m
+        .anchor_attrs
+        .and_then(|a| a.merge_driver(&rel))
+        .or_else(|| m.target_attrs.and_then(|a| a.merge_driver(&rel)));
+    match merge_text_three_way(
+        base,
+        ours,
+        theirs,
+        m.merge_label,
+        m.local_label,
+        driver.as_deref(),
+    ) {
+        Ok((merged, false)) => {
+            // The bn-2upt sanity check: a diff3 misalignment that fabricates
+            // doubled content (bn-3r8s) must not reach the disk silently.
+            let sanity =
+                super::sync::rebase::PostRebaseSanityConfig::from_merge(&m.sanity_cfg.merge);
+            if let Err(failure) = super::sync::rebase::check_size_delta(
+                base,
+                ours,
+                theirs,
+                &merged,
+                sanity.size_ratio_max,
+            ) {
+                if sanity.strict {
+                    eprintln!(
+                        "  WARNING: post-merge sanity check tripped on '{}': {failure}. Routing through conflict markers.",
+                        path.display()
+                    );
+                    return (markers(), Some("sanity-flag"));
+                }
+                eprintln!(
+                    "  WARNING: post-merge sanity check tripped on '{}': {failure}. Accepting (strict_post_rebase_check is off).",
+                    path.display()
+                );
+            }
+            (merged, None)
+        }
+        Ok((marked, true)) => (marked, Some("content")),
+        Err(e) => {
+            tracing::warn!(
+                "text merge failed for {}: {e}; falling back to full-file markers",
+                path.display()
+            );
+            (markers(), Some("content"))
+        }
     }
 }
 
@@ -1606,35 +1602,7 @@ fn settle_symlink_overlaps(
 /// (missing ones are created), and an existing final entry is unlinked, not
 /// written through.
 pub(super) fn write_worktree_entry(ws_path: &Path, rel: &Path, entry: &DiskSide) -> Result<()> {
-    let components: Vec<_> = rel.components().collect();
-    let Some((_, parents)) = components.split_last() else {
-        bail!("refusing to write an empty path in {}", ws_path.display());
-    };
-    let mut current = ws_path.to_path_buf();
-    for component in parents {
-        let std::path::Component::Normal(name) = component else {
-            bail!("refusing to write non-normal path {}", rel.display());
-        };
-        current.push(name);
-        match current.symlink_metadata() {
-            Ok(meta) if meta.file_type().is_symlink() => bail!(
-                "refusing to write {} because path component {} is a symlink",
-                rel.display(),
-                current.display()
-            ),
-            Ok(meta) if meta.is_dir() => {}
-            Ok(_) => bail!(
-                "refusing to write {} because {} is not a directory",
-                rel.display(),
-                current.display()
-            ),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                std::fs::create_dir(&current)
-                    .with_context(|| format!("create directory {}", current.display()))?;
-            }
-            Err(e) => return Err(e).with_context(|| format!("stat {}", current.display())),
-        }
-    }
+    create_parent_dirs(ws_path, rel)?;
     let full = ws_path.join(rel);
     match full.symlink_metadata() {
         // bn-ihi4h: a directory holding nothing but empty directories (what
@@ -1667,6 +1635,41 @@ pub(super) fn write_worktree_entry(ws_path: &Path, rel: &Path, entry: &DiskSide)
             set_file_mode(&file, *mode).with_context(|| format!("chmod {}", full.display()))
         }
     }
+}
+
+/// Create the missing parent directories of `rel` in `ws_path`; refuse to go
+/// through a symlink or a file.
+fn create_parent_dirs(ws_path: &Path, rel: &Path) -> Result<()> {
+    let components: Vec<_> = rel.components().collect();
+    let Some((_, parents)) = components.split_last() else {
+        bail!("refusing to write an empty path in {}", ws_path.display());
+    };
+    let mut current = ws_path.to_path_buf();
+    for component in parents {
+        let std::path::Component::Normal(name) = component else {
+            bail!("refusing to write non-normal path {}", rel.display());
+        };
+        current.push(name);
+        match current.symlink_metadata() {
+            Ok(meta) if meta.file_type().is_symlink() => bail!(
+                "refusing to write {} because path component {} is a symlink",
+                rel.display(),
+                current.display()
+            ),
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => bail!(
+                "refusing to write {} because {} is not a directory",
+                rel.display(),
+                current.display()
+            ),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir(&current)
+                    .with_context(|| format!("create directory {}", current.display()))?;
+            }
+            Err(e) => return Err(e).with_context(|| format!("stat {}", current.display())),
+        }
+    }
+    Ok(())
 }
 
 #[cfg(unix)]

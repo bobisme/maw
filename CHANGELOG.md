@@ -2,6 +2,11 @@
 
 All notable changes to maw.
 
+## Unreleased
+
+**Data loss fixed**
+- **`maw ws merge` and `maw ws advance` no longer lose a write that another program makes while they update a worktree (bn-1v7b5).** maw used to reset every uncommitted file, check out the new commit and write the files back, so a line appended in between (by `bn comment add`, for example) was silently gone. Now a file the update does not change is never touched, and a file changed on both sides is merged from what is on disk at that moment and replaced atomically. If the write cannot be merged, the file stays as it is and maw says so. Two cases still reset the files and write them back, so a write at that moment can still be lost from the file: an update that also changes an uncommitted symlink, file/directory swap, or LFS or line-ending-converted file, and the recovery of a crashed merge. If the final check of such a merge replaces a newer version, maw now pins that version and prints the ref; `maw ws advance` has no such check.
+
 ## v1.0.0-pre.20 (2026-12-23)
 
 Twentieth dogfood pre-release. It fixes data-loss bugs in `maw ws advance`, `maw ws merge` and every checkout maw does; the worst can silently revert committed work on main. All of them are in pre.19 and earlier. **Upgrading is recommended.** One behaviour change: `maw ws advance` now exits non-zero, with `success: false` in JSON, while conflicts are unresolved.

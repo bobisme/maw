@@ -102,7 +102,7 @@
 //! merges towards a crash in the target update
 //! (`DST_DIRTY_TRUNK_CRASH_PCT`, default 80; faults only, ops unchanged) and
 //! prints per-site `armed/fired` counts. `DST_ALLOW_NO_DEFERRAL=1` relaxes the
-//! deferred-displacement liveness guard for tiny shrink budgets.
+//! dirty-trunk-crash liveness guard for tiny shrink budgets.
 //!
 //! bn-286g: `DST_TRACES=48 DST_STEPS=48` surfaced the SAME conflict-as-data
 //! gap in the later-added `SiblingRefFaithfulness` escape oracle (seeds
@@ -303,6 +303,10 @@ struct Liveness {
     /// bn-2zubk: displacements left by a crashed op and deferred to the
     /// recovering merge.
     displacements_deferred: u64,
+    /// bn-1v7b5: merges that crashed inside the target update (their checkout
+    /// intent is on disk) while the trunk held uncommitted bytes. An in-place
+    /// update leaves those bytes on disk, so it defers no displacement.
+    dirty_update_crashes: u64,
     /// bn-1jfui: seeds whose repo was configured with a (trivially passing)
     /// `[merge.validation]` command, so VALIDATE-phase failpoints are live.
     validation_seeds: u64,
@@ -1420,6 +1424,13 @@ fn run_seed(
         } else {
             (execute_op(&repo, op), false)
         };
+        if crashed
+            && matches!(op, Op::Merge { .. })
+            && displacement_oracle.pending_len() > 0
+            && checkout_intent_path(repo.root(), "default").exists()
+        {
+            live.dirty_update_crashes += 1;
+        }
         let succeeded = outcome.succeeded;
         debug_log_step(
             repo.root(),
@@ -1693,7 +1704,7 @@ fn drive_tier(
          {} masked corruptions ({} effective), {} masked-removal judgements \
          (overwrite or destroy, bn-2k9e), {} masks re-materialized (bn-22jy); \
          {} displacement judgements ({} reported, {} deferred across a crash, \
-         bn-2zubk); {} seeds with validation configured; \
+         bn-2zubk), {} crashes updating a dirty trunk (bn-1v7b5); {} seeds with validation configured; \
          fault sites (armed/fired): {}; \
          {} bystander checks, {} --into ws merges ({} judged at the target) (bn-1ldwy); \
          {} violations over N={} trials \
@@ -1719,6 +1730,7 @@ fn drive_tier(
         live.displacement_judgements,
         live.displacements_reported,
         live.displacements_deferred,
+        live.dirty_update_crashes,
         live.validation_seeds,
         live.fault_sites
             .iter()
@@ -1948,17 +1960,19 @@ fn faulted_tier(label: &str, layout: Layout) {
     );
 
     // bn-1jfui non-vacuity: with the dirty-trunk crash bias on, at least one
-    // crash must land while the user's uncommitted trunk bytes are off disk,
-    // so the recovering merge's restore is actually judged. (Before the bias
+    // crash must land inside the update of a trunk with uncommitted bytes, so
+    // their survival through the crash and the recovery is actually judged.
+    // (bn-1v7b5: they normally stay on disk now, so a deferred displacement is
+    // no longer the evidence for that.) (Before the bias
     // this was 0 in every random faulted run; only the targeted bn-1sbjf
     // test reached it.) Budget-dependent: when shrinking with a small
     // DST_TRACES / DST_SEEDS set, raise DST_DIRTY_TRUNK_CRASH_PCT or set
     // DST_ALLOW_NO_DEFERRAL=1.
     if std::env::var_os("DST_ALLOW_NO_DEFERRAL").is_none() {
         assert!(
-            live.displacements_deferred > 0,
-            "LIVENESS FAILURE (bn-1jfui): no displacement of dirty trunk bytes \
-             was deferred across a crash ({count} seeds x {n_steps} steps, \
+            live.dirty_update_crashes > 0,
+            "LIVENESS FAILURE (bn-1jfui): no merge crashed while updating a \
+             trunk with uncommitted bytes ({count} seeds x {n_steps} steps, \
              faults per site: {:?}). The dirty-trunk crash bias never landed \
              in the target-update window.",
             live.fault_sites,
@@ -2686,8 +2700,8 @@ fn assert_bn_1sbjf_target_state(
 ///
 /// Non-vacuity: the crash must land INSIDE the window — journal on disk,
 /// checkout intent on disk, and (observed right before the recovering merge)
-/// the target already holding the merged tree while the user's tracked edit is
-/// only in the snapshot. Then every oracle must be green and the strict end
+/// the target already holding the merged tree. The user's tracked edit, which
+/// the merge does not touch, must still be on disk (bn-1v7b5). Then every oracle must be green and the strict end
 /// state must match the live merge. Neutering the bn-15fzo resume (ignoring
 /// the checkout intent in `update_default_workspace`) turns this RED.
 #[cfg(feature = "assurance")]
@@ -2736,9 +2750,10 @@ fn bn_1sbjf_crash_after_default_checkout_is_recovered() {
         );
         assert_eq!(
             in_window,
-            Some((true, false)),
-            "NON-VACUITY: before recovery the target must hold the merged tree \
-         (ws-a/merged.txt) with the user's edit only in the snapshot\n{ctx}"
+            Some((true, true)),
+            "before recovery the target must hold the merged tree (ws-a/merged.txt), \
+         and the user's edit, which the merge does not touch, must never have left \
+         the disk (bn-1v7b5)\n{ctx}"
         );
         assert!(
             run.violations.is_empty(),

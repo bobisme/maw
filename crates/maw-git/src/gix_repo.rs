@@ -716,6 +716,27 @@ impl GixRepo {
         crate::checkout_impl::checkout_to_branch_captured(self, oid, workdir, branch, captured)
     }
 
+    /// Move the worktree from commit `base` to `oid`, writing only the paths
+    /// that differ between them and are not in `hold`; then point HEAD at
+    /// `branch`, or detach it at `oid`. Uncommitted changes to every other
+    /// path survive, including ones made while this runs (bn-1v7b5).
+    ///
+    /// The caller must make sure that an uncommitted change to a path that
+    /// does differ is in `hold`; anything else there is overwritten.
+    ///
+    /// # Errors
+    /// Returns a `GitError` if a step fails. HEAD moves last.
+    pub fn update_worktree(
+        &self,
+        base: GitOid,
+        oid: GitOid,
+        workdir: &Path,
+        hold: &[std::path::PathBuf],
+        branch: Option<&str>,
+    ) -> Result<CheckoutReport, GitError> {
+        crate::checkout_impl::update_worktree(self, base, oid, workdir, hold, branch)
+    }
+
     /// Force-checkout: materialize `oid`'s tree, clobbering tracked
     /// modifications, then set detached HEAD.
     ///
