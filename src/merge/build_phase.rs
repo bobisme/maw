@@ -645,7 +645,7 @@ fn epoch_delta_paths(
         .map_err(|e| mk_err(e.to_string()))?;
     let mut paths = BTreeSet::new();
     for entry in entries {
-        paths.insert(PathBuf::from(entry.path.clone()));
+        paths.insert(PathBuf::from(entry.path));
     }
     Ok(paths)
 }

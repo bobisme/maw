@@ -607,9 +607,7 @@ pub fn worktree_state_commit(repo: &GixRepo, message: &str) -> Result<Option<Git
         }
         match entry.status {
             FileStatus::Deleted => {
-                edits.push(TreeEdit::Remove {
-                    path: entry.path.clone(),
-                });
+                edits.push(TreeEdit::Remove { path: entry.path });
             }
             FileStatus::Added
             | FileStatus::Modified
@@ -620,9 +618,7 @@ pub fn worktree_state_commit(repo: &GixRepo, message: &str) -> Result<Option<Git
                     // File enumerated by status but missing on disk — treat
                     // as a deletion so the snapshot stays internally
                     // consistent.
-                    edits.push(TreeEdit::Remove {
-                        path: entry.path.clone(),
-                    });
+                    edits.push(TreeEdit::Remove { path: entry.path });
                     continue;
                 };
 
@@ -685,7 +681,7 @@ pub fn worktree_state_commit(repo: &GixRepo, message: &str) -> Result<Option<Git
                 #[cfg(not(feature = "lfs"))]
                 let blob_oid = repo.write_blob_with_path(&data, &entry.path)?;
                 edits.push(TreeEdit::Upsert {
-                    path: entry.path.clone(),
+                    path: entry.path,
                     mode,
                     oid: blob_oid,
                 });

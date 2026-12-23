@@ -649,7 +649,7 @@ pub fn worktree_list(repo: &GixRepo) -> Result<Vec<WorktreeInfo>, GitError> {
                 // gitdir points to <worktree>/.git, parent is the worktree root
                 p.parent().map(std::path::Path::to_path_buf).unwrap_or(p)
             } else {
-                entry_path.clone()
+                entry_path
             }
         };
 

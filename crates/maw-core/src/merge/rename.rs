@@ -416,7 +416,7 @@ pub fn apply_rename_awareness(partition: PartitionResult) -> RenameAwareResult {
     // Add rerouted entries.
     for (path, entries) in rerouted_entries {
         // Merge with any existing entries at this path.
-        let target = new_shared.entry(path.clone()).or_default();
+        let target = new_shared.entry(path).or_default();
         target.extend(entries);
     }
 

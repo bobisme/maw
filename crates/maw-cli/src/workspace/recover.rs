@@ -195,7 +195,7 @@ pub fn list_destroyed(format: OutputFormat) -> Result<()> {
                 snapshot_oid: record.snapshot_oid.as_ref().map(|o| o[..12].to_string()),
                 dirty_file_count: record.dirty_files.len(),
                 source: RecoverySource::Destroy,
-                recovery_ref: record.snapshot_ref.clone(),
+                recovery_ref: record.snapshot_ref,
             });
         }
     }

@@ -40,9 +40,14 @@ use tempfile::TempDir;
 /// test binary. We find it by looking next to the current test executable.
 pub fn maw_bin() -> PathBuf {
     let test_exe = std::env::current_exe().expect("cannot determine test executable path");
-    // test binaries live in target/<profile>/deps/; the maw binary is at target/<profile>/maw
-    let deps_dir = test_exe.parent().expect("no parent for test exe");
-    let profile_dir = deps_dir.parent().expect("no parent for deps dir");
+    // The maw binary is at target/<profile>/maw. Test binaries live below that
+    // directory: in deps/, or since cargo 1.100 in build/<pkg>/<hash>/out/
+    // (bn-k67c7). Only target/<profile> has cargo's `.fingerprint` or `.cargo-lock`.
+    let profile_dir = test_exe
+        .ancestors()
+        .skip(1)
+        .find(|d| d.join(".cargo-lock").is_file() || d.join(".fingerprint").is_dir())
+        .unwrap_or_else(|| panic!("no cargo profile directory above {}", test_exe.display()));
     let maw = profile_dir.join("maw");
     // bn-8nm6: this execs a PRE-BUILT binary; `cargo test` does not reliably
     // relink it (and `cargo clippy` updates the fingerprint without relinking),

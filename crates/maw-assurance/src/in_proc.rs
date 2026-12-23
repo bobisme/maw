@@ -3701,7 +3701,7 @@ mod trunk_tier_tests {
             // recovery (the fake's `clean` mode) sweeps the untracked empty
             // plant.
             let up = FakeUpdater::new(true, false);
-            let mut d = InProcDriver::with_trunk_updater(up.clone()).unwrap();
+            let mut d = InProcDriver::with_trunk_updater(up).unwrap();
             let p = plan(merge_round(0, "one\n", crash.clone()));
             let out = if fast { d.drive_fast(&p) } else { d.drive(&p) };
             assert_eq!(out.stats.trunk_drains, 1, "fast={fast}: {:?}", out.stats);

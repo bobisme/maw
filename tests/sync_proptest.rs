@@ -266,7 +266,7 @@ proptest! {
             // Epoch must advance — never go backward.
             let new_epoch = repo.current_epoch();
             prop_assert_ne!(&new_epoch, &prev_epoch, "epoch did not advance");
-            prev_epoch = new_epoch.clone();
+            prev_epoch = new_epoch;
 
             // Sibling's per-workspace epoch ref must be either at the new
             // epoch (auto-rebase advanced it) or still at the previous

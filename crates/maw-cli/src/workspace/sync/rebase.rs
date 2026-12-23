@@ -1299,7 +1299,7 @@ fn build_epoch_delta_map(
                     .map_err(|e| anyhow::anyhow!("malformed new epoch diff oid: {e}"))?,
             )
         };
-        map.insert(path.clone(), (old_oid.clone(), new_oid.clone()));
+        map.insert(path, (old_oid.clone(), new_oid));
 
         // For renames, also record the OLD path so a workspace Delete or
         // Modify against the pre-rename name also registers as overlap.
@@ -1502,7 +1502,7 @@ fn promote_overlaps_to_conflicts(
                         file_id,
                         modifier,
                         deleter,
-                        modified_content: ws_blob.clone(),
+                        modified_content: ws_blob,
                         // rename_hint deliberately None: it triggers the
                         // bn-heb8 "deleted by rename" note, which would be
                         // misleading here. The D/F note keys off df_hint.
@@ -1555,7 +1555,7 @@ fn promote_overlaps_to_conflicts(
                             file_id,
                             modifier,
                             deleter,
-                            modified_content: ws_blob.clone(),
+                            modified_content: ws_blob,
                             rename_hint: None,
                             df_hint: Some(ancestor_path),
                         },

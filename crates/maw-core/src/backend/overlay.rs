@@ -665,7 +665,7 @@ impl WorkspaceBackend for OverlayBackend {
             };
 
             infos.push(WorkspaceInfo {
-                id: name.clone(),
+                id: name,
                 path: mount_point,
                 epoch,
                 state,

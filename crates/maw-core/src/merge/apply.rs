@@ -430,7 +430,6 @@ fn handle_content(
                     },
                 );
             }
-            Ok(())
         }
         ChangeKind::Deleted => {
             // V1 SEMANTICS: a unilateral deletion collapses the conflict.
@@ -446,9 +445,9 @@ fn handle_content(
             let _ = (file_id, base, sides, atoms); // intentionally dropped
             // Do not re-insert into `conflicts`; do not insert into `clean`.
             let _ = path;
-            Ok(())
         }
     }
+    Ok(())
 }
 
 fn handle_add_add(
@@ -545,7 +544,6 @@ fn handle_modify_delete(
                     df_hint,
                 },
             );
-            Ok(())
         }
         ChangeKind::Deleted => {
             // V1 SEMANTICS: both sides now want the file gone — collapse
@@ -559,9 +557,9 @@ fn handle_modify_delete(
                 rename_hint,
                 df_hint,
             );
-            Ok(())
         }
     }
+    Ok(())
 }
 
 /// Defensive fallback — only hit if `tree.conflicts` lost the entry between

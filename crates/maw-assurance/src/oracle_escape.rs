@@ -938,7 +938,7 @@ pub fn destroy_record_claims(repo_root: &Path) -> Vec<DestroyRecordClaim> {
             if let Some(claimed_ref) = claimed {
                 claims.push(DestroyRecordClaim {
                     workspace: ws.clone(),
-                    record: record.clone(),
+                    record,
                     claimed_ref: claimed_ref.to_owned(),
                 });
             }
