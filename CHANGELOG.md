@@ -2,10 +2,18 @@
 
 All notable changes to maw.
 
-## Unreleased
+## v1.0.0-pre.21 (2026-12-24)
+
+Twenty-first dogfood pre-release. It fixes a data-loss bug in `maw ws merge` and `maw ws advance` that is in pre.20 and earlier: a write that another program made to an uncommitted file during the update was silently lost. **Upgrading is recommended**, above all for repositories where other tools or agents write to the merge target while maw runs.
 
 **Data loss fixed**
-- **`maw ws merge` and `maw ws advance` no longer lose a write that another program makes while they update a worktree (bn-1v7b5).** maw used to reset every uncommitted file, check out the new commit and write the files back, so a line appended in between (by `bn comment add`, for example) was silently gone. Now a file the update does not change is never touched, and a file changed on both sides is merged from what is on disk at that moment and replaced atomically. If the write cannot be merged, the file stays as it is and maw says so. Two cases still reset the files and write them back, so a write at that moment can still be lost from the file: an update that also changes an uncommitted symlink, file/directory swap, or LFS or line-ending-converted file, and the recovery of a crashed merge. If the final check of such a merge replaces a newer version, maw now pins that version and prints the ref; `maw ws advance` has no such check.
+- **`maw ws merge` and `maw ws advance` no longer lose a write that another program makes while they update a worktree (bn-1v7b5).** maw used to reset every uncommitted file, check out the new commit and write the files back, so a line appended in between (by `bn comment add`, for example) was silently gone. Now a file the update does not change is never touched, and a file changed on both sides is merged from what is on disk at that moment and replaced atomically. If the write cannot be merged, the file stays as it is and maw says so.
+- **What can still lose a write during an update (bn-1v7b5).** Two cases still reset uncommitted files and write them back: an update that also changes an uncommitted symlink, file/directory swap, or LFS or line-ending-converted file, and the recovery of a crashed merge. If the final check of such a merge replaces a newer version, maw now pins that version and prints the ref; `maw ws advance` has no such check. Otherwise only a very small gap remains between maw's last look at a file and writing it. As before, an update that adds a tracked file replaces an ignored file you already have at that path.
+
+**Performance and verification**
+- **An in-place update writes only the files that change (bn-1v7b5).** Whether a file has uncommitted edits is decided by comparing its content, never by a recorded size and time (bn-37nqw).
+- **A clean LFS file that a merge does not change no longer shows as modified afterwards when git-lfs is not installed (bn-37nqw).** maw checks such a file by reading all of it. In one run with a 500 MiB file, the merge used 5.8 s of CPU time, against 3.1 s in pre.20 (follow-up: bn-1iqjf).
+- **The simulation tier with crashes now requires uncommitted files that a merge does not change to stay on disk through a crash (bn-1v7b5).**
 
 ## v1.0.0-pre.20 (2026-12-23)
 
