@@ -51,9 +51,8 @@ struct InPlace<'a> {
 /// another program makes during the update, survive. HEAD then points at
 /// `branch`, or is detached at `oid`.
 ///
-/// The index holds `oid`'s tree; an entry that was not written keeps its old
-/// stat if that still holds, and otherwise has an empty one, so git compares
-/// it with the worktree on its next refresh.
+/// The index holds `oid`'s tree; an entry that was not written has an empty
+/// stat, so git compares it with the worktree on its next refresh.
 pub fn update_worktree(
     repo: &GixRepo,
     base: GitOid,
@@ -141,19 +140,6 @@ fn checkout_tree_inner(
                 .collect()
         },
     );
-    // The stats that still hold, for the entries an in-place update skips.
-    let old_stats: std::collections::HashMap<BString, _> = in_place
-        .and_then(|_| repo.repo.open_index().ok())
-        .map(|idx| {
-            idx.entries()
-                .iter()
-                .filter_map(|e| {
-                    let stat = crate::index_impl::settled_stat(&idx, e)?;
-                    Some((e.path(&idx).to_owned(), (e.id, e.mode, stat)))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
     let old_tracked: HashSet<BString> = old_entries.keys().cloned().collect();
 
     // bn-13aze: a target file (or symlink) where the worktree has a real
@@ -199,7 +185,6 @@ fn checkout_tree_inner(
     // bn-1v7b5: in place, take every entry that must not be written out of the
     // checkout: unchanged since the base, or held by the caller.
     let mut untouched: Vec<(
-        gix::index::entry::Stat,
         gix::ObjectId,
         gix::index::entry::Flags,
         gix::index::entry::Mode,
@@ -237,12 +222,7 @@ fn checkout_tree_inner(
                             | gix::index::entry::Flags::EXTENDED,
                     );
                 }
-                let stat = old_stats
-                    .get(&path)
-                    .filter(|(id, mode, _)| (*id, *mode) == (entry.id, entry.mode))
-                    .map(|(_, _, stat)| *stat)
-                    .unwrap_or_default();
-                untouched.push((stat, entry.id, flags, entry.mode, path));
+                untouched.push((entry.id, flags, entry.mode, path));
             }
             skip
         });
@@ -360,7 +340,20 @@ fn checkout_tree_inner(
     }
 
     if !untouched.is_empty() {
-        for (stat, id, flags, mode, path) in untouched {
+        // An empty stat makes git compare the content. For an LFS file that
+        // only works with git-lfs configured, so compare that one here.
+        #[cfg(feature = "lfs")]
+        let attrs = maw_lfs::AttrsMatcher::from_workdir(workdir).ok();
+        for (id, flags, mode, path) in untouched {
+            #[cfg(feature = "lfs")]
+            let stat = path
+                .to_str()
+                .ok()
+                .filter(|p| attrs.as_ref().is_some_and(|a| a.is_lfs(p)))
+                .and_then(|p| stat_of_unmodified_lfs_file(repo, workdir, id, p))
+                .unwrap_or_default();
+            #[cfg(not(feature = "lfs"))]
+            let stat = gix::index::entry::Stat::default();
             index_file.dangerously_push_entry(stat, id, flags, mode, path.as_bstr());
         }
         index_file.sort_entries();
@@ -910,6 +903,33 @@ pub fn smudge_lfs_pointers_public(
     repo: &GixRepo,
 ) -> Result<Vec<String>, GitError> {
     smudge_lfs_pointers(index, workdir, repo)
+}
+
+/// The stat of the LFS file at `rel_path`, if it holds the content that the
+/// pointer blob `id` names, and did not change while it was read.
+#[cfg(feature = "lfs")]
+pub fn stat_of_unmodified_lfs_file(
+    repo: &GixRepo,
+    workdir: &Path,
+    id: gix::ObjectId,
+    rel_path: &str,
+) -> Option<gix::index::entry::Stat> {
+    let rel = Path::new(rel_path);
+    if has_symlinked_parent(workdir, rel) {
+        return None;
+    }
+    let full = workdir.join(rel);
+    let stat = || {
+        let meta = gix::index::fs::Metadata::from_path_no_follow(&full).ok()?;
+        (meta.is_file()).then(|| gix::index::entry::Stat::from_fs(&meta).ok())?
+    };
+    let before = stat()?;
+    let pointer = maw_lfs::git_lfs_decode(&repo.repo.find_object(id).ok()?.data)?;
+    // Not read into memory, and not read at all unless its size is right.
+    let mut file = std::fs::File::open(&full).ok()?;
+    let len = file.metadata().ok()?.len();
+    let same = len == pointer.size && pointer.is_smudged_reader(&mut file).ok()?;
+    (same && stat()? == before).then_some(before)
 }
 
 /// Returns the repo-relative paths of files that were successfully smudged.
@@ -2575,6 +2595,96 @@ mod tests {
         assert!(root.join("same").exists() && !root.join("gone").exists());
         assert_eq!(git(&root, &["rev-parse", "HEAD"]), target);
         assert_eq!(git(&root, &["status", "--porcelain"]), "");
+    }
+
+    /// An LFS file the update does not touch must not show as modified to a
+    /// git without git-lfs.
+    #[cfg(feature = "lfs")]
+    #[test]
+    fn update_worktree_keeps_untouched_lfs_files_clean() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        git(&root, &["init", "-q", "-b", "main"]);
+        git(&root, &["config", "user.email", "t@t"]);
+        git(&root, &["config", "user.name", "t"]);
+        // No LFS driver, whatever the global configuration says.
+        for key in ["clean", "smudge", "process"] {
+            git(&root, &["config", &format!("filter.lfs.{key}"), ""]);
+        }
+        git(&root, &["config", "filter.lfs.required", "false"]);
+        let store = maw_lfs::Store::open(&root.join(".git")).unwrap();
+        let (pointer, _) = store.insert_from_reader(&b"real content\n"[..]).unwrap();
+        for f in ["same.bin", "edited.bin", "huge.bin"] {
+            fs::write(root.join(f), pointer.write().unwrap()).unwrap();
+        }
+        fs::write(root.join("other"), "1\n").unwrap();
+        git(&root, &["add", "-A"]);
+        fs::write(root.join(".gitattributes"), "*.bin filter=lfs\n").unwrap();
+        git(&root, &["add", ".gitattributes"]);
+        git(&root, &["commit", "-qm", "1"]);
+        let base = git(&root, &["rev-parse", "HEAD"]);
+        fs::write(root.join("other"), "2\n").unwrap();
+        git(&root, &["commit", "-qam", "2"]);
+        let target = git(&root, &["rev-parse", "HEAD"]);
+        git(&root, &["checkout", "-q", "--detach", &base]);
+
+        fs::write(root.join("same.bin"), "real content\n").unwrap();
+        fs::write(root.join("edited.bin"), "my content!!\n").unwrap();
+        // Well before the index is written, or git reads the file anyway.
+        let past = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let set_time = |f: &str, time| {
+            fs::File::options()
+                .write(true)
+                .open(root.join(f))
+                .and_then(|f| f.set_modified(time))
+                .unwrap();
+        };
+        set_time("same.bin", past);
+        set_time("edited.bin", past);
+        // Sparse, and larger than any memory: it must not be loaded.
+        fs::File::create(root.join("huge.bin"))
+            .and_then(|f| f.set_len(1 << 42))
+            .unwrap();
+        let repo = GixRepo::open(&root).expect("open");
+        let (base, oid) = (base.parse().unwrap(), target.parse().unwrap());
+        // As the callers do. A git without git-lfs sees the clean file as
+        // clean right after it, too.
+        repo.unstage_all().expect("unstage");
+        let is_modified = |f: &str| !git(&root, &["status", "--porcelain", "--", f]).is_empty();
+        assert!(!is_modified("same.bin") && is_modified("edited.bin"));
+        // The same size and time as recorded: only the content differs.
+        fs::write(root.join("same.bin"), "REAL content\n").unwrap();
+        set_time("same.bin", past);
+        repo.unstage_all().expect("unstage");
+        assert!(is_modified("same.bin"));
+        // Just written: no stat that a later edit could share.
+        fs::write(root.join("same.bin"), "real content\n").unwrap();
+        repo.unstage_all().expect("unstage");
+        assert_eq!(
+            repo.repo
+                .open_index()
+                .unwrap()
+                .entry_by_path("same.bin".into())
+                .unwrap()
+                .stat,
+            gix::index::entry::Stat::default()
+        );
+        set_time("same.bin", past);
+        repo.update_worktree(base, oid, &root, &[], None)
+            .expect("update");
+        let index = repo.repo.open_index().unwrap();
+        let has_stat = |f: &str| {
+            let e = index.entry_by_path(f.into()).unwrap();
+            e.stat != gix::index::entry::Stat::default()
+        };
+        assert!(has_stat("same.bin") && !has_stat("edited.bin") && !has_stat("huge.bin"));
+        // git itself would read all of it.
+        fs::remove_file(root.join("huge.bin")).unwrap();
+        assert_eq!(fs::read(root.join("same.bin")).unwrap(), b"real content\n");
+        assert_eq!(
+            git(&root, &["status", "--porcelain"]),
+            "M edited.bin\n D huge.bin"
+        );
     }
 
     /// A damaged record is never read as "no conflicts" or overwritten.

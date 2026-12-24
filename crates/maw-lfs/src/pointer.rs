@@ -411,6 +411,23 @@ impl DecodedPointer {
             && u64::try_from(content.len()).is_ok_and(|len| len == self.size)
             && Sha256::digest(content).as_slice() == self.oid.as_slice()
     }
+
+    /// [`is_smudged_content`](Self::is_smudged_content) for content too large
+    /// to hold in memory. Reads at most one byte more than the pointer's size.
+    ///
+    /// # Errors
+    /// Returns an error if reading fails.
+    pub fn is_smudged_reader(&self, content: &mut dyn std::io::Read) -> std::io::Result<bool> {
+        use sha2::{Digest, Sha256};
+        use std::io::Read as _;
+        if self.has_extensions && self.size != 0 {
+            return Ok(false);
+        }
+        let mut hash = Sha256::new();
+        let read = std::io::copy(&mut content.take(self.size.saturating_add(1)), &mut hash)?;
+        Ok(read == self.size
+            && (self.size == 0 || hash.finalize().as_slice() == self.oid.as_slice()))
+    }
 }
 
 /// Decode `bytes` exactly as git-lfs 3.x `DecodeFrom` + `decodeKV`

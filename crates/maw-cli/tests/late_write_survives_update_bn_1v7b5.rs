@@ -404,3 +404,36 @@ fn advance_keeps_writes_made_during_the_update() {
         assert_eq!(read(&p.join("new.txt")), "new\n", "{window}");
     }
 }
+
+/// An edit that keeps the size and falls into the second the index recorded
+/// for the file has the same stat, as git and gix compare it. The update must
+/// compare the content.
+#[test]
+fn a_same_size_edit_in_the_same_second_is_not_overwritten() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    init(root);
+    git(root, &["config", "core.trustCTime", "false"]);
+    let past = std::time::UNIX_EPOCH + Duration::from_millis(1_700_000_000_100);
+    let touch = |ms: u64| {
+        std::fs::File::options()
+            .write(true)
+            .open(root.join("shared"))
+            .and_then(|f| f.set_modified(past + Duration::from_millis(ms)))
+            .expect("set mtime");
+    };
+    touch(0);
+    git(root, &["update-index", "--refresh"]);
+    commit_in_w(root);
+
+    // Same size, same second, another line than the merge changes.
+    let mine = LINES.replacen('9', "8", 1);
+    std::fs::write(root.join("shared"), &mine).expect("io");
+    touch(500);
+    let text = maw(root, &MERGE);
+    assert_eq!(
+        read(&root.join("shared")),
+        mine.replacen('1', "one", 1),
+        "{text}"
+    );
+}
