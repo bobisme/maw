@@ -395,6 +395,79 @@ pub struct CommitInfo {
     pub committer_time: i64,
 }
 
+/// What a checkout left undone on purpose (bn-13aze).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CheckoutReport {
+    /// Paths (relative to the worktree) where the target tree has a file,
+    /// symlink or executable, but the worktree has a real directory (never
+    /// a symlink) that holds content the checkout cannot prove is committed:
+    /// an ignored or untracked file, or an empty directory (the directory
+    /// itself may be empty). The checkout kept each such directory in place
+    /// and did NOT write the target's entry there: the target's entry is
+    /// committed and can be read from the target commit at any time, while
+    /// the directory's ignored content exists nowhere else. The index holds
+    /// the target's entry, so the path shows as changed in the worktree.
+    pub kept_directories: Vec<std::path::PathBuf>,
+    /// The symmetric case (bn-13aze): paths where the target tree has a
+    /// DIRECTORY but the worktree has a file or symlink (never followed)
+    /// that is ignored, or untracked and not captured by the caller. The
+    /// checkout kept it and wrote none of the target's entries under it;
+    /// the index holds them, so they show as deleted.
+    pub kept_files: Vec<std::path::PathBuf>,
+}
+
+impl CheckoutReport {
+    /// Every kept path, directories first.
+    #[must_use]
+    pub fn kept(&self) -> Vec<std::path::PathBuf> {
+        self.kept_directories
+            .iter()
+            .chain(&self.kept_files)
+            .cloned()
+            .collect()
+    }
+}
+
+/// Which side of a kept dir<->file conflict is on disk (bn-k8848).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeptKind {
+    /// The merged tree has a file, symlink or executable at the path; the
+    /// user's real directory was kept there.
+    Directory,
+    /// The merged tree has a directory at the path; the user's file or
+    /// symlink was kept there.
+    File,
+}
+
+impl KeptKind {
+    /// Short name used in the record file and in machine-readable output.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Directory => "directory",
+            Self::File => "file",
+        }
+    }
+}
+
+/// A path a checkout kept in place of the merged entry, recorded durably per
+/// worktree until the user's entry is gone or the user accepts it
+/// (bn-k8848).
+///
+/// While it is recorded, the merged index entries at (kind `Directory`) or
+/// under (kind `File`) the path carry git's skip-worktree bit, so neither
+/// git nor maw reads the user's entry as a deletion or change of the merged
+/// one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeptConflict {
+    /// Worktree-relative path.
+    pub path: std::path::PathBuf,
+    /// What the user has on disk there.
+    pub kind: KeptKind,
+    /// The commit (or tree) the merged entry was checked out from.
+    pub merged_in: GitOid,
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -476,77 +549,4 @@ mod tests {
         let r = RefName::new("refs/heads/main").expect("valid ref name should parse");
         assert_eq!(r.to_string(), "refs/heads/main");
     }
-}
-
-/// What a checkout left undone on purpose (bn-13aze).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct CheckoutReport {
-    /// Paths (relative to the worktree) where the target tree has a file,
-    /// symlink or executable, but the worktree has a real directory (never
-    /// a symlink) that holds content the checkout cannot prove is committed:
-    /// an ignored or untracked file, or an empty directory (the directory
-    /// itself may be empty). The checkout kept each such directory in place
-    /// and did NOT write the target's entry there: the target's entry is
-    /// committed and can be read from the target commit at any time, while
-    /// the directory's ignored content exists nowhere else. The index holds
-    /// the target's entry, so the path shows as changed in the worktree.
-    pub kept_directories: Vec<std::path::PathBuf>,
-    /// The symmetric case (bn-13aze): paths where the target tree has a
-    /// DIRECTORY but the worktree has a file or symlink (never followed)
-    /// that is ignored, or untracked and not captured by the caller. The
-    /// checkout kept it and wrote none of the target's entries under it;
-    /// the index holds them, so they show as deleted.
-    pub kept_files: Vec<std::path::PathBuf>,
-}
-
-impl CheckoutReport {
-    /// Every kept path, directories first.
-    #[must_use]
-    pub fn kept(&self) -> Vec<std::path::PathBuf> {
-        self.kept_directories
-            .iter()
-            .chain(&self.kept_files)
-            .cloned()
-            .collect()
-    }
-}
-
-/// Which side of a kept dir<->file conflict is on disk (bn-k8848).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum KeptKind {
-    /// The merged tree has a file, symlink or executable at the path; the
-    /// user's real directory was kept there.
-    Directory,
-    /// The merged tree has a directory at the path; the user's file or
-    /// symlink was kept there.
-    File,
-}
-
-impl KeptKind {
-    /// Short name used in the record file and in machine-readable output.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Directory => "directory",
-            Self::File => "file",
-        }
-    }
-}
-
-/// A path a checkout kept in place of the merged entry, recorded durably per
-/// worktree until the user's entry is gone or the user accepts it
-/// (bn-k8848).
-///
-/// While it is recorded, the merged index entries at (kind `Directory`) or
-/// under (kind `File`) the path carry git's skip-worktree bit, so neither
-/// git nor maw reads the user's entry as a deletion or change of the merged
-/// one.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct KeptConflict {
-    /// Worktree-relative path.
-    pub path: std::path::PathBuf,
-    /// What the user has on disk there.
-    pub kind: KeptKind,
-    /// The commit (or tree) the merged entry was checked out from.
-    pub merged_in: GitOid,
 }

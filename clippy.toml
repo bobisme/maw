@@ -1,1 +1,5 @@
 allow-unwrap-in-tests = true
+
+# Oldest Rust maw is checked with. Without it, clippy suggests changes that only
+# compile on the newest stable (bn-3pk8k: const BTreeMap::len on 1.101).
+msrv = "1.98"
