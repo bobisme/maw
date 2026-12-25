@@ -128,6 +128,8 @@ use maw::assurance::oracle_escape::{
     check_record_ref_coherence, gc_eligible_recovery_snapshots, recovery_refs,
 };
 #[cfg(feature = "assurance")]
+use maw::assurance::oracle_replay::ReplayFaithfulness;
+#[cfg(feature = "assurance")]
 use maw::assurance::oracle_worktree::{CleanMaterialization, MaskedStalePreservation};
 #[cfg(feature = "assurance")]
 use maw::assurance::scenario::{
@@ -1212,6 +1214,8 @@ fn into_ws_violations(
 struct BystanderIntoOracle {
     plants: BystanderPlants,
     pending: Option<IntoWsBefore>,
+    /// bn-1f3ga: a replayed workspace has each side's changes.
+    replay: ReplayFaithfulness,
     into_ws_merges: u64,
     into_ws_merges_judged: u64,
 }
@@ -1235,6 +1239,7 @@ impl BystanderIntoOracle {
         Ok(Self {
             plants: BystanderPlants::new(),
             pending: None,
+            replay: ReplayFaithfulness::new(),
             into_ws_merges: 0,
             into_ws_merges_judged: 0,
         })
@@ -1254,6 +1259,9 @@ impl BystanderIntoOracle {
                 None
             }
         };
+        if let Err(e) = self.replay.before(repo.root()) {
+            out.push(format!("harness: replay oracle: {e}"));
+        }
         out
     }
 
@@ -1272,6 +1280,10 @@ impl BystanderIntoOracle {
             let (vs, judged) = into_ws_violations(repo, &b, succeeded);
             self.into_ws_merges_judged += u64::from(judged);
             out.extend(vs);
+        }
+        match self.replay.after(repo.root()) {
+            Ok(vs) => out.extend(vs.iter().map(ToString::to_string)),
+            Err(e) => out.push(format!("harness: replay oracle: {e}")),
         }
         out
     }

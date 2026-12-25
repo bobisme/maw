@@ -9,10 +9,12 @@
 //! 2. Walk workspace commits `old_epoch..HEAD` (oldest first).
 //! 3. For each commit, compute the parent→commit delta via
 //!    [`diff_patchset`] and fold it into the `ConflictTree` via
-//!    [`apply_unilateral_patchset`]. Merge commits (multi-parent) are
-//!    handled by applying the first-parent delta AND injecting an
-//!    explicit `Conflict::Content` entry for every path touched by the
-//!    non-first parents (V1 simplification documented inline).
+//!    [`apply_unilateral_patchset`]. A merge commit, and a commit whose
+//!    newest commit in common with the new epoch is not the one of the
+//!    commit before it, is not folded: the tree is seeded again and the
+//!    commit's whole difference to that common commit is applied (bn-1f3ga).
+//!    A first-parent delta of a merge also holds what the merge brought in
+//!    from the epoch, and replaying that puts old content over newer.
 //! 4. After each fold, [`materialize`] the tree to obtain a final
 //!    `(mode, oid_or_content)` per path. Rendered marker blobs are
 //!    written via `GitRepo::write_blob`; the resulting tree is built by
@@ -465,6 +467,17 @@ pub(super) fn rebase_workspace_run(
     let commits = repo_dyn
         .walk_commits(old_git, head_git, true)
         .map_err(|e| anyhow::anyhow!("Failed to walk commits {old_epoch}..HEAD: {e}"))?;
+    // bn-1f3ga: commits the new epoch already has (the workspace merged main
+    // by itself while its epoch ref lagged) are not work of this workspace.
+    let in_new_epoch: std::collections::HashSet<git::GitOid> = repo_dyn
+        .walk_commits(old_git, new_git, false)
+        .map_err(|e| anyhow::anyhow!("Failed to walk commits {old_epoch}..{new_epoch}: {e}"))?
+        .into_iter()
+        .collect();
+    let commits: Vec<git::GitOid> = commits
+        .into_iter()
+        .filter(|c| !in_new_epoch.contains(c))
+        .collect();
 
     if commits.is_empty() {
         say!("No commits to replay. Performing normal sync.");
@@ -653,7 +666,11 @@ pub(super) fn rebase_workspace_run(
     // changed, we must synthesize a `Conflict::Content` rather than silently
     // overwriting the epoch version. See the doc for
     // `promote_overlaps_to_conflicts` for the full rationale.
-    let epoch_delta = build_epoch_delta_map(repo_dyn, old_git, new_git)?;
+    let mut epoch_delta = build_epoch_delta_map(repo_dyn, old_git, new_git)?;
+    // The commit `epoch_delta` starts at: the newest one the replayed commits
+    // have in common with the new epoch.
+    let mut base_git = old_git;
+    let mut ws_origins = WorkspaceOrigins::new();
 
     // bn-2upt — load merge sanity config once and thread through the
     // overlap path. A missing config means defaults (strict ON, ratio
@@ -689,11 +706,33 @@ pub(super) fn rebase_workspace_run(
             continue;
         }
 
-        let first_parent_core = GitOid::new(&parent_oids[0].to_string())
+        // bn-1f3ga: what a commit changed is only meaningful against the epoch
+        // content it was made on. For a merge commit no single parent gives
+        // that (the first-parent delta includes everything merged in), so
+        // start over from the new epoch and apply all the commit has on top of
+        // the newest epoch commit it contains.
+        let commit_base = repo_dyn
+            .merge_base(commit_git, new_git)
+            .map_err(|e| anyhow::anyhow!("Failed to find the base of {short_sha}: {e}"))?
+            .unwrap_or(old_git);
+        let start_over = parent_oids.len() > 1 || commit_base != base_git;
+        let diff_from = if start_over {
+            if commit_base != base_git {
+                epoch_delta = build_epoch_delta_map(repo_dyn, commit_base, new_git)?;
+                base_git = commit_base;
+            }
+            state = seed_conflict_tree_from_epoch(repo_dyn, new_git, base_epoch_id.clone())?;
+            ws_origins.clear();
+            base_git
+        } else {
+            parent_oids[0]
+        };
+
+        let diff_from_core = GitOid::new(&diff_from.to_string())
             .map_err(|e| anyhow::anyhow!("malformed parent OID: {e}"))?;
-        let mut first_parent_patch = diff_patchset(
+        let mut commit_patch = diff_patchset(
             repo_dyn,
-            &first_parent_core,
+            &diff_from_core,
             &commit_core,
             &ws_id,
             &base_epoch_id,
@@ -717,8 +756,9 @@ pub(super) fn rebase_workspace_run(
         promote_overlaps_to_conflicts(
             repo_dyn,
             &mut state,
-            &mut first_parent_patch,
+            &mut commit_patch,
             &epoch_delta,
+            &mut ws_origins,
             ws_name,
             &base_epoch_id,
             sanity_cfg,
@@ -741,35 +781,10 @@ pub(super) fn rebase_workspace_run(
             None
         };
 
-        // Apply first-parent delta.
-        state = apply_unilateral_patchset(state, first_parent_patch.clone()).map_err(|e| {
+        // Apply the commit's changes.
+        state = apply_unilateral_patchset(state, commit_patch.clone()).map_err(|e| {
             anyhow::anyhow!("apply_unilateral_patchset failed for {short_sha}: {e}")
         })?;
-
-        // V1 multi-parent handling: for merge commits, synthesize an explicit
-        // `Conflict::Content` at every path touched by the non-first parents.
-        // This ensures merge-commit content isn't silently dropped (bn-372v).
-        if parent_oids.len() > 1 {
-            for (idx, side_parent) in parent_oids.iter().enumerate().skip(1) {
-                let side_parent_core = GitOid::new(&side_parent.to_string())
-                    .map_err(|e| anyhow::anyhow!("malformed merge parent OID: {e}"))?;
-                let side_patch = diff_patchset(
-                    repo_dyn,
-                    &side_parent_core,
-                    &commit_core,
-                    &ws_id,
-                    &base_epoch_id,
-                    50,
-                )
-                .map_err(|e| {
-                    anyhow::anyhow!(
-                        "Failed to extract merge-side patchset for {short_sha} (parent #{idx}): {e}"
-                    )
-                })?;
-
-                inject_merge_side_conflicts(&mut state, ws_name, &commit_core, idx, &side_patch);
-            }
-        }
 
         // If we captured a conflict-bearing snapshot before the V1 collapse,
         // restore its conflicts now so they survive to the sidecar. The clean
@@ -1252,15 +1267,71 @@ fn walk_tree_into_clean(
 // Epoch-delta overlap detection
 // ---------------------------------------------------------------------------
 
-/// `path → (old_epoch_blob_oid, new_epoch_blob_oid)` for every file the
-/// epoch transition (old → new) changed (Added/Modified/Renamed/Deleted).
+/// What the epoch transition (old → new) did to one path.
+#[derive(Clone, Debug)]
+struct EpochChange {
+    old: Option<GitOid>,
+    new: Option<GitOid>,
+    old_mode: Option<EntryMode>,
+    new_mode: Option<EntryMode>,
+    /// The epoch renamed this file from here. `old` is then the content of
+    /// the source: the old epoch had nothing at this path.
+    renamed_from: Option<PathBuf>,
+}
+
+impl EpochChange {
+    /// The change as a base for merging the workspace's file at this path.
+    ///
+    /// The source of the epoch's rename is what both sides started from only
+    /// if the workspace's file comes from the same source. Otherwise the
+    /// workspace added a file of its own here, and there is no base: treating
+    /// the source as one silently dropped that file (bn-1f3ga).
+    fn as_base_for(&self, ws_origin: Option<&PathBuf>) -> Self {
+        let mut change = self.clone();
+        if self.renamed_from.is_some() && self.renamed_from.as_ref() != ws_origin {
+            change.old = None;
+            change.old_mode = None;
+        }
+        change
+    }
+}
+
+/// What the epoch did to the file the workspace has at `path`, and the path the
+/// epoch did it at.
+///
+/// That is `origin` if the workspace renamed the file and the epoch changed (and
+/// kept) it under its old name, unless the epoch has a file of its own at
+/// `path`. Else it is `path`.
+fn epoch_change_at<'a>(
+    epoch_delta: &'a EpochDelta,
+    path: &'a std::path::Path,
+    origin: Option<&'a PathBuf>,
+) -> Option<(&'a std::path::Path, EpochChange)> {
+    let here = epoch_delta.get(path);
+    if here.is_none_or(|e| e.new.is_none())
+        && let Some(origin) = origin
+        && let Some(change) = epoch_delta.get(origin)
+        && change.old.is_some()
+        && change.new.is_some()
+    {
+        return Some((origin, change.clone()));
+    }
+    here.map(|e| (path, e.as_base_for(origin)))
+}
+
+/// Path in the workspace -> the path the replay's base had that file at, for
+/// every file the replayed commits renamed.
+type WorkspaceOrigins = std::collections::HashMap<PathBuf, PathBuf>;
+
+/// One entry for every file the epoch transition (old → new) changed
+/// (Added/Modified/Renamed/Deleted).
 ///
 /// Used by [`promote_overlaps_to_conflicts`] to spot three-way overlaps:
 /// if a workspace commit modifies a path that's in this map, the workspace
 /// and the epoch are both racing to change the same file, and the rebase
 /// must surface a structured conflict rather than silently keep the epoch
 /// version.
-type EpochDelta = std::collections::HashMap<std::path::PathBuf, (Option<GitOid>, Option<GitOid>)>;
+type EpochDelta = std::collections::HashMap<std::path::PathBuf, EpochChange>;
 
 fn build_epoch_delta_map(
     repo: &dyn GitRepo,
@@ -1299,14 +1370,34 @@ fn build_epoch_delta_map(
                     .map_err(|e| anyhow::anyhow!("malformed new epoch diff oid: {e}"))?,
             )
         };
-        map.insert(path, (old_oid.clone(), new_oid));
+        let old_mode: Option<EntryMode> = entry.old_mode.map(Into::into);
+        map.insert(
+            path,
+            EpochChange {
+                old: old_oid.clone(),
+                new: new_oid,
+                old_mode,
+                new_mode: entry.new_mode.map(Into::into),
+                renamed_from: match &entry.change_type {
+                    ChangeType::Renamed { from } => Some(PathBuf::from(from)),
+                    _ => None,
+                },
+            },
+        );
 
         // For renames, also record the OLD path so a workspace Delete or
         // Modify against the pre-rename name also registers as overlap.
         if let ChangeType::Renamed { from } = &entry.change_type {
             map.insert(
                 std::path::PathBuf::from(from),
-                (old_oid, None), // renamed-away paths look "deleted" to workspace
+                // renamed-away paths look "deleted" to workspace
+                EpochChange {
+                    old: old_oid,
+                    new: None,
+                    old_mode,
+                    new_mode: None,
+                    renamed_from: None,
+                },
             );
         }
     }
@@ -1322,28 +1413,16 @@ fn build_epoch_delta_map(
 /// overwrite into a structured conflict the merge-time marker gate (bn-372v)
 /// can surface.
 ///
-/// ## Rename handling (bn-3525)
+/// ## Rename handling (bn-3525, bn-1f3ga)
 ///
 /// `diff_patchset` emits renames as a `Deleted(from) + Modified(to)` pair
-/// with a shared `FileId`. When the epoch *independently* modified the
-/// renamed-from path, we must **follow the rename**: the epoch's content
-/// change applies to the workspace's new path, not the old one. Two
-/// sub-cases:
-///
-/// * **Pure rename** (workspace did not edit content) — the workspace's
-///   content at `to` equals the epoch's old content at `from`. We install
-///   a clean entry at `to` carrying the epoch's *new* blob, and record the
-///   delete side so `apply` still clears `from` from the tree.
-///
-/// * **Rename + edit** (workspace changed content too) — we have a true
-///   three-way overlap at `to`: base = epoch-old, ours = epoch-new,
-///   theirs = workspace-content. We install a `Conflict::Content` at `to`
-///   and the snapshot-restore step downstream preserves it through the V1
-///   apply-collapse.
-///
-/// In both sub-cases the `Deleted(from)` side is left alone — the default
-/// `apply` handling will remove `from` from the clean tree without
-/// manufacturing a spurious `ModifyDelete` at the stale path.
+/// with a shared `FileId`. The epoch's change of a file the workspace renamed
+/// **follows the rename**: [`epoch_change_at`] returns it for the workspace's
+/// name, in the commit that renames and in every later one, and the path is
+/// then handled like any other. The epoch's version replaces an unedited file,
+/// edits of both sides are merged, and what cannot be merged is a conflict at
+/// the workspace's name. If the workspace deletes the file later, that is a
+/// modify/delete conflict at the name the epoch has it under.
 #[expect(
     clippy::too_many_lines,
     reason = "rename overlap promotion keeps planning and mutation together"
@@ -1357,6 +1436,7 @@ fn promote_overlaps_to_conflicts(
     tree: &mut ConflictTree,
     patch: &mut maw_core::merge::types::PatchSet,
     epoch_delta: &EpochDelta,
+    ws_origins: &mut WorkspaceOrigins,
     ws_name: &str,
     base_epoch_id: &EpochId,
     sanity_cfg: PostRebaseSanityConfig,
@@ -1369,33 +1449,27 @@ fn promote_overlaps_to_conflicts(
     // (both derived from the same old blob by `diff_patchset`).
     let rename_pairs = collect_rename_pairs(patch);
 
-    // Collect rename resolutions in a first pass (read-only over `patch`) so
-    // we can mutate both the tree and the patch's changes afterwards without
-    // borrow-checker conflicts.
-    let mut rename_resolutions: Vec<RenameResolution> = Vec::new();
-    for change in &patch.changes {
-        if change.kind == ChangeKind::Modified
-            && let Some(ws_blob) = change.blob.clone()
-            && let Some(from_path) = rename_pairs.modified_to_source.get(&change.path)
-            && let Some((ref_old_from, ref_new_from)) = epoch_delta.get(from_path)
-            && let Some(res) = plan_rename_overlap(
-                ws_name,
-                base_epoch_id,
-                patch,
-                change,
-                ws_blob,
-                ref_old_from.clone(),
-                ref_new_from.clone(),
-            )
-        {
-            rename_resolutions.push(res);
-        }
+    // Where the files this commit renames come from. Looked up before any is
+    // recorded: a commit can swap names.
+    let renamed: Vec<(PathBuf, PathBuf)> = rename_pairs
+        .modified_to_source
+        .iter()
+        .map(|(to, from)| {
+            let origin = ws_origins.get(from).unwrap_or(from);
+            (to.clone(), origin.clone())
+        })
+        .collect();
+    let gone: Vec<PathBuf> = patch
+        .changes
+        .iter()
+        .filter(|c| c.kind == ChangeKind::Deleted)
+        .map(|c| c.path.clone())
+        .collect();
+    let origins_before = ws_origins.clone();
+    for path in &gone {
+        ws_origins.remove(path);
     }
-
-    // Apply rename resolutions to the tree and patch in a second pass.
-    for res in rename_resolutions {
-        apply_rename_resolution(tree, &mut patch.changes, res);
-    }
+    ws_origins.extend(renamed);
 
     // bn-2dy1: D/F prefix-clash detection.
     //
@@ -1443,10 +1517,6 @@ fn promote_overlaps_to_conflicts(
             if !matches!(change.kind, ChangeKind::Added | ChangeKind::Modified) {
                 continue;
             }
-            // Skip paths already handled by rename resolution.
-            if rename_pairs.modified_to_source.contains_key(&change.path) {
-                continue;
-            }
             let Some(ws_blob) = change.blob.clone() else {
                 continue;
             };
@@ -1455,16 +1525,17 @@ fn promote_overlaps_to_conflicts(
             // (entries whose new side is Some — a deleted child is not a
             // structural clash).
             let dir_prefix = format!("{}/", change.path.to_string_lossy());
-            let epoch_dir_child = epoch_delta.iter().find(|(ep, (_, new))| {
-                new.is_some() && ep.to_string_lossy().starts_with(&dir_prefix)
-            });
+            let epoch_dir_child = epoch_delta
+                .iter()
+                .find(|(ep, e)| e.new.is_some() && ep.to_string_lossy().starts_with(&dir_prefix));
             // Only treat P as D/F when the epoch did NOT also keep a FILE at
             // P (exact-path entry with a live new side is the normal overlap
             // case, handled by the main loop below). An epoch entry at P
             // whose new side is None (epoch deleted file P while adding
             // P/children) IS part of the D/F restructure and is claimed here.
-            let epoch_has_live_file_at_p =
-                matches!(epoch_delta.get(&change.path), Some((_, Some(_))));
+            let epoch_has_live_file_at_p = epoch_delta
+                .get(&change.path)
+                .is_some_and(|e| e.new.is_some());
             if epoch_dir_child.is_some() && !epoch_has_live_file_at_p {
                 let ord = OrderingKey::new(base_epoch_id.clone(), patch.workspace_id.clone(), 0, 0);
                 let file_id = FileId::new(merge_file_id_seed(
@@ -1477,7 +1548,7 @@ fn promote_overlaps_to_conflicts(
                 // points at real epoch content.
                 let modifier = ConflictSide::new(ws_name.to_owned(), ws_blob.clone(), ord.clone());
                 let deleter_blob = epoch_dir_child
-                    .and_then(|(_, (_, new))| new.clone())
+                    .and_then(|(_, e)| e.new.clone())
                     .unwrap_or_else(|| ws_blob.clone());
                 let deleter = ConflictSide::new("epoch".to_owned(), deleter_blob, ord);
 
@@ -1522,10 +1593,9 @@ fn promote_overlaps_to_conflicts(
                 if ancestor == std::path::Path::new("") {
                     break;
                 }
-                if let Some((_, Some(ep_file_blob))) = epoch_delta.get(ancestor)
+                if let Some(ep_file_blob) = epoch_delta.get(ancestor).and_then(|e| e.new.clone())
                     && !epoch_delta.contains_key(&change.path)
                 {
-                    let ep_file_blob = ep_file_blob.clone();
                     let ord =
                         OrderingKey::new(base_epoch_id.clone(), patch.workspace_id.clone(), 0, 0);
                     let file_id = FileId::new(merge_file_id_seed(
@@ -1579,6 +1649,21 @@ fn promote_overlaps_to_conflicts(
             .retain(|change| !df_clash_paths.contains(&change.path));
     }
 
+    // Old names of files the epoch's change follows to their new name in this
+    // commit. (Not if the new name is part of a D/F clash: those changes have
+    // left the patch.)
+    let followed_from: std::collections::HashSet<PathBuf> = patch
+        .changes
+        .iter()
+        .filter(|c| c.kind != ChangeKind::Deleted)
+        .filter_map(|c| {
+            let from = rename_pairs.modified_to_source.get(&c.path)?;
+            let (to_at, _) = epoch_change_at(epoch_delta, &c.path, ws_origins.get(&c.path))?;
+            let (from_at, _) = epoch_change_at(epoch_delta, from, origins_before.get(from))?;
+            (to_at == from_at).then(|| from.clone())
+        })
+        .collect();
+
     let mut auto_resolved_paths: Vec<std::path::PathBuf> = Vec::new();
 
     for change in &patch.changes {
@@ -1592,31 +1677,35 @@ fn promote_overlaps_to_conflicts(
                     continue;
                 };
 
-                // Skip Modified changes that are the destination of a
-                // rename pair — they were handled above.
-                if rename_pairs.modified_to_source.contains_key(&change.path) {
-                    continue;
-                }
-
-                let Some((ref_old, ref_new)) = epoch_delta.get(&change.path) else {
+                let Some((_, epoch_change)) =
+                    epoch_change_at(epoch_delta, &change.path, ws_origins.get(&change.path))
+                else {
                     // Path not touched by the epoch — no overlap.
                     continue;
                 };
+                let EpochChange {
+                    old: ref_old,
+                    new: ref_new,
+                    ..
+                } = &epoch_change;
 
-                // If the epoch's new-side blob equals what the workspace
-                // produced, there's no real divergence.
-                if let Some(epoch_new) = ref_new
-                    && *epoch_new == ws_blob
+                // One side left the content alone, or both agree on it: there
+                // is nothing to merge but the mode. The change must leave the
+                // patch, or apply puts the workspace's old content over the
+                // epoch's (bn-1f3ga).
+                if let Some(resolved) =
+                    resolve_without_content_merge(&epoch_change, &ws_blob, change.mode)
                 {
-                    continue;
-                }
-
-                // If the workspace's blob is identical to the old base
-                // (workspace effectively reverts to base while epoch went
-                // forward), the epoch version wins and there's no conflict.
-                if let Some(epoch_old) = ref_old
-                    && *epoch_old == ws_blob
-                {
+                    tree.conflicts.remove(&change.path);
+                    match resolved {
+                        Settled::File(entry) => {
+                            tree.clean.insert(change.path.clone(), entry);
+                        }
+                        Settled::Deleted => {
+                            tree.clean.remove(&change.path);
+                        }
+                    }
+                    auto_resolved_paths.push(change.path.clone());
                     continue;
                 }
 
@@ -1720,7 +1809,7 @@ fn promote_overlaps_to_conflicts(
                     ref_old.as_ref(),
                     &epoch_side_blob,
                     &ws_blob,
-                    tree.clean.get(&change.path).map(|e| e.mode),
+                    &epoch_change,
                     change.mode,
                     ws_name,
                     sanity_cfg,
@@ -1782,23 +1871,58 @@ fn promote_overlaps_to_conflicts(
                 );
             }
             ChangeKind::Deleted => {
-                // If this delete is the source half of a rename pair within
-                // the same patch, skip the ModifyDelete promotion — the
-                // rename-aware branch above will have installed the right
-                // shape at the destination, and `apply` will take care of
-                // clearing `from` from `tree.clean` (bn-3525).
-                if rename_pairs.deleted_from_paths.contains(&change.path) {
+                // The source half of a rename: the epoch's change is settled
+                // at the destination, together with any conflict it had here
+                // (bn-3525).
+                if followed_from.contains(&change.path) {
+                    tree.clean.remove(&change.path);
+                    tree.conflicts.remove(&change.path);
+                    auto_resolved_paths.push(change.path.clone());
                     continue;
                 }
 
-                let Some((ref_old, ref_new)) = epoch_delta.get(&change.path) else {
+                let Some((epoch_path, epoch_change)) =
+                    epoch_change_at(epoch_delta, &change.path, origins_before.get(&change.path))
+                else {
                     continue;
                 };
+                let EpochChange {
+                    old: ref_old,
+                    new: ref_new,
+                    new_mode,
+                    ..
+                } = &epoch_change;
+
+                // bn-1f3ga: the workspace deletes a file it added itself, so
+                // it has nothing here; the epoch's own file stays.
+                if ref_old.is_none()
+                    && let Some(epoch_new) = ref_new
+                {
+                    tree.conflicts.remove(&change.path);
+                    tree.clean.insert(
+                        change.path.clone(),
+                        MaterializedEntry::new(
+                            new_mode.unwrap_or(EntryMode::Blob),
+                            epoch_new.clone(),
+                        ),
+                    );
+                    auto_resolved_paths.push(change.path.clone());
+                    continue;
+                }
 
                 // Workspace wants to delete a file the epoch modified.
                 // That's a modify/delete conflict from the workspace's
                 // perspective. Only meaningful if the epoch kept the file.
                 if ref_new.is_none() {
+                    // Both deleted it in the end: an earlier commit's edit is
+                    // no conflict anymore. (A D/F clash still is one: it holds
+                    // the epoch's files under this path.)
+                    if matches!(
+                        tree.conflicts.get(&change.path),
+                        Some(Conflict::ModifyDelete { df_hint: None, .. })
+                    ) {
+                        tree.conflicts.remove(&change.path);
+                    }
                     continue;
                 }
                 let Some(epoch_new) = ref_new.clone() else {
@@ -1818,6 +1942,21 @@ fn promote_overlaps_to_conflicts(
                     );
                 }
 
+                // The workspace renamed the file before it deleted it: report
+                // it under the name the epoch has it.
+                if epoch_path != change.path {
+                    tree.clean.remove(&change.path);
+                    tree.conflicts.remove(&change.path);
+                    auto_resolved_paths.push(change.path.clone());
+                    if tree.clean.contains_key(epoch_path)
+                        || tree.conflicts.contains_key(epoch_path)
+                    {
+                        // The workspace has a new file there, and the epoch's
+                        // change was merged into that.
+                        continue;
+                    }
+                }
+
                 let ord = OrderingKey::new(base_epoch_id.clone(), patch.workspace_id.clone(), 0, 0);
                 let modifier =
                     ConflictSide::new("epoch".to_owned(), epoch_new.clone(), ord.clone());
@@ -1829,14 +1968,14 @@ fn promote_overlaps_to_conflicts(
                 let file_id = change.file_id.unwrap_or_else(|| {
                     FileId::new(merge_file_id_seed(
                         &GitOid::new(&"e".repeat(40)).expect("operation should succeed"),
-                        &change.path,
+                        epoch_path,
                     ))
                 });
-                tree.clean.remove(&change.path);
+                tree.clean.remove(epoch_path);
                 tree.conflicts.insert(
-                    change.path.clone(),
+                    epoch_path.to_path_buf(),
                     Conflict::ModifyDelete {
-                        path: change.path.clone(),
+                        path: epoch_path.to_path_buf(),
                         file_id,
                         modifier,
                         deleter,
@@ -1850,10 +1989,9 @@ fn promote_overlaps_to_conflicts(
     }
 
     if !auto_resolved_paths.is_empty() {
-        patch.changes.retain(|change| {
-            !(matches!(change.kind, ChangeKind::Added | ChangeKind::Modified)
-                && auto_resolved_paths.contains(&change.path))
-        });
+        patch
+            .changes
+            .retain(|change| !auto_resolved_paths.contains(&change.path));
     }
 
     Ok(())
@@ -1934,6 +2072,63 @@ fn run_post_merge_sanity(
     )
 }
 
+/// The mode of a file both sides may have changed: the workspace's if it
+/// changed the mode, else the epoch's. `None` if a side is not a regular file
+/// or the workspace changed its type, so that no content of one type lands
+/// under the mode of another.
+fn merge_file_mode(epoch: &EpochChange, workspace: Option<EntryMode>) -> Option<EntryMode> {
+    let regular = |m: EntryMode| matches!(m, EntryMode::Blob | EntryMode::BlobExecutable);
+    let epoch_mode = epoch.new_mode.unwrap_or(EntryMode::Blob);
+    let ws_mode = workspace.unwrap_or(epoch_mode);
+    if !regular(epoch_mode) || !regular(ws_mode) || !epoch.old_mode.is_none_or(regular) {
+        return None;
+    }
+    Some(if epoch.old_mode.is_some_and(|old| old != ws_mode) {
+        ws_mode
+    } else {
+        epoch_mode
+    })
+}
+
+/// The outcome of [`resolve_without_content_merge`] for a path.
+enum Settled {
+    File(MaterializedEntry),
+    Deleted,
+}
+
+/// Settle a path both sides touched without merging content, if that is
+/// possible: the workspace has the epoch's old content (it changed nothing,
+/// took an edit back, or changed only the mode), or both have the same.
+///
+/// `None` means there is something to merge or to report.
+fn resolve_without_content_merge(
+    epoch: &EpochChange,
+    ws_blob: &GitOid,
+    ws_mode: Option<EntryMode>,
+) -> Option<Settled> {
+    let unchanged_content = epoch.old.as_ref() == Some(ws_blob);
+    if unchanged_content && (ws_mode.is_none() || ws_mode == epoch.old_mode) {
+        // Nothing of the workspace's own here: the epoch's version, whatever
+        // it is.
+        return Some(epoch.new.clone().map_or(Settled::Deleted, |oid| {
+            Settled::File(MaterializedEntry::new(
+                epoch.new_mode.unwrap_or(EntryMode::Blob),
+                oid,
+            ))
+        }));
+    }
+    let new = epoch.new.as_ref()?;
+    if unchanged_content || new == ws_blob {
+        let mode = if new == ws_blob && ws_mode == epoch.new_mode {
+            epoch.new_mode?
+        } else {
+            merge_file_mode(epoch, ws_mode)?
+        };
+        return Some(Settled::File(MaterializedEntry::new(mode, new.clone())));
+    }
+    None
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "three-way overlap helper takes explicit blob identities"
@@ -1944,13 +2139,17 @@ fn try_clean_three_way_overlap(
     base_blob: Option<&GitOid>,
     epoch_blob: &GitOid,
     workspace_blob: &GitOid,
-    epoch_mode: Option<EntryMode>,
+    epoch_change: &EpochChange,
     workspace_mode: Option<EntryMode>,
     ws_name: &str,
     sanity_cfg: PostRebaseSanityConfig,
     sanity_flagged: &mut Vec<PathBuf>,
 ) -> Result<Option<MaterializedEntry>> {
     let Some(base_blob) = base_blob else {
+        return Ok(None);
+    };
+    // A symlink's target is not text to merge, and neither is a change of type.
+    let Some(mode) = merge_file_mode(epoch_change, workspace_mode) else {
         return Ok(None);
     };
 
@@ -2030,7 +2229,6 @@ fn try_clean_three_way_overlap(
         .map_err(|e| anyhow::anyhow!("failed to write merged blob for {}: {e}", path.display()))?;
     let merged_oid = GitOid::new(&merged_git_oid.to_string())
         .map_err(|e| anyhow::anyhow!("invalid merged blob oid for {}: {e}", path.display()))?;
-    let mode = epoch_mode.or(workspace_mode).unwrap_or(EntryMode::Blob);
 
     Ok(Some(MaterializedEntry::new(mode, merged_oid)))
 }
@@ -2055,8 +2253,6 @@ fn read_blob_by_core_oid(repo: &dyn GitRepo, oid: &GitOid) -> Result<Vec<u8>, gi
 struct RenamePairs {
     /// Every `to` path for a rename pair → its matching `from` path.
     modified_to_source: std::collections::HashMap<std::path::PathBuf, std::path::PathBuf>,
-    /// Every `from` path for a rename pair.
-    deleted_from_paths: std::collections::HashSet<std::path::PathBuf>,
 }
 
 /// Walk the patchset and identify `Deleted(from) + Modified(to)` pairs
@@ -2098,330 +2294,12 @@ fn collect_rename_pairs(patch: &maw_core::merge::types::PatchSet) -> RenamePairs
                 .expect("operation should succeed");
             // Sanity check: a rename pair must have distinct paths.
             if from != to {
-                pairs.deleted_from_paths.insert(from.clone());
                 pairs.modified_to_source.insert(to, from);
             }
         }
     }
 
     pairs
-}
-
-/// A planned resolution for one rename-vs-epoch-modify overlap.
-///
-/// Produced by [`plan_rename_overlap`] during the read-only pass over the
-/// patch; consumed by [`apply_rename_resolution`] which mutates both the
-/// conflict tree and the patch itself.
-#[expect(
-    clippy::large_enum_variant,
-    reason = "rename resolution variants carry path/conflict context for diagnostics"
-)]
-enum RenameResolution {
-    /// Pure rename (workspace carried content unchanged across the move) —
-    /// the epoch's new blob lands at `to`.
-    Follow {
-        /// Destination path (`to`).
-        to_path: std::path::PathBuf,
-        /// Epoch's new-side blob at `from` — the content that follows the
-        /// rename.
-        epoch_new_blob: GitOid,
-        /// Tree-entry mode to use for the clean entry at `to`. Taken from
-        /// the workspace's `Modified(to)` change when available, else
-        /// defaults to `EntryMode::Blob`.
-        mode: EntryMode,
-    },
-    /// Rename + edit vs epoch modify — surface a three-way content conflict
-    /// at `to`.
-    Conflict {
-        /// Destination path (`to`).
-        to_path: std::path::PathBuf,
-        /// The fully-built `Conflict::Content` to install at `to`.
-        conflict: Conflict,
-    },
-}
-
-/// Plan a rename-vs-epoch-modify resolution without mutating anything.
-///
-/// Called during the read-only pass over the patch. Returns `None` when the
-/// overlap does not need special handling (e.g. the epoch deleted `from`;
-/// the workspace's change-at-`to` has no blob), leaving the default
-/// per-change handling to take over.
-fn plan_rename_overlap(
-    ws_name: &str,
-    base_epoch_id: &EpochId,
-    patch: &maw_core::merge::types::PatchSet,
-    change: &maw_core::merge::types::FileChange,
-    ws_blob: GitOid,
-    epoch_old: Option<GitOid>,
-    epoch_new: Option<GitOid>,
-) -> Option<RenameResolution> {
-    // If the epoch's new-side at `from` is None (epoch deleted `from`), both
-    // sides agree the old path is gone. The workspace's rename stands
-    // unchallenged; default handling upserts `to` with its own content.
-    let epoch_new_blob = epoch_new?;
-
-    // Pure rename detection: workspace's content at `to` equals epoch's old
-    // content at `from`. When true, epoch's modification can follow cleanly.
-    // Defensive: if epoch_old is missing, we can't prove pure-rename;
-    // fall through to a conflict so nothing is silently overwritten.
-    let is_pure_rename = epoch_old.as_ref().is_some_and(|old| *old == ws_blob);
-
-    if is_pure_rename {
-        let mode = change.mode.unwrap_or(EntryMode::Blob);
-        Some(RenameResolution::Follow {
-            to_path: change.path.clone(),
-            epoch_new_blob,
-            mode,
-        })
-    } else {
-        let ord = OrderingKey::new(base_epoch_id.clone(), patch.workspace_id.clone(), 0, 0);
-        // bn-mg0j: propagate the workspace-side mode into the conflict.
-        let ws_mode: Option<maw_core::model::conflict::ConflictSideMode> =
-            change.mode.and_then(std::convert::Into::into);
-        // bn-3mbj: thread the merge-base blob into both sides so the
-        // resolver can run a 3-way merge during `--keep <ws>`. For
-        // rename-vs-modify, `epoch_old` is the original blob at the rename
-        // source — the workspace's pre-rebase content at `to` was derived
-        // from it.
-        let ours = ConflictSide::with_base(
-            "epoch".to_owned(),
-            epoch_new_blob,
-            ord.clone(),
-            epoch_old.clone(),
-        );
-        let theirs = ConflictSide::with_mode_and_base(
-            ws_name.to_owned(),
-            ws_blob,
-            ord,
-            ws_mode,
-            epoch_old.clone(),
-        );
-
-        let file_id = change.file_id.unwrap_or_else(|| {
-            FileId::new(merge_file_id_seed(
-                &GitOid::new(&"f".repeat(40)).expect("operation should succeed"),
-                &change.path,
-            ))
-        });
-
-        Some(RenameResolution::Conflict {
-            to_path: change.path.clone(),
-            conflict: Conflict::Content {
-                path: change.path.clone(),
-                file_id,
-                base: epoch_old,
-                sides: vec![ours, theirs],
-                atoms: vec![],
-            },
-        })
-    }
-}
-
-/// Apply a planned rename resolution to both the conflict tree and the
-/// workspace's patch.
-///
-/// * Evicts any stale entry for `to_path` from `tree.clean` and
-///   `tree.conflicts`.
-/// * Installs the follow-the-rename clean entry or the rename+modify
-///   `Conflict::Content`.
-/// * **Mutates the patch**: removes the `Modified(to_path)` change so the
-///   subsequent `apply_unilateral_patchset` doesn't clobber our rename-aware
-///   resolution with the workspace's stale blob. The paired `Deleted(from)`
-///   is intentionally left in place — it still needs to run during apply to
-///   clear `from` from `tree.clean`.
-fn apply_rename_resolution(
-    tree: &mut ConflictTree,
-    patch_changes: &mut Vec<maw_core::merge::types::FileChange>,
-    res: RenameResolution,
-) {
-    use maw_core::merge::types::ChangeKind;
-
-    let to_path = match &res {
-        RenameResolution::Follow { to_path, .. } | RenameResolution::Conflict { to_path, .. } => {
-            to_path.clone()
-        }
-    };
-
-    tree.clean.remove(&to_path);
-    tree.conflicts.remove(&to_path);
-
-    match res {
-        RenameResolution::Follow {
-            to_path,
-            epoch_new_blob,
-            mode,
-        } => {
-            tree.clean
-                .insert(to_path, MaterializedEntry::new(mode, epoch_new_blob));
-        }
-        RenameResolution::Conflict { to_path, conflict } => {
-            tree.conflicts.insert(to_path, conflict);
-        }
-    }
-
-    // Drop the workspace's Modified(to) from the patch so apply doesn't
-    // overwrite our resolution. The paired Deleted(from) stays so apply
-    // still clears `from` from the tree.
-    patch_changes.retain(|c| !(c.kind == ChangeKind::Modified && c.path == to_path));
-}
-
-// ---------------------------------------------------------------------------
-// Merge-commit handling
-// ---------------------------------------------------------------------------
-
-/// For a merge commit with N parents, we've already applied the first-parent
-/// delta via `apply_unilateral_patchset`. For every non-first parent, we
-/// synthesize an explicit `Conflict::Content` at each path that parent
-/// touched — preserving the "non-first side" content as a second side of
-/// the conflict. The effect: `materialize` renders marker blobs into these
-/// files so `find_conflicted_files` (which diffs `base..HEAD` for
-/// `+<<<<<<<`) trips the merge-time marker gate (bn-372v).
-///
-/// V1 SIMPLIFICATION: we don't attempt true multi-side three-way merging of
-/// each parent's delta. Each non-first parent contributes **one** side per
-/// touched path (its post-merge blob). A future bone can extend this to
-/// produce fully atomized `ConflictAtom`s.
-///
-/// ## Convergence collapse (bn-2ras)
-///
-/// Before installing (or extending) a `Conflict::Content`, we check whether
-/// every side would carry the same blob OID. If they would, there is no real
-/// conflict — all parents agree on the final content — so we collapse to a
-/// clean tree entry instead of manufacturing a phantom conflict that
-/// `--keep` has nothing to pick. This fires for merge commits whose parents
-/// are byte-identical on a given path (e.g. a cross-branch rename+modify
-/// that happens to produce the same bytes on both sides).
-fn inject_merge_side_conflicts(
-    tree: &mut ConflictTree,
-    ws_name: &str,
-    commit_core: &GitOid,
-    parent_index: usize,
-    side_patch: &maw_core::merge::types::PatchSet,
-) {
-    use maw_core::merge::types::ChangeKind;
-
-    // Synthetic ordering key pinned to this rebase step. Only used for
-    // display ordering — the concrete timestamp is irrelevant to conflict
-    // semantics.
-    let ord = OrderingKey::new(
-        tree.base_epoch.clone(),
-        side_patch.workspace_id.clone(),
-        parent_index as u64,
-        0,
-    );
-    let side_ws_label = format!("{ws_name}#merge-parent-{parent_index}");
-
-    for change in &side_patch.changes {
-        let path = change.path.clone();
-
-        // We only care about content-bearing sides for the marker rendering.
-        let Some(blob) = change.blob.clone() else {
-            continue;
-        };
-        // Skip deletions — they don't contribute a `<<<<<<<` marker.
-        if matches!(change.kind, ChangeKind::Deleted) {
-            continue;
-        }
-
-        let new_side = ConflictSide::new(side_ws_label.clone(), blob.clone(), ord.clone());
-
-        if let Some(existing) = tree.conflicts.remove(&path) {
-            // Promote / extend an existing conflict.
-            match existing {
-                Conflict::Content {
-                    path: p,
-                    file_id,
-                    base,
-                    mut sides,
-                    atoms,
-                } => {
-                    sides.push(new_side);
-                    // bn-2ras: if every side now shares the same blob OID,
-                    // there is no conflict — all parents agree. Collapse to
-                    // a clean entry and move on. The workspace-side mode hint
-                    // (the first one we find) is the best approximation we
-                    // have; default to `Blob` if no side carries one.
-                    if sides_all_same(&sides) {
-                        let mode = change.mode.unwrap_or(EntryMode::Blob);
-                        let oid = sides
-                            .first()
-                            .map_or_else(|| blob.clone(), |s| s.content.clone());
-                        tree.clean.insert(p, MaterializedEntry::new(mode, oid));
-                    } else {
-                        tree.conflicts.insert(
-                            p.clone(),
-                            Conflict::Content {
-                                path: p,
-                                file_id,
-                                base,
-                                sides,
-                                atoms,
-                            },
-                        );
-                    }
-                }
-                other => {
-                    // Reinsert unchanged — we don't know how to extend other
-                    // shapes from a merge-side delta in V1.
-                    tree.conflicts.insert(path.clone(), other);
-                }
-            }
-            continue;
-        }
-
-        // New conflict: seed `ours` from whatever the first-parent apply
-        // left in `tree.clean` (if anything). This gives the marker block a
-        // meaningful "ours" side even though both OIDs came out of the merge
-        // commit's own content.
-        let ours_oid = tree
-            .clean
-            .get(&path)
-            .map_or_else(|| blob.clone(), |e| e.oid.clone());
-
-        // bn-2ras: if the "ours" OID (first-parent's effective content) and
-        // the new merge-parent side are byte-identical, both parents agree —
-        // there is no conflict. Keep the existing clean entry intact (if
-        // present) or install a fresh clean entry from the agreed blob. We
-        // must NOT install a Conflict::Content with identical sides because
-        // that produces a marker-file that `--keep` can't resolve.
-        if ours_oid == blob {
-            let mode = change.mode.unwrap_or(EntryMode::Blob);
-            // Preserve the existing clean entry's mode if there is one —
-            // otherwise seed a fresh entry from the change's mode hint.
-            tree.clean
-                .entry(path)
-                .or_insert_with(|| MaterializedEntry::new(mode, ours_oid));
-            continue;
-        }
-
-        let ours_side = ConflictSide::new(
-            format!("{ws_name}#merge-parent-0"),
-            ours_oid.clone(),
-            ord.clone(),
-        );
-
-        let file_id = FileId::new(merge_file_id_seed(commit_core, &path));
-        tree.clean.remove(&path);
-        tree.conflicts.insert(
-            path.clone(),
-            Conflict::Content {
-                path,
-                file_id,
-                base: Some(ours_oid),
-                sides: vec![ours_side, new_side],
-                atoms: vec![],
-            },
-        );
-    }
-}
-
-/// Returns `true` when `sides` is non-empty and every entry shares the same
-/// blob OID. Used by [`inject_merge_side_conflicts`] to collapse phantom
-/// conflicts where every parent contributed identical content (bn-2ras).
-fn sides_all_same(sides: &[ConflictSide]) -> bool {
-    sides
-        .first()
-        .is_some_and(|first| sides.iter().all(|s| s.content == first.content))
 }
 
 /// Scan the epoch delta for a rename whose source had the same blob OID as
@@ -2443,24 +2321,20 @@ fn detect_epoch_rename_target(
     //   new_path     → (Some(old_blob), Some(…)) — the content appeared here
     // We're looking for a NEW path (ref_new is Some) whose OLD side matches
     // the deleted path's old blob.
-    epoch_delta
-        .iter()
-        .find_map(|(candidate, (cand_old, cand_new))| {
-            if candidate == deleted_path {
-                return None; // same path, not a rename target
-            }
-            if cand_new.is_none() {
-                return None; // target was also deleted — not a rename destination
-            }
-            if cand_old.as_ref() == Some(old_blob) {
-                Some(candidate.clone())
-            } else {
-                None
-            }
-        })
+    epoch_delta.iter().find_map(|(candidate, cand)| {
+        if candidate == deleted_path {
+            return None; // same path, not a rename target
+        }
+        cand.new.as_ref()?; // target was also deleted — not a rename destination
+        if cand.old.as_ref() == Some(old_blob) {
+            Some(candidate.clone())
+        } else {
+            None
+        }
+    })
 }
 
-/// Deterministic `FileId` seed used for merge-commit-induced conflicts.
+/// Deterministic `FileId` seed for conflicts on paths without a `FileId`.
 ///
 /// Not based on `file_id_from_blob` because we want the same path across
 /// a repeated rebase to get the same id. Truncated SHA-256 of commit OID
@@ -2755,145 +2629,6 @@ mod tests {
         assert_eq!(parsed.conflicts[1].path, "Cargo.toml");
         assert_eq!(parsed.rebase_from, "c".repeat(40));
         assert_eq!(parsed.rebase_to, "d".repeat(40));
-    }
-
-    // -----------------------------------------------------------------------
-    // bn-2ras — merge-side convergence collapse
-    //
-    // When every merge parent contributes byte-identical content to a path,
-    // `inject_merge_side_conflicts` must not install a phantom
-    // `Conflict::Content` with three convergent sides — it should collapse
-    // to a clean entry carrying the agreed blob.
-    // -----------------------------------------------------------------------
-
-    use maw_core::merge::types::{ChangeKind, FileChange, PatchSet};
-    use maw_core::model::patch::FileId as CoreFileId;
-    use maw_core::model::types::{EpochId, WorkspaceId};
-
-    fn test_epoch() -> EpochId {
-        EpochId::new(&"e".repeat(40)).expect("operation should succeed")
-    }
-    fn test_oid(c: char) -> GitOid {
-        GitOid::new(&c.to_string().repeat(40)).expect("operation should succeed")
-    }
-    fn test_ws_id(name: &str) -> WorkspaceId {
-        WorkspaceId::new(name).expect("operation should succeed")
-    }
-
-    #[test]
-    fn inject_merge_side_conflicts_collapses_identical_sides_to_clean() {
-        // Seed the tree with a clean entry for `side1.txt` = `A1` — this
-        // mimics the state after `apply_unilateral_patchset` folded in the
-        // first-parent delta.
-        let mut tree = ConflictTree::new(test_epoch());
-        let path = std::path::PathBuf::from("side1.txt");
-        let shared = test_oid('a');
-        tree.clean.insert(
-            path.clone(),
-            MaterializedEntry::new(EntryMode::Blob, shared.clone()),
-        );
-
-        // Second parent's delta also contributes `A1` (same blob) to
-        // side1.txt — merge parents converge.
-        let side_patch = PatchSet::new(
-            test_ws_id("feat"),
-            test_epoch(),
-            vec![FileChange::with_mode(
-                path.clone(),
-                ChangeKind::Added,
-                None,
-                Some(CoreFileId::new(1)),
-                Some(shared.clone()),
-                Some(EntryMode::Blob),
-            )],
-        );
-        let commit_oid = test_oid('c');
-
-        inject_merge_side_conflicts(&mut tree, "feat", &commit_oid, 1, &side_patch);
-
-        // No phantom conflict should exist.
-        assert!(
-            tree.conflicts.is_empty(),
-            "convergent merge sides must NOT install a conflict, got {:?}",
-            tree.conflicts
-        );
-        // The clean entry survives with the shared blob.
-        let entry = tree
-            .clean
-            .get(&path)
-            .expect("clean entry should remain in place");
-        assert_eq!(entry.oid, shared);
-    }
-
-    #[test]
-    fn inject_merge_side_conflicts_installs_conflict_when_sides_differ() {
-        // Baseline: when parents genuinely disagree, a conflict is installed.
-        let mut tree = ConflictTree::new(test_epoch());
-        let path = std::path::PathBuf::from("side1.txt");
-        let ours = test_oid('a');
-        let theirs = test_oid('b');
-        tree.clean
-            .insert(path.clone(), MaterializedEntry::new(EntryMode::Blob, ours));
-
-        let side_patch = PatchSet::new(
-            test_ws_id("feat"),
-            test_epoch(),
-            vec![FileChange::with_mode(
-                path.clone(),
-                ChangeKind::Modified,
-                None,
-                Some(CoreFileId::new(1)),
-                Some(theirs),
-                Some(EntryMode::Blob),
-            )],
-        );
-        let commit_oid = test_oid('c');
-
-        inject_merge_side_conflicts(&mut tree, "feat", &commit_oid, 1, &side_patch);
-
-        // A real conflict is installed. `tree.clean` for this path is evicted.
-        assert!(!tree.clean.contains_key(&path));
-        let conflict = tree
-            .conflicts
-            .get(&path)
-            .expect("divergent parents must produce a conflict");
-        match conflict {
-            Conflict::Content { sides, .. } => {
-                assert_eq!(sides.len(), 2, "expected two sides");
-                assert_ne!(
-                    sides[0].content, sides[1].content,
-                    "sides must differ for a genuine conflict"
-                );
-            }
-            other => panic!("expected Content conflict, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn sides_all_same_identifies_equal_sides() {
-        let o = test_oid('a');
-        let ord = OrderingKey::new(test_epoch(), test_ws_id("w"), 0, 0);
-        let sides = vec![
-            ConflictSide::new("x".to_owned(), o.clone(), ord.clone()),
-            ConflictSide::new("y".to_owned(), o.clone(), ord.clone()),
-            ConflictSide::new("z".to_owned(), o, ord),
-        ];
-        assert!(sides_all_same(&sides));
-    }
-
-    #[test]
-    fn sides_all_same_rejects_divergent_sides() {
-        let ord = OrderingKey::new(test_epoch(), test_ws_id("w"), 0, 0);
-        let sides = vec![
-            ConflictSide::new("x".to_owned(), test_oid('a'), ord.clone()),
-            ConflictSide::new("y".to_owned(), test_oid('b'), ord),
-        ];
-        assert!(!sides_all_same(&sides));
-    }
-
-    #[test]
-    fn sides_all_same_empty_is_false() {
-        assert!(!sides_all_same(&[]));
     }
 
     // -----------------------------------------------------------------------

@@ -97,6 +97,12 @@ pub mod oracle_bystander;
 /// conflict sidecar) reads as preserved rather than orphaned.
 #[cfg(feature = "oracles")]
 pub mod oracle_escape;
+/// **Replay oracle** (bn-1f3ga): a replay keeps each side's changes.
+///
+/// After a workspace is replayed onto a newer epoch, a path only one side
+/// changed has that side's version.
+#[cfg(feature = "oracles")]
+pub mod oracle_replay;
 /// **Clean-materialization oracle** for the bn-p3m9 class (bn-3gba).
 ///
 /// After any op whose contract is "the workspace ends clean at commit X", the

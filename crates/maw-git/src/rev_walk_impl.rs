@@ -45,6 +45,20 @@ fn collect_reachable(
     Ok(set)
 }
 
+impl GixRepo {
+    /// Every commit reachable from `tip`, `tip` included, through all parents
+    /// (as far as a shallow clone goes). In no order.
+    ///
+    /// # Errors
+    /// Returns a `GitError` if the walk fails.
+    pub fn commits_reachable_from(&self, tip: GitOid) -> Result<HashSet<GitOid>, GitError> {
+        Ok(collect_reachable(self, to_gix_oid(tip))?
+            .iter()
+            .map(|id| from_gix_oid(id.as_ref()))
+            .collect())
+    }
+}
+
 /// Walk commits in range `from..to`.
 ///
 /// Returns commits reachable from `to` that are NOT reachable from `from`,

@@ -89,8 +89,11 @@ install:
 
 # Assurance CI gates
 
-# dst-fast: 256 seeded DST traces per PR (<60s)
-dst-fast:
+# dst-fast: 256 seeded DST traces per PR (<60s), and random histories of a
+# workspace that merges main by itself, judged by the replay oracle (bn-1f3ga;
+# knobs: REPLAY_SEEDS, REPLAY_FIRST_SEED)
+dst-fast: build-bin
+  cargo test --features assurance --test replay_oracle_bn_1f3ga -- random_replays
   cargo test --features assurance --test dst_harness -- --ignored dst_g1 dst_g2 dst_g3 dst_g4 dst_determinism
 
 # formal-check: Stateright model checking — every config, including the

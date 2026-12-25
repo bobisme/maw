@@ -3318,6 +3318,16 @@ fn assert_sources_clean_for_merge(
         // entry in place of the merged one. Not bypassable by --force: it
         // would delete committed work the user never had on disk.
         super::kept::refuse_merge_touching_kept(root, ws_name, ws_path)?;
+
+        // Gate 4 (bn-1f3ga): old content that only a merge commit put there,
+        // over newer changes of the target. Bypassable by --force.
+        super::rewind_gate::refuse_undone_target_changes(
+            root,
+            ws_name,
+            ws_path,
+            force,
+            into_target,
+        )?;
     }
 
     Ok(())

@@ -57,6 +57,7 @@ pub(crate) mod recover;
 pub(crate) mod resolve;
 mod resolve_structured;
 mod restore;
+mod rewind_gate;
 mod status;
 pub mod sync;
 mod templates;
@@ -1610,6 +1611,9 @@ pub enum WorkspaceCommands {
         /// unresolved rebase conflicts even though the worktree is clean.
         /// Normally `maw ws merge` auto-reconciles the counter against the
         /// worktree, but `--force` bypasses the check entirely.
+        ///
+        /// Also merges a workspace that puts old content back on the target
+        /// although none of its commits changed that file (bn-1f3ga).
         #[arg(long)]
         force: bool,
 

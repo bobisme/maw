@@ -39,6 +39,42 @@ pub fn diff_trees(
     old: Option<GitOid>,
     new: GitOid,
 ) -> Result<Vec<DiffEntry>, GitError> {
+    Ok(diff_trees_bytes(repo, old, new)?
+        .into_iter()
+        .map(|(_, entry)| entry)
+        .collect())
+}
+
+impl GixRepo {
+    /// Like `diff_trees`, with each path also as git stores it.
+    /// `DiffEntry::path` decodes names lossily, so names that are not valid
+    /// UTF-8 can collide there.
+    ///
+    /// # Errors
+    /// Returns a `GitError` if a tree cannot be read, or if this platform
+    /// cannot represent a name.
+    pub fn diff_trees_exact(
+        &self,
+        old: Option<GitOid>,
+        new: GitOid,
+    ) -> Result<Vec<(std::path::PathBuf, DiffEntry)>, GitError> {
+        diff_trees_bytes(self, old, new)?
+            .into_iter()
+            .map(|(name, entry)| match gix::path::try_from_bstring(name) {
+                Ok(path) => Ok((path, entry)),
+                Err(_) => Err(GitError::BackendError {
+                    message: format!("the file name '{}' is not valid here", entry.path),
+                }),
+            })
+            .collect()
+    }
+}
+
+fn diff_trees_bytes(
+    repo: &GixRepo,
+    old: Option<GitOid>,
+    new: GitOid,
+) -> Result<Vec<(gix::bstr::BString, DiffEntry)>, GitError> {
     let gix_repo = &repo.repo;
 
     // Load old tree data (empty bytes for None → empty tree).
@@ -94,14 +130,15 @@ pub fn diff_trees(
                     if entry_mode.is_tree() {
                         return None;
                     }
-                    Some(DiffEntry {
+                    let entry = DiffEntry {
                         path: path.to_string(),
                         change_type: ChangeType::Added,
                         old_oid: GitOid::ZERO,
                         new_oid: from_gix_oid(oid),
                         old_mode: None,
                         new_mode: Some(convert_entry_mode(entry_mode)),
-                    })
+                    };
+                    Some((path, entry))
                 }
                 gix::diff::tree::recorder::Change::Deletion {
                     entry_mode,
@@ -112,14 +149,15 @@ pub fn diff_trees(
                     if entry_mode.is_tree() {
                         return None;
                     }
-                    Some(DiffEntry {
+                    let entry = DiffEntry {
                         path: path.to_string(),
                         change_type: ChangeType::Deleted,
                         old_oid: from_gix_oid(oid),
                         new_oid: GitOid::ZERO,
                         old_mode: Some(convert_entry_mode(entry_mode)),
                         new_mode: None,
-                    })
+                    };
+                    Some((path, entry))
                 }
                 gix::diff::tree::recorder::Change::Modification {
                     previous_entry_mode,
@@ -131,14 +169,15 @@ pub fn diff_trees(
                     if entry_mode.is_tree() {
                         return None;
                     }
-                    Some(DiffEntry {
+                    let entry = DiffEntry {
                         path: path.to_string(),
                         change_type: ChangeType::Modified,
                         old_oid: from_gix_oid(previous_oid),
                         new_oid: from_gix_oid(oid),
                         old_mode: Some(convert_entry_mode(previous_entry_mode)),
                         new_mode: Some(convert_entry_mode(entry_mode)),
-                    })
+                    };
+                    Some((path, entry))
                 }
             }
         })
