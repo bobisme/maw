@@ -104,22 +104,23 @@ maw exec <name> -- git commit -m "feat: ..."
 
 `maw exec` runs any command in the workspace directory. Use this instead of `cd .maw/workspaces/<name> && ...` — it works reliably in sandboxed environments where cd doesn't persist.
 
-### Stale Workspace
+### When Main Moves On
 
-If you see "workspace is stale" (epoch advanced while you were working):
+Merges of other workspaces never change yours. Being behind main ("stale") is
+normal. Your workspace takes main's changes when you want them, or with your next
+git command if that is clean and nothing is uncommitted; maw then names the files
+that changed, so re-read them before editing:
 
 ```bash
-maw ws sync
+maw ws sync <name>
 ```
 
-### Auto-Rebase on Merge
+If your commits conflict with main, every `maw exec <name> -- ...` prints a line
+that starts with `CONFLICT:` until you resolve it. It names the files and the
+command to run.
 
-Every `maw ws merge` automatically rebases all OTHER (sibling) workspaces onto
-the new epoch — files on disk in an active workspace may change while its agent
-is still working. maw prints a one-time NOTE in the affected workspace on its
-next `maw exec`; when you see it, re-read any files you had open before editing
-them again. The merging agent can pass `maw ws merge --no-auto-rebase` to skip
-sibling rebases entirely (siblings then stay stale until they run `maw ws sync`).
+A merge brings a workspace that is behind up to date first. It refuses, with
+nothing changed, if that conflicts or if the workspace has uncommitted changes.
 
 ### Conflicts
 
@@ -127,7 +128,8 @@ Conflicts are state, not failure. List them, then pick a side with `--keep`
 (a workspace name, `epoch`, `both`, or `union`; `PATH=NAME` resolves one file):
 
 ```bash
-maw ws conflicts <name>                 # pre-merge conflicts between workspaces
+maw ws conflicts <name>                 # conflicts with main, or between workspaces
+maw ws sync <name>                      # writes a conflict with main into the files
 maw ws resolve <name> --list            # conflicted files in the workspace
 maw ws resolve <name> --keep epoch      # or: --keep <name> | --keep both | --keep union
 ```

@@ -38,25 +38,33 @@
 //! Every maw process is an explicit program counter ([`Pc`]) whose steps are
 //! interleaved with every other process and with agent actions:
 //!
-//! * `ws merge` ([`ProcSpec::Merge`]) — epoch lock, FF-absorb reconcile
-//!   (`reconcile_epoch_with_branch`: classify → replay committed-ahead
-//!   siblings → `write_epoch_current` → per-FF-sibling epoch-ref write,
-//!   materialize, `set_head`), PREPARE → BUILD → VALIDATE → COMMIT (phase
+//! * `ws merge` ([`ProcSpec::Merge`]) — epoch lock, judge the source against
+//!   the epoch to build on (`plan_absorb`, `judge_sources`: ws try-lock, refuse
+//!   uncommitted work in a source that is behind), FF-absorb
+//!   (`write_epoch_current`), bring the source up to date (`update_sources`),
+//!   PREPARE → BUILD → VALIDATE → COMMIT (phase
 //!   write carrying the bn-38vw `epoch_after` in the SAME atomic journal
 //!   write (bn-3w2b), commit-state write, ONE atomic 2-ref
 //!   CAS via `update_refs_atomic`, or the branch-only `write_ref_cas` path for
-//!   `--into <change>`), sibling auto-rebase (try-lock per sibling), CLEANUP.
+//!   `--into <change>`), CLEANUP. It writes to no other workspace (bn-1gy5s):
+//!   how those stand is only computed, which has no effect on this state.
 //! * `ws sync` ([`ProcSpec::Sync`]) — epoch lock, then ws try-lock, refuse
-//!   dirty, fast-forward checkout or replay, then epoch-ref write.
+//!   dirty, then the update.
 //! * `ws destroy` ([`ProcSpec::Destroy`]) — epoch lock, status, refuse or
 //!   (with `--force`) capture a recovery snapshot, then remove.
 //! * `maw merge promote` ([`ProcSpec::QuarantinePromote`]) — epoch lock,
 //!   then ONE atomic 2-ref CAS of epoch + branch from the quarantine's
 //!   `epoch_before` to its candidate (bn-3w2b); the pre-fix shape (no lock,
 //!   two separate CASes) is [`Mutation::QuarantinePromoteUnlockedSplitCas`].
-//! * `auto_sync_if_stale` ([`ProcSpec::AutoSync`]) — NO epoch lock; ws
-//!   try-lock only around the decision, released before the checkout, with the
-//!   bn-29z8 HEAD CAS + ancestor refusal before the checkout.
+//! * `auto_sync_if_stale` ([`ProcSpec::AutoSync`]) — without commits of its
+//!   own: NO epoch lock; ws try-lock only around the decision, released before
+//!   the checkout, with the bn-29z8 HEAD CAS + ancestor refusal before the
+//!   checkout. With commits: try-lock the epoch, then the workspace, and the
+//!   update (bn-1gy5s).
+//! * The update of a workspace that these three share (`move_to_replay`,
+//!   [`Pc::UFiles`] → [`Pc::UHead`] → [`Pc::URef`]) — re-check HEAD and the
+//!   dirty set, write the files, HEAD CAS, epoch ref. A crash or an agent can
+//!   come between any two.
 //! * Agents (unlocked, always interleavable subject to [`AgentPolicy`]): edit a
 //!   file in a workspace, commit in a workspace, commit directly on the target
 //!   branch (the FF-absorb trigger).
@@ -70,8 +78,9 @@
 //! a live worktree or a recovery ref), [`P_NO_SILENT_REVERT`] (no commit ever
 //! drops an atom its parent had), [`P_WS_COHERENT`] (a quiescent workspace's
 //! epoch ref is an ancestor of its HEAD and its worktree contains HEAD's
-//! content — the precursor of the bn-p3m9/bn-mq3b revert), and
-//! [`P_NO_DEADLOCK`] (the lock wait-for graph is acyclic).
+//! content — the precursor of the bn-p3m9/bn-mq3b revert),
+//! [`P_OTHERS_ALONE`] (no process writes to a workspace that is not its own,
+//! bn-1gy5s), and [`P_NO_DEADLOCK`] (the lock wait-for graph is acyclic).
 //!
 //! # Fidelity notes (what is abstracted away)
 //!
@@ -85,13 +94,14 @@
 //!   recovery at the start of the next `maw ws merge` — all under the epoch
 //!   lock. It is enabled whenever the lock is free, so the checker explores
 //!   it before, between and after every other actor's steps.
-//! * One merge process per configuration (a crashed merge is recovered by
-//!   the *next* invocation, modelled by [`Action::Recover`]).
+//! * A crashed merge is recovered by the *next* invocation, modelled by
+//!   [`Action::Recover`].
 //! * Multi-commit replay is collapsed into a single cherry-pick of the
 //!   `merge-base(base, HEAD)..HEAD` range ([`rebase_onto`]).
 //! * Status/dirty checks immediately followed by a checkout are modelled as
 //!   one atomic step (the real code runs the bn-154g hash detector directly
-//!   before the checkout). The FF-absorb classification → materialization
+//!   before the checkout). So is the fast-forward of a workspace without
+//!   commits (`checkout_detach`: files and HEAD). The judgement → update
 //!   window is NOT atomic in the real code and is not atomic here.
 //! * Content conflicts do not exist in the set semantics; maw's
 //!   conflict-as-data path commits markers and never drops content, so
@@ -244,22 +254,6 @@ pub struct CommitJournal {
     pub candidate: Oid,
 }
 
-/// FF-absorb per-sibling plan (`SiblingPlan` in `reconcile_epoch_with_branch`).
-#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
-pub enum Plan {
-    /// Not touched by the absorb (already at the target, or nonexistent).
-    Untouched,
-    /// Committed-ahead, clean: replay onto the absorbed tip.
-    Replay,
-    /// HEAD at base: materialize, move HEAD, advance the epoch ref. Carries
-    /// the dirty-path mask and HEAD observed at classification time (the
-    /// bn-302v re-check and HEAD CAS compare against `head`; only the legacy
-    /// [`Mutation::FfNoSiblingLockRecheck`] writes with `dirty`).
-    FastForward { dirty: u8, head: Oid },
-    /// bn-mq3b: dirty in a path that is stale against the target — leave it.
-    SkipStaleDirty,
-}
-
 /// Program counter of a process. Merge, sync, destroy and auto-sync steps
 /// share one enum so the state stays a flat, hashable struct.
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
@@ -271,22 +265,23 @@ pub enum Pc {
     /// Killed; locks released, in-memory state lost.
     Crashed,
 
+    // --- the update of a workspace (`move_to_replay`) -----------------------
+    /// Re-check HEAD and the fresh dirty set (bn-302v), then write the files.
+    /// Without commits to replay HEAD moves in the same step.
+    UFiles,
+    /// `set_head_detached_cas(judged HEAD -> replayed tip)`.
+    UHead,
+    /// Write the per-workspace epoch ref (bn-302v: LAST), then release the
+    /// workspace lock.
+    URef,
+
     // --- ws merge ---------------------------------------------------------
-    /// FF-absorb classification (atomic: reads refs + worktree status).
+    /// `plan_absorb` + `judge_sources` (atomic: reads refs + worktree status,
+    /// takes the lock of a source that is behind).
     MReconcile,
-    /// Replay committed-ahead sibling `i` (guarded rebase, ws try-lock).
-    MReplay(u8),
     /// `write_epoch_current(branch)` — plain write under the epoch lock.
     MWriteEpoch,
-    /// FF sibling `i`: write its per-workspace epoch ref (bn-302v: LAST,
-    /// then release the sibling lock).
-    MFfRef(u8),
-    /// FF sibling `i`: try-lock the sibling (skip if held), re-check HEAD and
-    /// the fresh dirty set, then materialize the delta paths (bn-302v).
-    MFfMat(u8),
-    /// FF sibling `i`: `set_head_detached_cas(classified HEAD -> branch)`.
-    MFfHead(u8),
-    /// PREPARE: stale-source check + write merge-state + freeze inputs.
+    /// PREPARE: write merge-state + freeze inputs.
     MPrepare,
     /// BUILD: candidate commit.
     MBuild,
@@ -308,8 +303,6 @@ pub enum Pc {
     MCommitDone,
     /// MUTATION ONLY ([`Mutation::EpochAfterAfterCas`]).
     MLateEpochAfter,
-    /// Sibling auto-rebase of workspace `i`.
-    MAutoRebase(u8),
     /// `advance_merge_state(Cleanup)`.
     MCleanup,
     /// CLEANUP: `update_default_workspace` — check the merge target's
@@ -323,10 +316,8 @@ pub enum Pc {
     /// MUTATION ONLY ([`Mutation::ReversedLockOrder`]): holding the ws lock,
     /// wait for the epoch lock.
     SEpochLock,
-    /// Decide + checkout/replay (holding epoch lock, takes ws lock).
+    /// Decide (holding epoch lock, takes ws lock).
     SDecide,
-    /// Write the per-workspace epoch ref, release locks.
-    SEpochRef,
 
     // --- ws destroy ---------------------------------------------------------
     /// Status + refuse / capture.
@@ -337,10 +328,9 @@ pub enum Pc {
     // --- auto_sync_if_stale -------------------------------------------------
     /// Try-lock, ahead/dirty checks, capture expected HEAD, release lock.
     AGate,
-    /// Dirty re-check + HEAD CAS + ancestor refusal + checkout.
-    ASync,
-    /// Write the per-workspace epoch ref.
-    AEpochRef,
+    /// `replay_before_command`: try-lock the epoch, then the workspace, and
+    /// check everything again.
+    AReplay,
 
     // --- doctor --repair --------------------------------------------------
     /// `classify_drift` + FF safety predicate, under the epoch lock (bn-32g8);
@@ -367,11 +357,11 @@ pub enum Pc {
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub struct Proc {
     pub pc: Pc,
-    /// FF-absorb plans per workspace (merge only).
-    pub plans: Vec<Plan>,
-    /// FF-absorb target (= branch observed at merge start) / epoch read by
-    /// sync & auto-sync.
+    /// The epoch the workspace is brought up to: the one a merge builds on (the
+    /// branch, if it absorbs) / the one sync & auto-sync read.
     pub target: Oid,
+    /// The workspace's commits replayed onto `target`.
+    pub tip: Oid,
     /// Global FF path set `epoch..branch` (merge only).
     pub ff_paths: u8,
     /// Frozen source worktree / base / head at PREPARE (merge only).
@@ -384,7 +374,7 @@ pub struct Proc {
     pub branch_before: Oid,
     /// Build candidate (merge only).
     pub candidate: Oid,
-    /// Expected HEAD captured under the ws lock (auto-sync only).
+    /// The HEAD `tip` was computed from, captured under the ws lock.
     pub head_read: Oid,
 }
 
@@ -392,8 +382,8 @@ impl Proc {
     fn new() -> Self {
         Self {
             pc: Pc::Start,
-            plans: Vec::new(),
             target: 0,
+            tip: 0,
             ff_paths: 0,
             frozen_wt: [0; NPATHS],
             frozen_base: 0,
@@ -410,10 +400,10 @@ impl Proc {
 pub mod ev {
     pub const MERGE_COMMITTED: u16 = 1 << 0;
     pub const FF_ABSORBED: u16 = 1 << 1;
-    pub const SIBLING_FF: u16 = 1 << 2;
-    pub const SIBLING_REPLAYED: u16 = 1 << 3;
-    pub const SKIP_STALE_DIRTY: u16 = 1 << 4;
-    pub const AUTO_REBASED: u16 = 1 << 5;
+    pub const SOURCE_FF: u16 = 1 << 2;
+    pub const SOURCE_REPLAYED: u16 = 1 << 3;
+    pub const DIRTY_SOURCE_REFUSED: u16 = 1 << 4;
+    pub const AUTO_REPLAYED: u16 = 1 << 5;
     pub const SYNCED: u16 = 1 << 6;
     pub const DESTROYED: u16 = 1 << 7;
     pub const AUTO_SYNCED: u16 = 1 << 8;
@@ -453,6 +443,8 @@ pub struct State {
     /// merged commit. The worktree itself is not modelled (fidelity notes);
     /// this bit records the owed checkout.
     pub target_stale: bool,
+    /// Ghost (bn-1gy5s): a process wrote to a workspace that is not its own.
+    pub others_touched: bool,
     /// Ghost: bitset of [`ev`] events that happened.
     pub events: u16,
     /// Ghost: every value `refs/manifold/epoch/current` has ever held.
@@ -510,6 +502,21 @@ impl State {
         id as Oid
     }
 
+    /// Whether `epoch` has something workspace `w` does not have
+    /// (`preview::is_behind`).
+    fn is_behind(&self, w: usize, epoch: Oid) -> bool {
+        !self.is_ancestor_or_eq(epoch, self.ws[w].base)
+            && !self.is_ancestor_or_eq(epoch, self.ws[w].head)
+    }
+
+    /// `backend.status()` repairs an epoch ref that lags behind a HEAD which
+    /// already has the epoch (bn-1qtj).
+    fn heal_base(&mut self, w: usize) {
+        if self.is_ancestor_or_eq(self.epoch, self.ws[w].head) {
+            self.ws[w].base = self.epoch;
+        }
+    }
+
     fn dirty_mask(&self, w: usize) -> u8 {
         diff_paths(self.tree(self.ws[w].head), &self.ws[w].wt)
     }
@@ -565,11 +572,7 @@ pub fn rebase_onto(state: &mut State, w: usize, onto: Oid) -> Oid {
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub enum ProcSpec {
     /// `maw ws merge <src>` (`into_branch_only` = `--into <change>`).
-    Merge {
-        src: u8,
-        into_branch_only: bool,
-        auto_rebase: bool,
-    },
+    Merge { src: u8, into_branch_only: bool },
     /// `maw ws sync <ws>`.
     Sync { ws: u8 },
     /// `maw ws destroy <ws> [--force]`.
@@ -634,21 +637,25 @@ pub enum Mutation {
     /// Destroy `--force` removes the workspace without capturing a snapshot
     /// (G4).
     DestroyWithoutCapture,
-    /// bn-mq3b regression: no per-sibling stale-dirty check; a dirty sibling
-    /// whose dirty path changed in an earlier epoch is fast-forwarded.
+    /// bn-mq3b regression: a workspace with uncommitted work is moved too, and
+    /// keeps its dirty paths as they are.
     NoStaleDirtyGuard,
-    /// bn-rah2 regression: committed-ahead sibling raw-moved to the absorbed
-    /// tip instead of replayed.
+    /// bn-rah2 regression: a workspace with commits is raw-moved to the epoch
+    /// instead of replayed.
     RawMoveInsteadOfReplay,
-    /// bn-p3m9 regression: materialize only the global `epoch..branch` paths.
+    /// bn-p3m9 regression: after an absorb, write only the global
+    /// `epoch..branch` paths.
     GlobalFfPathsOnly,
+    /// Pre-bn-1gy5s sibling auto-rebase: a merge moves every other clean
+    /// workspace onto the new epoch.
+    MergeRebasesOthers,
     /// Epoch ref and branch ref moved by two separate CAS steps (the model's
     /// old shape; real code uses one atomic 2-ref transaction).
     SplitCommitCas,
     /// Pre-bn-38vw: `epoch_after` journaled only AFTER the CAS.
     EpochAfterAfterCas,
     /// Lock-order violation: `ws sync` takes the ws lock (blocking) before
-    /// the epoch lock, and merge waits (blocking) for sibling ws locks.
+    /// the epoch lock, and merge waits (blocking) for its source's ws lock.
     ReversedLockOrder,
     /// Pre-bn-29z8: auto-sync without the HEAD CAS / ancestor refusal.
     AutoSyncNoHeadCas,
@@ -663,12 +670,14 @@ pub enum Mutation {
     /// Pre-bn-3w2b `maw merge promote`: no epoch lock, epoch CAS then a
     /// separate branch CAS.
     QuarantinePromoteUnlockedSplitCas,
-    /// Pre-bn-302v FF-absorb sibling order: the per-workspace epoch ref is
-    /// written FIRST, then materialize, then `set_head`.
-    FfRefBeforeHead,
-    /// Pre-bn-302v FF-absorb sibling write: no sibling lock, no re-check,
-    /// the classification-time dirty mask, unconditional `set_head`.
-    FfNoSiblingLockRecheck,
+    /// Pre-bn-302v order: the per-workspace epoch ref is written FIRST, then
+    /// the files, then HEAD.
+    UpdateRefFirst,
+    /// Pre-bn-1gy5s rebase order: HEAD first, then the files.
+    UpdateHeadFirst,
+    /// Pre-bn-302v update: no re-check of HEAD and the dirty set, and an
+    /// unconditional `set_head`.
+    UpdateNoRecheck,
     /// Pre-bn-302v `doctor --repair`: advances the epoch even while an
     /// unfinished (crashed) `ws merge` journal exists.
     DoctorIgnoresMergeJournal,
@@ -695,8 +704,6 @@ pub struct ProtocolModel {
     pub agent_commits: u8,
     pub trunk_commits: u8,
     pub crashes: u8,
-    /// Allow crashes inside the FF-absorb sibling loop.
-    pub crash_in_ff_absorb: bool,
     /// VALIDATE may fail.
     pub validate_can_fail: bool,
     pub agents: AgentPolicy,
@@ -718,7 +725,6 @@ impl ProtocolModel {
             agent_commits: 1,
             trunk_commits: 0,
             crashes: 0,
-            crash_in_ff_absorb: false,
             validate_can_fail: false,
             agents: AgentPolicy::QUIESCENT,
             mutation: Mutation::None,
@@ -761,6 +767,7 @@ impl ProtocolModel {
             crashes_left: self.crashes,
             stuck: false,
             target_stale: false,
+            others_touched: false,
             events: 0,
             epochs_seen: 0,
             quarantine: None,
@@ -804,39 +811,37 @@ impl ProtocolModel {
 
     // -- agent policy --------------------------------------------------------
 
+    /// The workspace a process may write to.
+    fn own_ws(&self, pid: Pid) -> Option<usize> {
+        match self.procs[pid as usize] {
+            ProcSpec::Merge { src: w, .. }
+            | ProcSpec::Sync { ws: w }
+            | ProcSpec::Destroy { ws: w, .. }
+            | ProcSpec::AutoSync { ws: w } => Some(w as usize),
+            ProcSpec::DoctorRepair | ProcSpec::QuarantinePromote => None,
+        }
+    }
+
     /// Is some running process mid-way through writing workspace `w`?
     fn touching(&self, s: &State, w: usize) -> bool {
-        s.procs
-            .iter()
-            .zip(&self.procs)
-            .any(|(p, spec)| match (spec, p.pc) {
-                (
-                    ProcSpec::Merge { .. },
-                    Pc::MReplay(_)
-                    | Pc::MWriteEpoch
-                    | Pc::MFfRef(_)
-                    | Pc::MFfMat(_)
-                    | Pc::MFfHead(_),
-                ) => matches!(
-                    p.plans.get(w),
-                    Some(Plan::Replay | Plan::FastForward { .. })
-                ),
-                (ProcSpec::Sync { ws }, Pc::SEpochRef) => *ws as usize == w,
-                (ProcSpec::Destroy { ws, .. }, Pc::DRemove) => *ws as usize == w,
-                (ProcSpec::AutoSync { ws }, Pc::ASync | Pc::AEpochRef) => *ws as usize == w,
-                _ => false,
-            })
+        s.procs.iter().enumerate().any(|(pid, p)| {
+            matches!(p.pc, Pc::UFiles | Pc::UHead | Pc::URef | Pc::DRemove)
+                && self.own_ws(pid as Pid) == Some(w)
+        })
     }
 
     // -- process steps -------------------------------------------------------
 
     fn step(&self, s: &mut State, pid: Pid) -> bool {
+        if matches!(s.procs[pid as usize].pc, Pc::UFiles | Pc::UHead | Pc::URef) {
+            self.step_update(s, pid);
+            return true;
+        }
         match self.procs[pid as usize] {
             ProcSpec::Merge {
                 src,
                 into_branch_only,
-                auto_rebase,
-            } => self.step_merge(s, pid, src as usize, into_branch_only, auto_rebase),
+            } => self.step_merge(s, pid, src as usize, into_branch_only),
             ProcSpec::Sync { ws } => self.step_sync(s, pid, ws as usize),
             ProcSpec::Destroy { ws, force } => self.step_destroy(s, pid, ws as usize, force),
             ProcSpec::AutoSync { ws } => self.step_autosync(s, pid, ws as usize),
@@ -845,41 +850,133 @@ impl ProtocolModel {
         }
     }
 
-    fn next_plan_idx(p: &Proc, from: usize, want_replay: bool) -> Option<u8> {
-        (from..p.plans.len())
-            .find(|&i| {
-                if want_replay {
-                    p.plans[i] == Plan::Replay
-                } else {
-                    matches!(p.plans[i], Plan::FastForward { .. })
-                }
-            })
-            .map(|i| i as u8)
+    /// Replay workspace `w` onto `target` without moving it.
+    fn judge(&self, s: &mut State, pid: Pid, w: usize, target: Oid) {
+        let tip = if self.mutation == Mutation::RawMoveInsteadOfReplay {
+            target
+        } else {
+            s.rebase_onto(w, target)
+        };
+        let head = s.ws[w].head;
+        let p = &mut s.procs[pid as usize];
+        p.target = target;
+        p.tip = tip;
+        p.head_read = head;
     }
 
-    /// First step of the FF advance of the next `FastForward` sibling at or
-    /// after `from` (or PREPARE when there is none).
-    fn next_ff(&self, p: &Proc, from: usize) -> Pc {
-        Self::next_plan_idx(p, from, false).map_or(Pc::MPrepare, |i| {
-            if self.mutation == Mutation::FfRefBeforeHead {
-                Pc::MFfRef(i)
-            } else {
-                Pc::MFfMat(i)
+    /// The steps of an update in order. Without commits to replay, the files
+    /// and HEAD are one step (`checkout_detach`).
+    fn update_order(&self, p: &Proc) -> Vec<Pc> {
+        let mut order = match self.mutation {
+            Mutation::UpdateRefFirst => vec![Pc::URef, Pc::UFiles, Pc::UHead],
+            Mutation::UpdateHeadFirst => vec![Pc::UHead, Pc::UFiles, Pc::URef],
+            _ => vec![Pc::UFiles, Pc::UHead, Pc::URef],
+        };
+        if p.tip == p.target {
+            order.retain(|pc| *pc != Pc::UHead);
+        }
+        order
+    }
+
+    fn begin_update(&self, s: &mut State, pid: Pid) {
+        let p = &mut s.procs[pid as usize];
+        p.pc = self.update_order(p)[0];
+    }
+
+    /// `move_to_replay`: one step of bringing the process's workspace to `tip`.
+    fn step_update(&self, s: &mut State, pid: Pid) {
+        let w = self.own_ws(pid).expect("only these update a workspace");
+        let spec = self.procs[pid as usize];
+        let p = s.procs[pid as usize].clone();
+        let order = self.update_order(&p);
+        let at = order
+            .iter()
+            .position(|pc| *pc == p.pc)
+            .expect("an update step");
+        let recheck = self.mutation != Mutation::UpdateNoRecheck;
+        let head_moved = s.ws[w].head != p.head_read;
+        let dirty = s.dirty_mask(w);
+        if at == 0 {
+            // bn-302v: fresh facts, not those of the judgement.
+            let ignores_dirty = !recheck
+                || self.mutation == Mutation::NoStaleDirtyGuard
+                || (self.mutation == Mutation::SyncIgnoresDirty
+                    && matches!(spec, ProcSpec::Sync { .. }));
+            let ignores_head = !recheck
+                || (self.mutation == Mutation::AutoSyncNoHeadCas
+                    && matches!(spec, ProcSpec::AutoSync { .. }));
+            // sync_worktree_to_epoch_inner: a fast-forward to an epoch read
+            // without the epoch lock must not go back behind HEAD (a merge or
+            // a sync may have moved the workspace since).
+            let goes_back = matches!(spec, ProcSpec::AutoSync { .. })
+                && p.tip == p.target
+                && !s.is_ancestor_or_eq(s.ws[w].head, p.target);
+            if !s.ws[w].exists
+                || (dirty != 0 && !ignores_dirty)
+                || ((head_moved || goes_back) && !ignores_head)
+            {
+                s.finish(pid); // refused, nothing written
+                return;
             }
-        })
-    }
-
-    /// bn-302v: leave FF sibling `w` stale (release its lock if held) and
-    /// move on to the next one.
-    fn skip_ff(&self, s: &mut State, pid: Pid, w: usize) -> Pc {
+        }
+        match p.pc {
+            Pc::UFiles => {
+                let tree = *s.tree(p.tip);
+                for (path, atoms) in tree.iter().enumerate() {
+                    let bit = 1 << path;
+                    let left_out = (self.mutation == Mutation::NoStaleDirtyGuard
+                        && dirty & bit != 0)
+                        || (self.mutation == Mutation::GlobalFfPathsOnly
+                            && p.ff_paths != 0
+                            && p.ff_paths & bit == 0);
+                    if !left_out {
+                        s.ws[w].wt[path] = *atoms;
+                    }
+                }
+                if p.tip == p.target {
+                    s.ws[w].head = p.tip;
+                }
+            }
+            Pc::UHead => {
+                if head_moved && recheck {
+                    // The HEAD CAS failed: a commit landed after the re-check.
+                    // HEAD and the epoch ref stay put.
+                    s.finish(pid);
+                    return;
+                }
+                s.ws[w].head = p.tip;
+            }
+            Pc::URef => s.ws[w].base = p.target,
+            pc => unreachable!("update pc {pc:?}"),
+        }
+        if let Some(next) = order.get(at + 1) {
+            s.procs[pid as usize].pc = *next;
+            return;
+        }
         s.release_ws(w, pid);
-        self.next_ff(&s.procs[pid as usize], w + 1)
-    }
-
-    fn next_auto_rebase(s: &State, from: usize, src: usize) -> Pc {
-        (from..s.ws.len())
-            .find(|&i| i != src && s.ws[i].exists)
-            .map_or(Pc::MCleanup, |i| Pc::MAutoRebase(i as u8))
+        let replayed = p.tip != p.target;
+        match spec {
+            ProcSpec::Merge { .. } => {
+                s.events |= if replayed {
+                    ev::SOURCE_REPLAYED
+                } else {
+                    ev::SOURCE_FF
+                };
+                s.procs[pid as usize].pc = Pc::MPrepare;
+            }
+            ProcSpec::Sync { .. } => {
+                s.events |= ev::SYNCED;
+                s.finish(pid);
+            }
+            _ => {
+                s.events |= if replayed {
+                    ev::AUTO_REPLAYED
+                } else {
+                    ev::AUTO_SYNCED
+                };
+                s.finish(pid);
+            }
+        }
     }
 
     fn merge_abort(s: &mut State, pid: Pid) {
@@ -887,14 +984,7 @@ impl ProtocolModel {
         s.finish(pid);
     }
 
-    fn step_merge(
-        &self,
-        s: &mut State,
-        pid: Pid,
-        src: usize,
-        into_branch_only: bool,
-        auto_rebase: bool,
-    ) -> bool {
+    fn step_merge(&self, s: &mut State, pid: Pid, src: usize, into_branch_only: bool) -> bool {
         let i = pid as usize;
         let pc = s.procs[i].pc;
         match pc {
@@ -909,187 +999,69 @@ impl ProtocolModel {
                 // branch_before_oid is read at merge start; FF-absorb targets it.
                 let branch = s.branch;
                 s.procs[i].branch_before = branch;
-                s.procs[i].target = branch;
-                if into_branch_only || s.epoch == branch {
-                    s.procs[i].pc = Pc::MPrepare;
-                    return true;
-                }
-                if !s.is_strict_ancestor(s.epoch, branch) {
-                    s.finish(pid); // bail_diverged: fork divergence
+                let absorb = !into_branch_only && s.epoch != branch;
+                if absorb && !s.is_strict_ancestor(s.epoch, branch) {
+                    s.finish(pid); // fork divergence
                     return true;
                 }
                 // bn-302v: a crashed merge's COMMIT/CLEANUP journal pins
                 // `epoch_before` for its recovery; absorbing now would strand
                 // it. Refuse (PREPARE would refuse this journal anyway).
-                if self.mutation != Mutation::FfAbsorbIgnoresMergeJournal
+                let unfinished = self.mutation != Mutation::FfAbsorbIgnoresMergeJournal
                     && s.merge_state
                         .as_ref()
-                        .is_some_and(|j| matches!(j.phase, JPhase::Commit | JPhase::Cleanup))
-                {
+                        .is_some_and(|j| matches!(j.phase, JPhase::Commit | JPhase::Cleanup));
+                if absorb && unfinished {
                     s.finish(pid);
                     return true;
                 }
-                let ff_paths = diff_paths(s.tree(s.epoch), s.tree(branch));
-                // evaluate_ff_safety: any workspace touching an FF path blocks.
-                for w in 0..s.ws.len() {
-                    if !s.ws[w].exists {
-                        continue;
-                    }
-                    let base_t = s.tree(s.ws[w].base);
-                    let touched =
-                        diff_paths(base_t, &s.ws[w].wt) | diff_paths(base_t, s.tree(s.ws[w].head));
-                    if touched & ff_paths != 0 {
-                        s.finish(pid);
-                        return true;
-                    }
-                }
-                // Classify every sibling (SiblingPlan).
-                let mut plans = vec![Plan::Untouched; s.ws.len()];
-                for (w, plan) in plans.iter_mut().enumerate() {
-                    let ws = &s.ws[w];
-                    if !ws.exists || ws.base == branch {
-                        continue;
-                    }
-                    let dirty = s.dirty_mask(w);
-                    if ws.head == ws.base {
-                        let stale = dirty & diff_paths(s.tree(ws.head), s.tree(branch));
-                        *plan = if stale != 0 && self.mutation != Mutation::NoStaleDirtyGuard {
-                            Plan::SkipStaleDirty
-                        } else {
-                            Plan::FastForward {
-                                dirty,
-                                head: ws.head,
-                            }
-                        };
-                    } else if dirty != 0 {
-                        // committed-ahead + dirty: blocks the whole absorb.
-                        s.finish(pid);
-                        return true;
-                    } else {
-                        *plan = Plan::Replay;
-                    }
-                }
-                if plans.contains(&Plan::SkipStaleDirty) {
-                    s.events |= ev::SKIP_STALE_DIRTY;
-                }
-                let p = &mut s.procs[i];
-                p.plans = plans;
-                p.ff_paths = ff_paths;
-                p.pc = Self::next_plan_idx(p, 0, true).map_or(Pc::MWriteEpoch, Pc::MReplay);
-            }
-            Pc::MReplay(w) => {
-                let w = w as usize;
-                if !s.ws_lock_free_for(w, pid) {
-                    if self.mutation == Mutation::ReversedLockOrder {
-                        return false; // blocking wait (mutation)
-                    }
-                    s.finish(pid); // try-lock failed: replay error aborts the absorb
+                // judge_sources: against the epoch the merge will build on.
+                let build_on = if absorb { branch } else { s.epoch };
+                if !s.ws[src].exists {
+                    s.finish(pid);
                     return true;
                 }
-                if !s.ws[w].exists || s.dirty_mask(w) != 0 {
-                    s.finish(pid); // rebase refuses a dirty worktree → absorb aborted
-                    return true;
+                if s.is_behind(src, build_on) {
+                    if !s.ws_lock_free_for(src, pid) {
+                        if self.mutation == Mutation::ReversedLockOrder {
+                            return false; // blocking wait (mutation)
+                        }
+                        s.finish(pid); // "Another rebase is in progress"
+                        return true;
+                    }
+                    if s.dirty_mask(src) != 0 && self.mutation != Mutation::NoStaleDirtyGuard {
+                        s.events |= ev::DIRTY_SOURCE_REFUSED;
+                        s.finish(pid); // "commit them"
+                        return true;
+                    }
+                    if unfinished {
+                        s.finish(pid); // do not move the source first
+                        return true;
+                    }
+                    s.ws_lock[src] = Some(pid);
+                    self.judge(s, pid, src, build_on);
                 }
-                let target = s.procs[i].target;
-                if self.mutation == Mutation::RawMoveInsteadOfReplay {
-                    s.ws[w].head = target;
+                s.procs[i].target = build_on;
+                if absorb {
+                    s.procs[i].ff_paths = diff_paths(s.tree(s.epoch), s.tree(branch));
+                    s.procs[i].pc = Pc::MWriteEpoch;
                 } else {
-                    s.ws[w].head = s.rebase_onto(w, target);
+                    self.after_absorb(s, pid, src);
                 }
-                s.ws[w].wt = *s.tree(s.ws[w].head);
-                s.ws[w].base = target;
-                s.events |= ev::SIBLING_REPLAYED;
-                let p = &mut s.procs[i];
-                p.pc = Self::next_plan_idx(p, w + 1, true).map_or(Pc::MWriteEpoch, Pc::MReplay);
             }
             Pc::MWriteEpoch => {
                 s.epoch = s.procs[i].target;
                 s.events |= ev::FF_ABSORBED;
-                s.procs[i].pc = self.next_ff(&s.procs[i], 0);
-            }
-            Pc::MFfRef(w) => {
-                let wu = w as usize;
-                s.ws[wu].base = s.procs[i].target;
-                s.procs[i].pc = if self.mutation == Mutation::FfRefBeforeHead {
-                    Pc::MFfMat(w)
-                } else {
-                    s.release_ws(wu, pid);
-                    self.next_ff(&s.procs[i], wu + 1)
-                };
-            }
-            Pc::MFfMat(w) => {
-                let w = w as usize;
-                let target = s.procs[i].target;
-                let Plan::FastForward {
-                    dirty: dirty_classified,
-                    head: head_classified,
-                } = s.procs[i].plans[w]
-                else {
-                    unreachable!("MFfMat only for FastForward plans")
-                };
-                let own = diff_paths(s.tree(s.ws[w].head), s.tree(target));
-                let ff_paths = s.procs[i].ff_paths;
-                let dirty = if self.mutation == Mutation::FfNoSiblingLockRecheck {
-                    dirty_classified
-                } else {
-                    // bn-302v: try-lock the sibling (a held lock means another
-                    // maw process is rewriting it: skip, leave it stale), then
-                    // re-run the classifier on fresh facts.
-                    if !s.ws_lock_free_for(w, pid) {
-                        s.procs[i].pc = self.skip_ff(s, pid, w);
-                        return true;
-                    }
-                    s.ws_lock[w] = Some(pid);
-                    let dirty = s.dirty_mask(w);
-                    // The stale-dirty part is the same production
-                    // `classify_sibling` guard as at classification, so
-                    // `NoStaleDirtyGuard` removes it here too.
-                    let stale = dirty & (own | ff_paths) != 0
-                        && self.mutation != Mutation::NoStaleDirtyGuard;
-                    if !s.ws[w].exists || s.ws[w].head != head_classified || stale {
-                        s.procs[i].pc = self.skip_ff(s, pid, w);
-                        return true;
-                    }
-                    dirty
-                };
-                // sync_ff_paths_in_worktree: ff_paths ∪ (own HEAD→target delta
-                // minus the dirty paths).
-                let to_apply = if self.mutation == Mutation::GlobalFfPathsOnly {
-                    ff_paths
-                } else {
-                    ff_paths | (own & !dirty)
-                };
-                let tt = *s.tree(target);
-                for (p, t) in tt.iter().enumerate() {
-                    if to_apply & (1 << p) != 0 {
-                        s.ws[w].wt[p] = *t;
-                    }
-                }
-                s.procs[i].pc = Pc::MFfHead(w as u8);
-            }
-            Pc::MFfHead(w) => {
-                let wu = w as usize;
-                let Plan::FastForward { head, .. } = s.procs[i].plans[wu] else {
-                    unreachable!("MFfHead only for FastForward plans")
-                };
-                if self.mutation != Mutation::FfNoSiblingLockRecheck && s.ws[wu].head != head {
-                    // bn-302v HEAD CAS failed (a commit landed after the
-                    // re-check): HEAD and the epoch ref stay put.
-                    s.procs[i].pc = self.skip_ff(s, pid, wu);
-                    return true;
-                }
-                s.ws[wu].head = s.procs[i].target;
-                s.events |= ev::SIBLING_FF;
-                s.procs[i].pc = if self.mutation == Mutation::FfRefBeforeHead {
-                    s.release_ws(wu, pid);
-                    self.next_ff(&s.procs[i], wu + 1)
-                } else {
-                    Pc::MFfRef(w)
-                };
+                self.after_absorb(s, pid, src);
             }
             Pc::MPrepare => {
-                // stale_merge_sources + run_prepare_phase.
-                if !s.ws[src].exists || s.ws[src].base != s.epoch || s.merge_state.is_some() {
+                // run_prepare_phase.
+                if !s.ws[src].exists || s.merge_state.is_some() {
+                    s.finish(pid);
+                    return true;
+                }
+                s.heal_base(src);
+                if s.ws[src].base != s.epoch {
                     s.finish(pid);
                     return true;
                 }
@@ -1163,8 +1135,6 @@ impl ProtocolModel {
                 }
                 s.procs[i].pc = if pc == Pc::MEpochAfter {
                     Pc::MCommitState
-                } else if auto_rebase && !into_branch_only {
-                    Self::next_auto_rebase(s, 0, src)
                 } else {
                     Pc::MCleanup
                 };
@@ -1226,35 +1196,14 @@ impl ProtocolModel {
                 if let Some(c) = s.commit_state.as_mut() {
                     c.committed = true;
                 }
+                if self.mutation == Mutation::MergeRebasesOthers {
+                    Self::rebase_others(s, src, s.epoch);
+                }
                 s.procs[i].pc = if self.mutation == Mutation::EpochAfterAfterCas {
                     Pc::MLateEpochAfter
-                } else if auto_rebase && !into_branch_only {
-                    Self::next_auto_rebase(s, 0, src)
                 } else {
                     Pc::MCleanup
                 };
-            }
-            Pc::MAutoRebase(w) => {
-                let w = w as usize;
-                let cand = s.procs[i].candidate;
-                if !s.ws_lock_free_for(w, pid) {
-                    if self.mutation == Mutation::ReversedLockOrder {
-                        return false; // blocking wait (mutation)
-                    }
-                    // SkippedLocked
-                } else if s.ws[w].exists && s.dirty_mask(w) == 0 && s.ws[w].base != cand {
-                    // SkippedDirty handled by the guard above; otherwise
-                    // fast-forward (HEAD at base) or guarded replay.
-                    if s.ws[w].head == s.ws[w].base {
-                        s.ws[w].head = cand;
-                    } else {
-                        s.ws[w].head = s.rebase_onto(w, cand);
-                    }
-                    s.ws[w].wt = *s.tree(s.ws[w].head);
-                    s.ws[w].base = cand;
-                    s.events |= ev::AUTO_REBASED;
-                }
-                s.procs[i].pc = Self::next_auto_rebase(s, w + 1, src);
             }
             Pc::MCleanup => {
                 if let Some(j) = s.merge_state.as_mut() {
@@ -1273,6 +1222,27 @@ impl ProtocolModel {
             _ => unreachable!("merge pc {pc:?}"),
         }
         true
+    }
+
+    /// The next step once the epoch is the one to build on: a source that is
+    /// behind was judged and locked.
+    fn after_absorb(&self, s: &mut State, pid: Pid, src: usize) {
+        if s.ws_lock[src] == Some(pid) {
+            self.begin_update(s, pid);
+        } else {
+            s.procs[pid as usize].pc = Pc::MPrepare;
+        }
+    }
+
+    /// MUTATION ONLY ([`Mutation::MergeRebasesOthers`]).
+    fn rebase_others(s: &mut State, src: usize, epoch: Oid) {
+        for w in 0..s.ws.len() {
+            if w != src && s.ws[w].exists && s.dirty_mask(w) == 0 && s.is_behind(w, epoch) {
+                s.ws[w].head = s.rebase_onto(w, epoch);
+                s.ws[w].wt = *s.tree(s.ws[w].head);
+                s.ws[w].base = epoch;
+            }
+        }
     }
 
     fn step_sync(&self, s: &mut State, pid: Pid, w: usize) -> bool {
@@ -1307,30 +1277,16 @@ impl ProtocolModel {
                     s.finish(pid); // "Another rebase is in progress"
                     return true;
                 }
-                let ws = &s.ws[w];
-                if !ws.exists || ws.base == s.epoch {
+                if s.ws[w].exists {
+                    s.heal_base(w);
+                }
+                if !s.ws[w].exists || s.ws[w].base == s.epoch {
                     s.finish(pid);
                     return true;
                 }
-                if s.dirty_mask(w) != 0 && self.mutation != Mutation::SyncIgnoresDirty {
-                    s.finish(pid); // refuse: uncommitted changes
-                    return true;
-                }
                 s.ws_lock[w] = Some(pid);
-                let epoch = s.epoch;
-                s.procs[i].target = epoch;
-                if s.ws[w].head == s.ws[w].base {
-                    s.ws[w].head = epoch;
-                } else {
-                    s.ws[w].head = s.rebase_onto(w, epoch);
-                }
-                s.ws[w].wt = *s.tree(s.ws[w].head);
-                s.procs[i].pc = Pc::SEpochRef;
-            }
-            Pc::SEpochRef => {
-                s.ws[w].base = s.procs[i].target;
-                s.events |= ev::SYNCED;
-                s.finish(pid);
+                self.judge(s, pid, w, s.epoch);
+                self.begin_update(s, pid); // refuses uncommitted changes
             }
             pc => unreachable!("sync pc {pc:?}"),
         }
@@ -1388,6 +1344,9 @@ impl ProtocolModel {
             Pc::Start => {
                 // backend.status(): not stale → nothing to do. Reads the
                 // current epoch WITHOUT the epoch lock.
+                if s.ws[w].exists {
+                    s.heal_base(w);
+                }
                 if !s.ws[w].exists || s.ws[w].base == s.epoch {
                     s.finish(pid);
                     return true;
@@ -1396,38 +1355,36 @@ impl ProtocolModel {
                 s.procs[i].pc = Pc::AGate;
             }
             Pc::AGate => {
-                // try-lock; committed-ahead / dirty → skip; capture HEAD;
-                // release the lock before the checkout.
-                if s.ws_lock[w].is_some() || s.ws[w].head != s.ws[w].base || s.dirty_mask(w) != 0 {
+                // try-lock; dirty → skip; capture HEAD; release the lock before
+                // the checkout.
+                if s.ws_lock[w].is_some() || !s.ws[w].exists || s.dirty_mask(w) != 0 {
                     s.finish(pid);
                     return true;
                 }
-                s.procs[i].head_read = s.ws[w].head;
-                s.procs[i].pc = Pc::ASync;
-            }
-            Pc::ASync => {
+                if s.ws[w].head != s.ws[w].base {
+                    s.procs[i].pc = Pc::AReplay;
+                    return true;
+                }
                 // sync_worktree_to_epoch_inner: dirty refusal, HEAD CAS,
                 // ancestor refusal, then checkout_detach(epoch_read).
-                let e = s.procs[i].target;
-                if !s.ws[w].exists || s.dirty_mask(w) != 0 {
+                let p = &mut s.procs[i];
+                p.head_read = s.ws[w].head;
+                p.tip = p.target;
+                self.begin_update(s, pid);
+            }
+            Pc::AReplay => {
+                if s.epoch_lock.is_some() || s.ws_lock[w].is_some() {
+                    s.finish(pid); // the next git command tries again
+                    return true;
+                }
+                if !s.ws[w].exists || !s.is_behind(w, s.epoch) || s.dirty_mask(w) != 0 {
                     s.finish(pid);
                     return true;
                 }
-                if self.mutation != Mutation::AutoSyncNoHeadCas
-                    && (s.ws[w].head != s.procs[i].head_read
-                        || !s.is_ancestor_or_eq(s.ws[w].head, e))
-                {
-                    s.finish(pid); // SkippedHeadMoved / refusal
-                    return true;
-                }
-                s.ws[w].head = e;
-                s.ws[w].wt = *s.tree(e);
-                s.procs[i].pc = Pc::AEpochRef;
-            }
-            Pc::AEpochRef => {
-                s.ws[w].base = s.procs[i].target;
-                s.events |= ev::AUTO_SYNCED;
-                s.finish(pid);
+                s.epoch_lock = Some(pid);
+                s.ws_lock[w] = Some(pid);
+                self.judge(s, pid, w, s.epoch);
+                self.begin_update(s, pid);
             }
             pc => unreachable!("autosync pc {pc:?}"),
         }
@@ -1461,19 +1418,8 @@ impl ProtocolModel {
                     s.finish(pid); // InSync / Diverged: no-op
                     return true;
                 }
-                let ff_paths = diff_paths(s.tree(s.epoch), s.tree(branch));
-                let blocked = s.ws.iter().any(|ws| {
-                    ws.exists && {
-                        let base_t = s.tree(ws.base);
-                        (diff_paths(base_t, &ws.wt) | diff_paths(base_t, s.tree(ws.head)))
-                            & ff_paths
-                            != 0
-                    }
-                });
-                if blocked {
-                    s.finish(pid); // FfBlocked
-                    return true;
-                }
+                // FfBlocked depends on the target's uncommitted edits only
+                // (bn-1gy5s), and the target is assumed clean.
                 // Faithful: the classified OIDs. Mutation: "re-read the OIDs
                 // fresh" — same value at this step, the damage is the missing
                 // lock + plain write below.
@@ -1644,8 +1590,10 @@ impl ProtocolModel {
                 None
             }
             (_, Pc::Start) => other(s.epoch_lock),
-            (ProcSpec::Merge { .. }, Pc::MReplay(w) | Pc::MAutoRebase(w)) if reversed => {
-                other(s.ws_lock[w as usize])
+            (ProcSpec::Merge { src, .. }, Pc::MReconcile)
+                if reversed && s.is_behind(src as usize, s.epoch) =>
+            {
+                other(s.ws_lock[src as usize])
             }
             _ => None,
         }
@@ -1683,6 +1631,9 @@ pub const P_NO_SILENT_REVERT: &str = "no silent revert";
 /// A quiescent existing workspace: epoch ref ⊑ HEAD and HEAD's content ⊆
 /// worktree.
 pub const P_WS_COHERENT: &str = "workspace coherence";
+/// bn-1gy5s: a process writes to its own workspace only. The doctor and a
+/// promote have none, a merge has its source.
+pub const P_OTHERS_ALONE: &str = "other workspaces are left alone";
 /// G3: the epoch and branch refs are never observed split around a merge
 /// candidate (epoch at candidate ⇒ branch contains it, and vice versa).
 pub const P_COMMIT_ATOMIC: &str = "commit atomicity (G3)";
@@ -1738,6 +1689,10 @@ fn prop_ws_coherent(m: &ProtocolModel, s: &State) -> bool {
             || m.touching(s, w)
             || (s.is_ancestor_or_eq(ws.base, ws.head) && tree_subset(s.tree(ws.head), &ws.wt))
     })
+}
+
+fn prop_others_alone(_: &ProtocolModel, s: &State) -> bool {
+    !s.others_touched
 }
 
 fn prop_commit_atomic(m: &ProtocolModel, s: &State) -> bool {
@@ -1823,10 +1778,10 @@ macro_rules! event_prop {
 }
 event_prop!(ev_merge_committed, ev::MERGE_COMMITTED);
 event_prop!(ev_ff_absorbed, ev::FF_ABSORBED);
-event_prop!(ev_sibling_ff, ev::SIBLING_FF);
-event_prop!(ev_sibling_replayed, ev::SIBLING_REPLAYED);
-event_prop!(ev_skip_stale_dirty, ev::SKIP_STALE_DIRTY);
-event_prop!(ev_auto_rebased, ev::AUTO_REBASED);
+event_prop!(ev_source_ff, ev::SOURCE_FF);
+event_prop!(ev_source_replayed, ev::SOURCE_REPLAYED);
+event_prop!(ev_dirty_source_refused, ev::DIRTY_SOURCE_REFUSED);
+event_prop!(ev_auto_replayed, ev::AUTO_REPLAYED);
 event_prop!(ev_synced, ev::SYNCED);
 event_prop!(ev_destroyed, ev::DESTROYED);
 event_prop!(ev_auto_synced, ev::AUTO_SYNCED);
@@ -1851,24 +1806,24 @@ const EVENT_PROPS: &[(u16, &str, PropFn)] = &[
         ev_ff_absorbed,
     ),
     (
-        ev::SIBLING_FF,
-        "sometimes: sibling fast-forwarded",
-        ev_sibling_ff,
+        ev::SOURCE_FF,
+        "sometimes: merge source fast-forwarded",
+        ev_source_ff,
     ),
     (
-        ev::SIBLING_REPLAYED,
-        "sometimes: sibling replayed",
-        ev_sibling_replayed,
+        ev::SOURCE_REPLAYED,
+        "sometimes: merge source replayed",
+        ev_source_replayed,
     ),
     (
-        ev::SKIP_STALE_DIRTY,
-        "sometimes: stale-dirty sibling skipped",
-        ev_skip_stale_dirty,
+        ev::DIRTY_SOURCE_REFUSED,
+        "sometimes: dirty source that is behind refused",
+        ev_dirty_source_refused,
     ),
     (
-        ev::AUTO_REBASED,
-        "sometimes: sibling auto-rebased",
-        ev_auto_rebased,
+        ev::AUTO_REPLAYED,
+        "sometimes: ws replayed before a git command",
+        ev_auto_replayed,
     ),
     (ev::SYNCED, "sometimes: ws synced", ev_synced),
     (ev::DESTROYED, "sometimes: ws destroyed", ev_destroyed),
@@ -1935,16 +1890,7 @@ impl Model for ProtocolModel {
                     if pc == Pc::MValidate && self.validate_can_fail {
                         actions.push(Action::ValidateFail(pid));
                     }
-                    let in_ff = matches!(
-                        pc,
-                        Pc::MReplay(_)
-                            | Pc::MWriteEpoch
-                            | Pc::MFfRef(_)
-                            | Pc::MFfMat(_)
-                            | Pc::MFfHead(_)
-                    );
-                    if s.crashes_left > 0 && pc != Pc::Start && (self.crash_in_ff_absorb || !in_ff)
-                    {
+                    if s.crashes_left > 0 && pc != Pc::Start {
                         actions.push(Action::Crash(pid));
                     }
                 }
@@ -1978,9 +1924,12 @@ impl Model for ProtocolModel {
         let mut s = s.clone();
         match action {
             Action::Step(pid) => {
+                let before = s.ws.clone();
                 if !self.step(&mut s, pid) {
                     return None; // blocked on a lock
                 }
+                let own = self.own_ws(pid);
+                s.others_touched |= (0..s.ws.len()).any(|w| Some(w) != own && s.ws[w] != before[w]);
             }
             Action::ValidateFail(pid) => {
                 Self::merge_abort(&mut s, pid);
@@ -2027,6 +1976,7 @@ impl Model for ProtocolModel {
             Property::<Self>::always(P_NO_LOST_WORK, prop_no_lost_work),
             Property::<Self>::always(P_NO_SILENT_REVERT, prop_no_silent_revert),
             Property::<Self>::always(P_WS_COHERENT, prop_ws_coherent),
+            Property::<Self>::always(P_OTHERS_ALONE, prop_others_alone),
             Property::<Self>::always(P_COMMIT_ATOMIC, prop_commit_atomic),
             Property::<Self>::always(P_JOURNAL_COHERENT, prop_journal_coherent),
             Property::<Self>::always(P_NO_DEADLOCK, prop_no_deadlock),
@@ -2062,7 +2012,6 @@ pub mod configs {
         ProcSpec::Merge {
             src,
             into_branch_only: false,
-            auto_rebase: true,
         }
     }
 
@@ -2080,7 +2029,6 @@ pub mod configs {
                 | ev::DESTROYED_DIRTY
                 | ev::RECOVERED_POST_CAS
                 | ev::RECOVERED_PRE_CAS
-                | ev::AUTO_REBASED
                 | ev::AGENT_COMMIT,
             ..ProtocolModel::new(2)
         }
@@ -2093,7 +2041,6 @@ pub mod configs {
             procs: vec![ProcSpec::Merge {
                 src: 0,
                 into_branch_only: true,
-                auto_rebase: false,
             }],
             agent_edits: 1,
             agent_commits: 1,
@@ -2104,26 +2051,32 @@ pub mod configs {
         }
     }
 
-    /// Step 2: concurrent merge + sync + auto-sync sharing the epoch lock and
-    /// per-workspace locks.
+    /// Step 2: concurrent merge + sync + auto-sync of ONE workspace that is
+    /// behind: each brings it up to date, sharing the epoch lock and its lock.
     pub fn fast_concurrent_actors() -> ProtocolModel {
         ProtocolModel {
             init: InitShape::SiblingBehind,
             procs: vec![
-                merge(0),
+                merge(1),
                 ProcSpec::Sync { ws: 1 },
                 ProcSpec::AutoSync { ws: 1 },
             ],
             agent_edits: 2,
             agent_commits: 1,
             crashes: 1,
-            expect: ev::MERGE_COMMITTED | ev::SYNCED | ev::AUTO_SYNCED | ev::AUTO_REBASED,
+            expect: ev::MERGE_COMMITTED
+                | ev::SYNCED
+                | ev::AUTO_SYNCED
+                | ev::AUTO_REPLAYED
+                | ev::SOURCE_FF
+                | ev::SOURCE_REPLAYED
+                | ev::DIRTY_SOURCE_REFUSED,
             ..ProtocolModel::new(2)
         }
     }
 
     /// Step 2, agents unrestricted: edits and commits may land between any
-    /// two steps of sync / auto-sync / auto-rebase on the same workspace.
+    /// two steps of sync / auto-sync / merge on the same workspace.
     pub fn fast_concurrent_actors_agents_anytime() -> ProtocolModel {
         ProtocolModel {
             agents: AgentPolicy::ANYTIME,
@@ -2153,14 +2106,16 @@ pub mod configs {
         }
     }
 
-    /// Step 3: FF-absorb (trunk commit ahead of the epoch) with a sibling
-    /// more than one epoch behind, agents editing/committing it, and a
-    /// concurrent auto-sync of that sibling (no epoch lock).
+    /// Step 3: FF-absorb (trunk commit ahead of the epoch) by a merge.
+    ///
+    /// Its source is more than one epoch behind, with agents editing/committing
+    /// it and a concurrent auto-sync of it (no epoch lock). Another workspace
+    /// that is behind has its own sync.
     pub fn fast_ff_absorb() -> ProtocolModel {
         ProtocolModel {
             init: InitShape::SiblingBehind,
             procs: vec![
-                merge(0),
+                merge(1),
                 ProcSpec::AutoSync { ws: 1 },
                 ProcSpec::Sync { ws: 2 },
             ],
@@ -2170,9 +2125,9 @@ pub mod configs {
             crashes: 1,
             expect: ev::MERGE_COMMITTED
                 | ev::FF_ABSORBED
-                | ev::SIBLING_FF
-                | ev::SIBLING_REPLAYED
-                | ev::SKIP_STALE_DIRTY
+                | ev::SOURCE_FF
+                | ev::SOURCE_REPLAYED
+                | ev::DIRTY_SOURCE_REFUSED
                 | ev::AUTO_SYNCED
                 | ev::SYNCED,
             ..ProtocolModel::new(3)
@@ -2184,7 +2139,7 @@ pub mod configs {
         ProtocolModel {
             init: InitShape::SiblingBehind,
             procs: vec![
-                merge(0),
+                merge(1),
                 ProcSpec::Sync { ws: 1 },
                 ProcSpec::AutoSync { ws: 2 },
                 ProcSpec::Destroy { ws: 2, force: true },
@@ -2231,47 +2186,44 @@ pub mod configs {
         }
     }
 
-    /// FF-absorb with agents acting at ANY time, racing the sibling loop.
+    /// FF-absorb with agents acting at ANY time, racing the source's update.
     ///
-    /// Was a residual before bn-302v (sibling lock + re-check +
-    /// HEAD CAS); the pre-fix shape is [`Mutation::FfNoSiblingLockRecheck`].
+    /// Was a residual before bn-302v (lock + re-check + HEAD CAS); the pre-fix
+    /// shape is [`Mutation::UpdateNoRecheck`].
     pub fn fast_ff_absorb_agents_anytime() -> ProtocolModel {
         ProtocolModel {
             agents: AgentPolicy::ANYTIME,
             crashes: 0,
-            expect: ev::FF_ABSORBED | ev::SIBLING_FF | ev::AGENT_COMMIT | ev::MERGE_COMMITTED,
+            expect: ev::FF_ABSORBED
+                | ev::SOURCE_FF
+                | ev::SOURCE_REPLAYED
+                | ev::AGENT_COMMIT
+                | ev::MERGE_COMMITTED,
             ..fast_ff_absorb()
         }
     }
 
-    /// FF-absorb with crashes allowed inside the sibling loop.
+    /// FF-absorb by one merge, with crashes, also inside the source's update.
     ///
-    /// Was a residual before bn-302v (epoch ref written last); the pre-fix shape is
-    /// [`Mutation::FfRefBeforeHead`].
-    pub fn fast_ff_absorb_crash_in_loop() -> ProtocolModel {
+    /// Was a residual before bn-302v (epoch ref written last); the pre-fix
+    /// shape is [`Mutation::UpdateRefFirst`].
+    pub fn fast_ff_absorb_crash_in_update() -> ProtocolModel {
         ProtocolModel {
-            crash_in_ff_absorb: true,
-            procs: vec![merge(0)],
-            expect: ev::FF_ABSORBED | ev::SIBLING_FF | ev::MERGE_COMMITTED,
+            procs: vec![merge(1)],
+            expect: ev::FF_ABSORBED | ev::SOURCE_FF | ev::SOURCE_REPLAYED | ev::MERGE_COMMITTED,
             ..fast_ff_absorb()
         }
     }
 
-    /// As [`fast_ff_absorb_crash_in_loop`], plus a second `ws merge`.
+    /// As [`fast_ff_absorb_crash_in_update`], plus a second `ws merge` of the
+    /// same workspace.
     ///
-    /// The second merge is of the sibling; pre-bn-302v the leading epoch ref turned into a
-    /// silent revert of the absorbed range.
-    pub fn fast_ff_absorb_crash_then_merge_sibling() -> ProtocolModel {
+    /// With the epoch ref or HEAD written before the files, it silently
+    /// reverted the absorbed range.
+    pub fn fast_ff_absorb_crash_then_merge_again() -> ProtocolModel {
         ProtocolModel {
-            procs: vec![
-                merge(0),
-                ProcSpec::Merge {
-                    src: 1,
-                    into_branch_only: false,
-                    auto_rebase: false,
-                },
-            ],
-            ..fast_ff_absorb_crash_in_loop()
+            procs: vec![merge(1), merge(1)],
+            ..fast_ff_absorb_crash_in_update()
         }
     }
 
@@ -2331,7 +2283,6 @@ pub mod configs {
             procs: vec![ProcSpec::Merge {
                 src: 0,
                 into_branch_only: true,
-                auto_rebase: false,
             }],
             ..fast_merge_crash_recover_racing_trunk()
         }
@@ -2371,33 +2322,44 @@ mod tests {
     }
 
     #[test]
-    fn ff_absorb_happy_path_fast_forwards_behind_sibling() {
-        // SiblingBehind: ws1 at c0, epoch c1; trunk commit on path 1; merge ws0.
+    fn ff_absorb_happy_path_updates_the_source_and_leaves_the_other_alone() {
+        // SiblingBehind: ws1 and ws2 at c0, epoch c1; trunk commit on path 1;
+        // merge ws1, which has a commit.
         let m = ProtocolModel {
             init: InitShape::SiblingBehind,
             procs: vec![ProcSpec::Merge {
-                src: 0,
+                src: 1,
                 into_branch_only: false,
-                auto_rebase: true,
             }],
             trunk_commits: 1,
-            ..ProtocolModel::new(2)
+            ..ProtocolModel::new(3)
         };
         let mut s = m.initial_state();
-        s = m.next_state(&s, Action::TrunkCommit(1)).unwrap();
+        let other = s.ws[2].clone();
+        for action in [
+            Action::TrunkCommit(1),
+            Action::Edit { ws: 1, path: 0 },
+            Action::AgentCommit(1),
+        ] {
+            s = m.next_state(&s, action).unwrap();
+        }
         let branch = s.branch;
+        let work = s.ws[1].wt;
         for _ in 0..3 {
-            s = m.next_state(&s, Action::Step(0)).unwrap(); // lock, reconcile, write epoch
+            s = m.next_state(&s, Action::Step(0)).unwrap(); // lock, judge, write epoch
         }
         assert_eq!(s.epoch, branch);
-        // Both workspaces are FF siblings (the merge source is a sibling of
-        // the absorb too): ref, materialize, head for ws0 then ws1.
-        for _ in 0..6 {
-            s = m.next_state(&s, Action::Step(0)).unwrap();
+        assert_eq!(s.ws_lock[1], Some(0));
+        for _ in 0..3 {
+            s = m.next_state(&s, Action::Step(0)).unwrap(); // files, HEAD, epoch ref
         }
         assert_eq!(s.procs[0].pc, Pc::MPrepare);
-        assert_eq!(s.ws[1].head, branch);
+        assert_eq!(s.ws_lock[1], None);
         assert_eq!(s.ws[1].base, branch);
-        assert_eq!(s.ws[1].wt, *s.tree(branch));
+        assert_eq!(s.commits[s.ws[1].head as usize].parents[0], Some(branch));
+        assert!(tree_subset(&work, &s.ws[1].wt));
+        assert!(tree_subset(s.tree(branch), &s.ws[1].wt));
+        assert_eq!(s.ws[2], other);
+        assert!(!s.others_touched);
     }
 }

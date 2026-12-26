@@ -4,22 +4,13 @@
 //! COMMITS conflict markers and does not stop-uncommitted or change the
 //! exit code (see `tests/conflict_state_truth.rs`, locked in there too).
 //!
-//! bn-2cvx: sibling auto-rebase must flag when the epoch range a sibling was
-//! just replayed over touches a path the sibling itself also touches — a
-//! textually clean rebase is not the same as a semantically safe one.
+//! bn-2cvx: a merge, and the replay before a workspace's next git command, must
+//! flag when main changed a path the workspace itself also touches — a
+//! textually clean replay is not the same as a semantically safe one.
 
 mod manifold_common;
 
 use manifold_common::TestRepo;
-
-fn notice_path(repo: &TestRepo, ws: &str) -> std::path::PathBuf {
-    repo.root()
-        .join(".manifold")
-        .join("artifacts")
-        .join("ws")
-        .join(ws)
-        .join("auto-rebase-notice.json")
-}
 
 // ---------------------------------------------------------------------------
 // Shared setups
@@ -50,11 +41,10 @@ fn setup_pending_new_conflict(repo: &TestRepo) {
     ]);
 }
 
-/// Drive a quiet sibling auto-rebase that commits a structured conflict into
-/// workspace `b` (mirrors `tests/conflict_state_truth.rs`'s helper of the
+/// Commit a structured conflict into workspace `b` by syncing it (mirrors `tests/conflict_state_truth.rs`'s helper of the
 /// same shape — duplicated here since integration test binaries can't share
 /// private helpers across files).
-fn setup_committed_conflict_via_auto_rebase(repo: &TestRepo) {
+fn setup_committed_conflict_via_sync(repo: &TestRepo) {
     repo.seed_files(&[("shared.txt", "line1\nshared\nline3\n")]);
 
     repo.maw_ok(&["ws", "create", "a"]);
@@ -74,16 +64,18 @@ fn setup_committed_conflict_via_auto_rebase(repo: &TestRepo) {
         "merge a",
     ]);
 
+    // The merge leaves `b` alone (bn-1gy5s); its own sync writes the conflict.
+    repo.maw_ok(&["ws", "sync", "b"]);
     let sidecar = repo
         .read_conflict_tree_sidecar("b")
-        .expect("auto-rebase should write conflict-tree.json for 'b'");
+        .expect("the sync should write conflict-tree.json for 'b'");
     let conflicts = sidecar
         .get("conflicts")
         .and_then(|v| v.as_object())
         .expect("sidecar should have a conflicts object");
     assert!(
         !conflicts.is_empty(),
-        "precondition: auto-rebase must record a conflict for 'b'"
+        "precondition: the sync must record a conflict for 'b'"
     );
 }
 
@@ -148,14 +140,17 @@ fn sync_new_conflict_prints_warning_to_stdout_and_stderr_and_exits_zero() {
 #[test]
 fn sync_residual_conflict_prints_warning_to_stdout_and_stderr_and_exits_zero() {
     let repo = TestRepo::new();
-    setup_committed_conflict_via_auto_rebase(&repo);
+    setup_committed_conflict_via_sync(&repo);
     advance_epoch_without_touching_b(&repo);
 
-    // Manual sync replays b's already-conflicted commit onto the newer
-    // epoch. The replay itself introduces no NEW conflict, but committed
-    // conflict content is still sitting in HEAD (bn-21cj's "residual"
-    // branch) — must still be loud.
+    // b is behind again, but its conflict is still open: the sync does not
+    // replay the markers (bn-1gy5s), and must be loud about it.
+    let before = (repo.workspace_head("b"), repo.read_file("b", "shared.txt"));
     let out = repo.maw_raw(&["ws", "sync", "b"]);
+    assert_eq!(
+        (repo.workspace_head("b"), repo.read_file("b", "shared.txt")),
+        before
+    );
     assert!(
         out.status.success(),
         "residual-conflict sync must still exit 0; stdout: {}\nstderr: {}",
@@ -166,7 +161,8 @@ fn sync_residual_conflict_prints_warning_to_stdout_and_stderr_and_exits_zero() {
     let stderr = String::from_utf8_lossy(&out.stderr);
 
     assert!(
-        stdout.contains("WARNING: Rebase complete") && stdout.contains("unresolved conflict"),
+        stdout.contains("WARNING: Workspace 'b' was not synced")
+            && stdout.contains("unresolved conflict"),
         "stdout:\n{stdout}"
     );
     assert!(
@@ -174,7 +170,7 @@ fn sync_residual_conflict_prints_warning_to_stdout_and_stderr_and_exits_zero() {
         "stdout must still name the conflicted path; got:\n{stdout}"
     );
     assert!(
-        stderr.contains("WARNING: Rebase complete") && stderr.contains("shared.txt"),
+        stderr.contains("WARNING: Workspace 'b' was not synced") && stderr.contains("shared.txt"),
         "residual-conflict summary must be duplicated to stderr; stderr:\n{stderr}"
     );
 }
@@ -182,13 +178,10 @@ fn sync_residual_conflict_prints_warning_to_stdout_and_stderr_and_exits_zero() {
 #[test]
 fn sync_up_to_date_with_residual_conflicts_warns_on_stderr() {
     let repo = TestRepo::new();
-    setup_committed_conflict_via_auto_rebase(&repo);
-    advance_epoch_without_touching_b(&repo);
+    // This syncs b: no longer stale, but with the conflict committed.
+    setup_committed_conflict_via_sync(&repo);
 
-    // First sync clears staleness but leaves the conflict committed.
-    repo.maw_ok(&["ws", "sync", "b"]);
-
-    // Second sync hits the "not stale, but conflicted" pre-flight branch
+    // A second sync hits the "not stale, but conflicted" pre-flight branch
     // (sync/mod.rs), not the rebase machinery at all.
     let out = repo.maw_raw(&["ws", "sync", "b"]);
     assert!(
@@ -218,7 +211,7 @@ fn sync_up_to_date_with_residual_conflicts_warns_on_stderr() {
 #[test]
 fn sync_format_json_reports_residual_conflicts() {
     let repo = TestRepo::new();
-    setup_committed_conflict_via_auto_rebase(&repo);
+    setup_committed_conflict_via_sync(&repo);
     advance_epoch_without_touching_b(&repo);
 
     let out = repo.maw_raw(&["ws", "sync", "b", "--format", "json"]);
@@ -330,8 +323,7 @@ fn merge_summary_notes_sibling_conflicts() {
     repo.add_file("b", "shared.txt", "line1\nFROM_B\nline3\n");
     repo.git_in_workspace("b", &["commit", "-aqm", "b-change"]);
 
-    // Default auto-rebase is on: merging 'a' auto-rebases 'b' straight into
-    // a conflict.
+    // Merging 'a' makes 'b' conflict with main.
     let out = repo.maw_raw(&[
         "ws",
         "merge",
@@ -350,15 +342,15 @@ fn merge_summary_notes_sibling_conflicts() {
     let stdout = String::from_utf8_lossy(&out.stdout);
 
     assert!(
-        stdout.contains("CONFLICT: rebased with"),
-        "auto-rebase line must use the distinct CONFLICT: tag; got:\n{stdout}"
+        stdout.contains("CONFLICT: 1 file(s) conflict with main since 1 merge ago: shared.txt"),
+        "b's line must use the distinct CONFLICT: tag; got:\n{stdout}"
     );
     assert!(
-        stdout.contains("resolve: maw ws resolve b --list"),
-        "auto-rebase line must include the exact resolve command; got:\n{stdout}"
+        stdout.contains("resolve: maw ws sync b"),
+        "b's line must include the exact command to resolve it; got:\n{stdout}"
     );
     assert!(
-        stdout.contains("NOTE: 1 sibling workspace(s) now have conflicts: b"),
+        stdout.contains("NOTE: 1 other workspace(s) conflict with main: b (shared.txt)"),
         "merge's final summary must bubble up the sibling conflict; got:\n{stdout}"
     );
 }
@@ -402,13 +394,13 @@ fn merge_format_json_reports_sibling_conflicts() {
 }
 
 // ---------------------------------------------------------------------------
-// bn-2cvx: auto-rebase overlap hint
+// bn-2cvx: overlap hint
 // ---------------------------------------------------------------------------
 
 #[test]
-fn auto_rebase_overlap_hint_present_when_ranges_overlap() {
+fn overlap_hint_present_when_ranges_overlap() {
     let repo = TestRepo::new();
-    // Both sides touch shared.txt, but on DIFFERENT lines — the rebase is
+    // Both sides touch shared.txt, but on DIFFERENT lines — the replay is
     // textually clean, but the path overlaps with what the merge changed.
     repo.seed_files(&[("shared.txt", "line1\nline2\nline3\n")]);
     repo.maw_ok(&["ws", "create", "merger"]);
@@ -436,43 +428,35 @@ fn auto_rebase_overlap_hint_present_when_ranges_overlap() {
     let stdout = String::from_utf8_lossy(&out.stdout);
 
     assert!(
-        stdout.contains("rebased clean"),
-        "sib should rebase cleanly (no textual conflict); got:\n{stdout}"
+        stdout.contains("sib — behind, takes main's changes cleanly"),
+        "sib should replay cleanly (no textual conflict); got:\n{stdout}"
     );
     assert!(
-        !stdout.contains("CONFLICT: rebased"),
+        !stdout.contains("CONFLICT:"),
         "this scenario must not produce a textual conflict; got:\n{stdout}"
     );
     assert!(
-        stdout.contains("replayed over commits touching 1 file(s) this workspace also touches"),
-        "overlap hint must be appended to the clean rebase line; got:\n{stdout}"
+        stdout.contains("main changed 1 file(s) this workspace also touches"),
+        "overlap hint must be appended to sib's line; got:\n{stdout}"
     );
     assert!(
         stdout.contains("re-run its tests before merging"),
         "got:\n{stdout}"
     );
 
-    // Notice JSON must carry the same hint for the sibling's owner.
-    let raw = std::fs::read_to_string(notice_path(&repo, "sib")).expect("notice file exists");
-    let json: serde_json::Value = serde_json::from_str(&raw).expect("valid JSON");
-    assert_eq!(json["overlap"]["count"].as_u64(), Some(1));
-    let sample = json["overlap"]["sample_paths"]
-        .as_array()
-        .expect("sample_paths array");
-    assert!(sample.iter().any(|p| p.as_str() == Some("shared.txt")));
-
-    // And the rendered notice (next `maw exec sib -- ...`) mentions it too.
+    // The sibling's owner is told too, when its next git command takes the
+    // change. (The JSON is covered in `merge_json_completeness_bn_20fp.rs`.)
     let exec_out = repo.maw_raw_exact(&["exec", "sib", "--", "git", "status", "--short"]);
     assert!(exec_out.status.success());
     let exec_stderr = String::from_utf8_lossy(&exec_out.stderr);
     assert!(
         exec_stderr.contains("re-run its tests before merging"),
-        "exec notice must render the overlap hint; stderr:\n{exec_stderr}"
+        "exec must render the overlap hint; stderr:\n{exec_stderr}"
     );
 }
 
 #[test]
-fn auto_rebase_overlap_hint_absent_when_disjoint() {
+fn overlap_hint_absent_when_disjoint() {
     let repo = TestRepo::new();
     repo.seed_files(&[("a.txt", "a\n"), ("b.txt", "b\n")]);
     repo.maw_ok(&["ws", "create", "merger"]);
@@ -494,16 +478,19 @@ fn auto_rebase_overlap_hint_absent_when_disjoint() {
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
 
-    assert!(stdout.contains("rebased clean"), "got:\n{stdout}");
     assert!(
-        !stdout.contains("replayed over commits touching"),
+        stdout.contains("sib — behind, takes main's changes cleanly"),
+        "got:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains("this workspace also touches"),
         "disjoint touched-paths must not produce an overlap hint; got:\n{stdout}"
     );
 
-    let raw = std::fs::read_to_string(notice_path(&repo, "sib")).expect("notice file exists");
-    let json: serde_json::Value = serde_json::from_str(&raw).expect("valid JSON");
+    let exec_out = repo.maw_raw_exact(&["exec", "sib", "--", "git", "status", "--short"]);
+    let exec_stderr = String::from_utf8_lossy(&exec_out.stderr);
     assert!(
-        json.get("overlap").is_none() || json["overlap"].is_null(),
-        "overlap must be absent when touched-path sets are disjoint: {json}"
+        exec_stderr.contains("a.txt") && !exec_stderr.contains("this workspace also touches"),
+        "overlap must be absent when touched-path sets are disjoint; stderr:\n{exec_stderr}"
     );
 }

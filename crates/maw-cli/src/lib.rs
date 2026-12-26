@@ -15,6 +15,7 @@ pub mod error;
 pub mod exec;
 pub mod format;
 pub mod fsck;
+pub mod git_env;
 pub mod init;
 #[cfg(feature = "lfs")]
 pub mod lfs_push;

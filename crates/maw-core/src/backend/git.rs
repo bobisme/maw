@@ -483,7 +483,7 @@ impl WorkspaceBackend for GitWorktreeBackend {
             // Note: staleness is checked against `epoch` (creation epoch), not
             // HEAD, because HEAD may have advanced via agent commits.
             //
-            // bn-1qtj: before the normal stale/active decision, check for a
+            // bn-1qtj: before the normal stale/active decision, look for a
             // lagging epoch ref. The ref can be stale (pointing to an older OID
             // than `current`) while HEAD is already AT or PAST the current epoch
             // — this happens when a previous `sync_worktree_to_epoch_inner`
@@ -510,18 +510,11 @@ impl WorkspaceBackend for GitWorktreeBackend {
                     && (head_epoch == *current
                         || self.is_ancestor(current.as_str(), head_epoch.as_str()))
                 {
-                    // Epoch ref lags but HEAD is at/past the current epoch.
-                    // Repair the ref best-effort and use `current` as the base.
-                    tracing::debug!(
-                        workspace = %name_str,
-                        stale_ref = %epoch,
-                        current = %current,
-                        head = %head_epoch,
-                        "self-healing lagging epoch ref"
-                    );
-                    if let Ok(repair_oid) = GitOid::new(current.as_str()) {
-                        let _ = manifold_refs::write_ref(&self.root, &epoch_ref, &repair_oid);
-                    }
+                    // Epoch ref lags but HEAD is at/past the current epoch:
+                    // `current` is the base. The ref itself is repaired by
+                    // `status()`, i.e. by a command about this workspace. A
+                    // merge lists every workspace and must not write to one
+                    // that is not part of it (bn-1gy5s).
                     current.clone()
                 } else {
                     epoch

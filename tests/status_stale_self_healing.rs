@@ -147,42 +147,47 @@ fn status_json_lists_integrate_ready_workspaces() {
     );
 }
 
-/// SG4 / bn-221b — when a workspace is BOTH committed-ahead AND
-/// stale, it appears in `stale_workspaces` only (the stale fix must
-/// be applied first). This prevents the agent from running
-/// `maw ws merge` on a stale base and falling into the cluster
-/// pattern we are trying to eliminate.
+/// SG4 / bn-221b — `integrate_ready` names a workspace only if the merge would
+/// work. One that is BOTH committed-ahead AND stale is ready since bn-1gy5s
+/// (the merge brings it up to date), unless its commits conflict with main.
+/// Both kinds are in `stale_workspaces`.
 #[test]
-fn status_json_stale_takes_priority_over_integrate_ready() {
+fn status_json_integrate_ready_lists_stale_work_unless_it_conflicts() {
     let repo = TestRepo::new();
+    repo.seed_files(&[("shared.txt", "base\n")]);
 
-    repo.maw_ok(&["ws", "create", "alice"]);
-    repo.add_file("alice", "feature.txt", "alice feature\n");
-    let ws_path = repo.workspace_path("alice");
-    manifold_common::git_ok(&ws_path, &["add", "-A"]);
-    manifold_common::git_ok(&ws_path, &["commit", "-m", "feat: bn-221b alice committed"]);
+    for (ws, file) in [("alice", "feature.txt"), ("bob", "shared.txt")] {
+        repo.maw_ok(&["ws", "create", ws]);
+        repo.add_file(ws, file, &format!("{ws}\n"));
+        repo.git_in_workspace(ws, &["add", "-A"]);
+        repo.git_in_workspace(ws, &["commit", "-qm", "feat: bn-221b committed"]);
+    }
 
-    // Advance the epoch so alice goes stale WITH committed work.
-    repo.add_file("default", "advance.txt", "advance\n");
+    // Advance the epoch so both go stale WITH committed work.
+    repo.add_file("default", "shared.txt", "advance\n");
     repo.advance_epoch("chore: advance for priority test");
 
     let json = status_json(&repo);
-
-    let stale = json["stale_workspaces"]
-        .as_array()
-        .expect("stale_workspaces array");
-    assert!(
-        stale.iter().any(|w| w["name"].as_str() == Some("alice")),
-        "alice should appear in stale_workspaces, got: {stale:?}"
+    let names = |list: &str| -> Vec<String> {
+        let mut names: Vec<String> = json[list]
+            .as_array()
+            .unwrap_or_else(|| panic!("{list} array"))
+            .iter()
+            .map(|w| w["name"].as_str().expect("name").to_owned())
+            .collect();
+        names.sort();
+        names
+    };
+    assert_eq!(names("stale_workspaces"), ["alice", "bob"]);
+    assert_eq!(
+        names("integrate_ready"),
+        ["alice"],
+        "bob conflicts: listing it would mislead the agent into a doomed merge"
     );
 
-    let ready = json["integrate_ready"]
-        .as_array()
-        .expect("integrate_ready array");
-    assert!(
-        !ready.iter().any(|w| w["name"].as_str() == Some("alice")),
-        "alice MUST NOT appear in integrate_ready while stale (would mislead agent into a doomed merge), got: {ready:?}"
-    );
+    // The advertised merges do what is said of them.
+    repo.maw_ok(&["ws", "merge", "alice", "--into", "default", "--check"]);
+    repo.maw_fails(&["ws", "merge", "bob", "--into", "default", "--check"]);
 }
 
 /// SG4 / bn-221b — persistent workspaces use `maw ws advance`, not

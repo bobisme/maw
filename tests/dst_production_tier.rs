@@ -21,6 +21,11 @@
 //!   on disk) that Oracles A and B are blind to by construction: every ref was
 //!   correct and the stale blobs were perfectly reachable.
 //!
+//! - **`OthersLeftAlone`** (this file, bn-1gy5s) — a merge, also one that
+//!   absorbs direct commits, fails, crashes or recovers an earlier one, writes
+//!   to no workspace that is not part of it: HEAD, reflog, index, epoch ref and
+//!   every file with its mtime are as before.
+//!
 //! These are the same oracles the in-proc soak (`maw-assurance::in_proc`) gates
 //! on. Because they reason about CONTENT (blob reachability) and maw's real
 //! refs, none of the demoted-proxy false-positives apply — so this tier needs
@@ -106,8 +111,8 @@
 //!
 //! bn-286g: `DST_TRACES=48 DST_STEPS=48` surfaced the SAME conflict-as-data
 //! gap in the later-added `SiblingRefFaithfulness` escape oracle (seeds
-//! 0/15/18). The default 16x24 budget never reaches a *conflicting* sibling
-//! auto-rebase, which is why CI stayed green — so the shape is now pinned at
+//! 0/15/18). The default 16x24 budget never reached a *conflicting* sibling
+//! replay, which is why CI stayed green — so the shape is now pinned at
 //! the default budget by `bn_286g_conflicted_sibling_replay_is_green` below.
 
 mod manifold_common;
@@ -322,6 +327,8 @@ struct Liveness {
     /// bn-1ldwy: `--into ws:<name>` merges attempted / completed and judged.
     into_ws_merges: u64,
     into_ws_merges_judged: u64,
+    /// bn-1gy5s: workspaces found as they were after a merge of others.
+    others_left_alone: u64,
 }
 
 /// Short human-readable name for an op (for oracle-violation context strings).
@@ -1401,6 +1408,7 @@ fn run_seed(
         Ok(b) => b,
         Err(e) => return vec![format!("seed={seed}: {e}")],
     };
+    let mut others = OthersLeftAlone::default();
 
     for (i, step) in plan.steps.iter().enumerate() {
         let op = &step.op;
@@ -1408,6 +1416,7 @@ fn run_seed(
         for v in bystander.before(&repo, op) {
             violations.push(format!("seed={seed} step={i} op={name} {v}"));
         }
+        others.before(&repo, op);
 
         live.ops_attempted += 1;
         // Decide whether this step is faulted. Faults only attach to Merge/Commit
@@ -1436,6 +1445,9 @@ fn run_seed(
         } else {
             (execute_op(&repo, op), false)
         };
+        for v in others.after(&repo) {
+            violations.push(format!("seed={seed} step={i} op={name} {v}"));
+        }
         if crashed
             && matches!(op, Op::Merge { .. })
             && displacement_oracle.pending_len() > 0
@@ -1573,7 +1585,7 @@ fn run_seed(
             ));
         }
         // --- bn-3gba clean-materialization oracle ---
-        // After every create/sync/absorb/auto-rebase (in fact after EVERY op),
+        // After every create/sync/absorb/merge (in fact after EVERY op),
         // every live, expected-clean, non-default workspace's worktree must
         // equal its own HEAD tree. This is the bn-p3m9 class that Oracle A
         // (blob reachability) and Oracle B (refs + merge-state) are blind to by
@@ -1600,6 +1612,7 @@ fn run_seed(
     live.bystander_checks += bystander.plants.checks();
     live.into_ws_merges += bystander.into_ws_merges;
     live.into_ws_merges_judged += bystander.into_ws_merges_judged;
+    live.others_left_alone += others.checks;
 
     if let Ok(dir) = std::env::var("DST_DEBUG_DIR") {
         let dst = std::path::Path::new(&dir).join(format!("repo-{}-{seed}", layout.label()));
@@ -1642,6 +1655,134 @@ fn run_seed(
 // ---------------------------------------------------------------------------
 // Test
 // ---------------------------------------------------------------------------
+
+/// bn-1gy5s: everything somebody who works in a workspace could notice.
+#[cfg(feature = "assurance")]
+#[derive(PartialEq, Eq)]
+struct Seen {
+    head: Vec<u8>,
+    reflog: Vec<u8>,
+    index: Vec<u8>,
+    epoch_ref: Vec<u8>,
+    files: std::collections::BTreeMap<std::path::PathBuf, (Vec<u8>, std::time::SystemTime)>,
+}
+
+#[cfg(feature = "assurance")]
+impl Seen {
+    fn of(root: &std::path::Path, name: &str, dir: &std::path::Path) -> std::io::Result<Self> {
+        let dot_git = std::fs::read_to_string(dir.join(".git"))?;
+        let git_dir = dir.join(dot_git.trim().trim_start_matches("gitdir: "));
+        let mut files = std::collections::BTreeMap::new();
+        Self::add_files(dir, &mut files)?;
+        Ok(Self {
+            head: std::fs::read(git_dir.join("HEAD"))?,
+            reflog: std::fs::read(git_dir.join("logs/HEAD")).unwrap_or_default(),
+            index: std::fs::read(git_dir.join("index")).unwrap_or_default(),
+            epoch_ref: manifold_common::git_raw(
+                root,
+                &["rev-parse", &format!("refs/manifold/epoch/ws/{name}")],
+            )
+            .stdout,
+            files,
+        })
+    }
+
+    fn add_files(
+        dir: &std::path::Path,
+        into: &mut std::collections::BTreeMap<std::path::PathBuf, (Vec<u8>, std::time::SystemTime)>,
+    ) -> std::io::Result<()> {
+        for entry in std::fs::read_dir(dir)? {
+            let path = entry?.path();
+            let meta = std::fs::symlink_metadata(&path)?;
+            if meta.is_dir() {
+                Self::add_files(&path, into)?;
+            } else {
+                let content = if meta.is_symlink() {
+                    std::fs::read_link(&path)?
+                        .into_os_string()
+                        .into_encoded_bytes()
+                } else {
+                    std::fs::read(&path)?
+                };
+                into.insert(path, (content, meta.modified()?));
+            }
+        }
+        Ok(())
+    }
+
+    /// What differs, for the report.
+    fn changed(&self, now: &Self) -> Vec<String> {
+        let mut out: Vec<String> = [
+            ("HEAD", &self.head, &now.head),
+            ("reflog", &self.reflog, &now.reflog),
+            ("index", &self.index, &now.index),
+            ("epoch ref", &self.epoch_ref, &now.epoch_ref),
+        ]
+        .into_iter()
+        .filter(|(_, was, is)| was != is)
+        .map(|(what, ..)| what.to_owned())
+        .collect();
+        let paths: std::collections::BTreeSet<_> =
+            self.files.keys().chain(now.files.keys()).collect();
+        out.extend(
+            paths
+                .into_iter()
+                .filter(|path| self.files.get(*path) != now.files.get(*path))
+                .map(|path| path.display().to_string()),
+        );
+        out
+    }
+}
+
+/// bn-1gy5s: a merge writes to no workspace that is not part of it.
+#[cfg(feature = "assurance")]
+#[derive(Default)]
+struct OthersLeftAlone {
+    before: Vec<(String, std::path::PathBuf, Seen)>,
+    checks: u64,
+}
+
+#[cfg(feature = "assurance")]
+impl OthersLeftAlone {
+    /// Look at the others right before `op`, if it is a merge.
+    fn before(&mut self, repo: &TestRepo, op: &Op) {
+        self.before.clear();
+        let Op::Merge { srcs, into, .. } = op else {
+            return;
+        };
+        for (name, dir) in maw::assurance::workspace_dirs(repo.root()) {
+            let part_of_it = name == "default"
+                || srcs.iter().any(|src| src.0 == name)
+                || matches!(into, Target::Workspace(target) if *target == name);
+            // Not a worktree (left by a destroy that kept ignored files).
+            if part_of_it || !dir.join(".git").is_file() {
+                continue;
+            }
+            let seen = Seen::of(repo.root(), &name, &dir).expect("read workspace");
+            self.before.push((name, dir, seen));
+        }
+    }
+
+    /// A workspace that is gone was the source of an earlier, crashed merge
+    /// with `--destroy` that this one finished; Oracles A and B judge that.
+    fn after(&mut self, repo: &TestRepo) -> Vec<String> {
+        let mut violations = Vec::new();
+        for (name, dir, before) in &self.before {
+            if !dir.join(".git").is_file() {
+                continue;
+            }
+            self.checks += 1;
+            let now = Seen::of(repo.root(), name, dir).expect("read workspace");
+            if now != *before {
+                violations.push(format!(
+                    "OthersLeftAlone (bn-1gy5s): the merge changed '{name}': {}",
+                    before.changed(&now).join(", ")
+                ));
+            }
+        }
+        violations
+    }
+}
 
 /// Drive the production-code DST tier over `count` seeds × `n_steps` steps,
 /// running both authoritative oracles after every op. Shared by the fast
@@ -1719,6 +1860,7 @@ fn drive_tier(
          bn-2zubk), {} crashes updating a dirty trunk (bn-1v7b5); {} seeds with validation configured; \
          fault sites (armed/fired): {}; \
          {} bystander checks, {} --into ws merges ({} judged at the target) (bn-1ldwy); \
+         {} workspaces left alone by a merge of others (bn-1gy5s); \
          {} violations over N={} trials \
          (Wilson 95% UB on per-op-step violation rate = {:.3e})",
         layout.label(),
@@ -1752,6 +1894,7 @@ fn drive_tier(
         live.bystander_checks,
         live.into_ws_merges,
         live.into_ws_merges_judged,
+        live.others_left_alone,
         all_violations.len(),
         n_trials,
         wilson_ub,
@@ -1825,6 +1968,11 @@ fn assert_shared_liveness(live: &Liveness, count: u64, n_steps: usize) {
         "LIVENESS FAILURE (bn-1ldwy): {} `--into ws:<name>` merges across {count} seeds \
          ({n_steps} steps/seed) but none completed and was judged at its target",
         live.into_ws_merges,
+    );
+
+    assert!(
+        live.others_left_alone > 0,
+        "LIVENESS FAILURE (bn-1gy5s): no merge ran next to a workspace that was not part of it"
     );
 
     // Non-vacuity for the Advance path: with advance_weight>0 enabled, the
@@ -2040,7 +2188,7 @@ struct RegressionRun {
     /// Oracle violation strings (empty == the plan is green).
     violations: Vec<String>,
     /// Workspaces that ended the run with a `rebase-conflicts.json` sidecar —
-    /// i.e. whose auto-rebase actually produced conflict-as-data (bn-286g).
+    /// i.e. whose replay actually produced conflict-as-data (bn-286g).
     conflicted_workspaces: Vec<String>,
     /// `true` if some blob reachable at the end of the run bears maw's diff3
     /// conflict markers — the marker rewrite the bn-286g carveout is about.
@@ -2125,6 +2273,7 @@ fn drive_plan_on(
     let mut violations = Vec::new();
     // bn-1ldwy: bystander plants + `--into ws:<name>` checks.
     let mut bystander = BystanderIntoOracle::new(repo).expect("bystander setup");
+    let mut others = OthersLeftAlone::default();
 
     for (i, step) in plan.steps.iter().enumerate() {
         let op = &step.op;
@@ -2135,6 +2284,7 @@ fn drive_plan_on(
         for v in bystander.before(repo, op) {
             violations.push(format!("step={i} op={name} {v}"));
         }
+        others.before(repo, op);
         let mut crashed = false;
         let gc_ctx = gc_sweep_ctx(repo, op);
         let outcome = match (&step.fault, inject_faults) {
@@ -2154,6 +2304,9 @@ fn drive_plan_on(
             _ => execute_op(repo, op),
         };
         let succeeded = outcome.succeeded;
+        for v in others.after(repo) {
+            violations.push(format!("step={i} op={name} {v}"));
+        }
 
         if let Op::CorruptWorktreeStatMasked { ws, .. } = op
             && let Some((path, stale)) = &outcome.masked
@@ -2303,7 +2456,7 @@ fn recovery_ref_names(root: &std::path::Path) -> Vec<String> {
 }
 
 /// Names of workspaces whose `artifacts/ws/<name>/rebase-conflicts.json`
-/// sidecar exists — the on-disk proof that maw's auto-rebase produced
+/// sidecar exists — the on-disk proof that a replay produced
 /// conflict-as-data for that workspace (bn-286g non-vacuity).
 #[cfg(feature = "assurance")]
 fn workspaces_with_conflict_sidecar(root: &std::path::Path) -> Vec<String> {
@@ -2358,9 +2511,9 @@ fn repo_has_conflict_marker_blob(root: &std::path::Path) -> bool {
 /// The bn-rah2 regression scenario (FF-absorb orphaned committed-ahead
 /// sibling) must be GREEN under all oracles with the fix (68abe479) in place.
 ///
-/// This is the acceptance proof: locally reverting the bn-rah2 sibling-replay
-/// classification in `reconcile_epoch_with_branch` turns this RED via
-/// `SiblingRefFaithfulness` within the plan's bounded step count.
+/// This is the acceptance proof: running it with
+/// `MAW_INVARIANT_FAULT=ff-absorb-skip-replay`, which brings the bn-rah2 bug
+/// back, turns it RED via `OthersLeftAlone`.
 #[cfg(feature = "assurance")]
 #[test]
 fn bn_rah2_regression_is_green() {
@@ -2373,7 +2526,8 @@ fn bn_rah2_regression_is_green() {
     );
 }
 
-/// bn-286g: a post-merge sibling auto-rebase that CONFLICTS must be GREEN.
+/// bn-286g: a sibling replay that CONFLICTS must be GREEN. The merge leaves the
+/// sibling alone (bn-1gy5s); its own sync then replays it.
 ///
 /// This is the default-budget regression for the deep-DST failure
 /// (`DST_TRACES=48 DST_STEPS=48`, seeds 0/15/18): maw rewrites the sibling's
@@ -2396,7 +2550,7 @@ fn bn_286g_conflicted_sibling_replay_is_green() {
 
         assert!(
             run.conflicted_workspaces.iter().any(|w| w == "ws-sibling"),
-            "[{tag}] NON-VACUITY (bn-286g): the sibling auto-rebase did not produce a \
+            "[{tag}] NON-VACUITY (bn-286g): the sibling replay did not produce a \
          conflict sidecar, so the conflict-as-data path was never exercised. \
          Workspaces with sidecars: {:?}",
             run.conflicted_workspaces,

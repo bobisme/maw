@@ -59,7 +59,9 @@ use tempfile::Builder;
 use crate::backend::WorkspaceBackend;
 use crate::config::{ConfigError, ManifoldConfig, MergeConfig, MergeDriver, MergeDriverKind};
 use crate::merge::build::{BuildError, ResolvedChange, build_merge_commit};
-use crate::merge::collect::{CollectError, collect_snapshots};
+use crate::merge::collect::{
+    CollectError, ReplayedSources, collect_snapshots, collect_snapshots_replayed,
+};
 use crate::merge::partition::{PartitionResult, PathEntry, partition_by_path};
 use crate::merge::resolve::{ConflictReason, ConflictRecord, ResolveError, ResolveResult};
 use crate::merge::types::{ChangeKind, FileChange, PatchSet};
@@ -376,6 +378,21 @@ pub fn run_build_phase<B: WorkspaceBackend>(
     manifold_dir: &Path,
     backend: &B,
 ) -> Result<BuildPhaseOutput, BuildPhaseError> {
+    run_build_phase_replayed(repo_root, manifold_dir, backend, &ReplayedSources::new())
+}
+
+/// [`run_build_phase`] for a preflight: the sources in `replayed` are merged
+/// as they would be after `maw ws sync`, without moving them there.
+///
+/// # Errors
+///
+/// See [`run_build_phase`].
+pub fn run_build_phase_replayed<B: WorkspaceBackend>(
+    repo_root: &Path,
+    manifold_dir: &Path,
+    backend: &B,
+    replayed: &ReplayedSources,
+) -> Result<BuildPhaseOutput, BuildPhaseError> {
     // 1. Read and validate merge-state
     let state_path = MergeStateFile::default_path(manifold_dir);
     let mut state = MergeStateFile::read(&state_path)?;
@@ -405,7 +422,7 @@ pub fn run_build_phase<B: WorkspaceBackend>(
     // stays in Build phase — recovery will abort it.
     crate::fp!("FP_BUILD_BEFORE_MERGE_COMPUTE")
         .map_err(|e| BuildPhaseError::Driver(e.to_string()))?;
-    let output = run_pipeline(repo_root, backend, &state, &config.merge)?;
+    let output = run_pipeline(repo_root, backend, &state, &config.merge, replayed)?;
     crate::fp!("FP_BUILD_AFTER_MERGE_COMPUTE")
         .map_err(|e| BuildPhaseError::Driver(e.to_string()))?;
 
@@ -819,9 +836,10 @@ fn run_pipeline<B: WorkspaceBackend>(
     backend: &B,
     state: &MergeStateFile,
     merge_config: &MergeConfig,
+    replayed: &ReplayedSources,
 ) -> Result<BuildPhaseOutput, BuildPhaseError> {
     // Collect snapshots from all source workspaces (enriched with FileId + blob OID)
-    let mut patch_sets = collect_snapshots(repo_root, backend, &state.sources)?;
+    let mut patch_sets = collect_snapshots_replayed(repo_root, backend, &state.sources, replayed)?;
 
     // bn-39zu: pure-rewind detection. Runs against the real source
     // PatchSets only — before the synthetic epoch-delta PatchSet (below) is

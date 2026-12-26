@@ -12,6 +12,7 @@ use maw_cli::epoch_lock;
 use maw_cli::exec;
 use maw_cli::format;
 use maw_cli::fsck;
+use maw_cli::git_env;
 use maw_cli::init;
 use maw_cli::merge_cmd;
 use maw_cli::migrate;
@@ -657,6 +658,8 @@ fn run_gc(
 }
 
 fn main() {
+    // Before anything that could look at a repository.
+    git_env::restart_without_git_variables();
     let _telemetry = telemetry::init();
     // bn-263u: seed the failpoint registry from `MAW_FP` so the *shipped*
     // binary honours faults the faithful DST tier injects. Compiled away in

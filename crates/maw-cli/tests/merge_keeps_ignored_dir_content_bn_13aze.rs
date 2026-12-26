@@ -756,13 +756,13 @@ fn advance_keeps_ignored_file_of_dirty_sibling_where_epoch_adds_directory() {
     sibling_ignored_file(true, true, &["ws", "advance", "s"]);
 }
 
-/// bn-13aze (2): the FF-absorb materializer. A commit lands on `main`
-/// outside maw (here: on the repo root) turning `e` into a file while a
-/// clean sibling `s` holds an EMPTY directory `e` (and `f`: an ignored file
-/// where the commit adds `f/x`). The next merge absorbs the commit and
-/// fast-forwards `s`: both of the user's entries stay, and are reported.
+/// bn-13aze (2): an absorbed commit. A commit lands on `main` outside maw
+/// (here: on the repo root) turning `e` into a file while a clean sibling `s`
+/// holds an EMPTY directory `e` (and `f`: an ignored file where the commit adds
+/// `f/x`). The next merge absorbs the commit; syncing `s` then keeps both of
+/// the user's entries, and reports them.
 #[test]
-fn ff_absorb_keeps_sibling_empty_dir_and_ignored_file() {
+fn sync_after_ff_absorb_keeps_sibling_empty_dir_and_ignored_file() {
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path();
     setup(root, |w| {
@@ -787,6 +787,7 @@ fn ff_absorb_keeps_sibling_empty_dir_and_ignored_file() {
         text.contains("Absorbed 1 upstream commit"),
         "no FF absorb:\n{text}"
     );
+    let text = combined(&maw_raw(root, &["ws", "sync", "s"], None));
     assert!(
         std::fs::symlink_metadata(s.join("ee")).is_ok_and(|m| m.is_dir()),
         "sibling's empty directory ee was replaced:\n{text}"

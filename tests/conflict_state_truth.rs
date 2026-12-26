@@ -26,11 +26,10 @@ use std::process::Command;
 
 use manifold_common::TestRepo;
 
-/// Drive a quiet sibling auto-rebase that commits a structured conflict into
-/// workspace `b` (placeholder blob in HEAD + both sidecars written):
-/// `a` and `b` edit the same line; merging `a` advances the epoch and
-/// auto-rebases `b` into a recorded conflict.
-fn setup_committed_conflict_via_auto_rebase(repo: &TestRepo) {
+/// Commit a structured conflict into workspace `b` (placeholder blob in HEAD +
+/// both sidecars written): `a` and `b` edit the same line; merging `a`
+/// advances the epoch, and syncing `b` records the conflict.
+fn setup_committed_conflict_via_sync(repo: &TestRepo) {
     repo.seed_files(&[("shared.txt", "line1\nshared\nline3\n")]);
 
     repo.maw_ok(&["ws", "create", "a"]);
@@ -50,23 +49,23 @@ fn setup_committed_conflict_via_auto_rebase(repo: &TestRepo) {
         "merge a",
     ]);
 
-    // Auto-rebase must have recorded the conflict for `b`.
+    // The merge leaves `b` alone (bn-1gy5s); its own sync writes the conflict.
+    repo.maw_ok(&["ws", "sync", "b"]);
     let sidecar = repo
         .read_conflict_tree_sidecar("b")
-        .expect("auto-rebase should write conflict-tree.json for 'b'");
+        .expect("the sync should write conflict-tree.json for 'b'");
     let conflicts = sidecar
         .get("conflicts")
         .and_then(|v| v.as_object())
         .expect("sidecar should have a conflicts object");
     assert!(
         !conflicts.is_empty(),
-        "precondition: auto-rebase must record a conflict for 'b'"
+        "precondition: the sync must record a conflict for 'b'"
     );
 }
 
 /// Advance the epoch past `b` without touching it (third workspace edits an
-/// unrelated file; auto-rebase disabled so `b` keeps its committed marker
-/// blob and goes stale).
+/// unrelated file; `b` keeps its committed marker blob and goes stale).
 fn advance_epoch_without_touching_b(repo: &TestRepo) {
     repo.maw_ok(&["ws", "create", "c"]);
     repo.add_file("c", "other.txt", "unrelated\n");
@@ -92,7 +91,7 @@ fn advance_epoch_without_touching_b(repo: &TestRepo) {
 #[test]
 fn sync_replaying_committed_conflict_does_not_claim_cleanly() {
     let repo = TestRepo::new();
-    setup_committed_conflict_via_auto_rebase(&repo);
+    setup_committed_conflict_via_sync(&repo);
     advance_epoch_without_touching_b(&repo);
 
     // Manual sync replays b's marker-laden commit onto the newer epoch.
@@ -162,7 +161,7 @@ fn sync_replaying_committed_conflict_does_not_claim_cleanly() {
 #[test]
 fn manual_resolution_commit_unblocks_all_readers_without_sync() {
     let repo = TestRepo::new();
-    setup_committed_conflict_via_auto_rebase(&repo);
+    setup_committed_conflict_via_sync(&repo);
 
     // Agent manually resolves the markers and commits — leaving the sidecar
     // stale. NO `maw ws sync` follows.
@@ -239,7 +238,7 @@ fn merge_check_alone_clears_stale_sidecar_and_proceeds() {
     // Same as above but `merge --check` is the FIRST reader — the auto-clear
     // must not depend on running `ws conflicts` (or anything else) first.
     let repo = TestRepo::new();
-    setup_committed_conflict_via_auto_rebase(&repo);
+    setup_committed_conflict_via_sync(&repo);
 
     let shared = repo.root().join("ws/b/shared.txt");
     std::fs::write(&shared, "line1\nRESOLVED\nline3\n").expect("write resolved content");
@@ -281,7 +280,7 @@ fn sync_clears_stale_sidecar_even_when_workspace_is_stale() {
     // A manual resolution commit on a STALE workspace must still clear the
     // stale sidecar (and the subsequent replay is genuinely clean).
     let repo = TestRepo::new();
-    setup_committed_conflict_via_auto_rebase(&repo);
+    setup_committed_conflict_via_sync(&repo);
 
     // Manual resolution commit in b.
     let shared = repo.root().join("ws/b/shared.txt");
@@ -325,7 +324,7 @@ fn sync_clears_stale_sidecar_even_when_workspace_is_stale() {
 #[test]
 fn placeholder_blob_with_deleted_sidecar_blocks_and_readers_agree() {
     let repo = TestRepo::new();
-    setup_committed_conflict_via_auto_rebase(&repo);
+    setup_committed_conflict_via_sync(&repo);
 
     // Tamper: delete BOTH sidecars while the placeholder blob is in HEAD.
     let sidecar_dir = repo.root().join(".manifold/artifacts/ws/b");
@@ -396,7 +395,7 @@ fn placeholder_blob_with_deleted_sidecar_blocks_and_readers_agree() {
 #[test]
 fn text_placeholder_deleted_sidecar_reconstructs_and_resolves() {
     let repo = TestRepo::new();
-    setup_committed_conflict_via_auto_rebase(&repo);
+    setup_committed_conflict_via_sync(&repo);
 
     // Tamper: delete BOTH sidecars while the placeholder blob is in HEAD.
     let sidecar_dir = repo.root().join(".manifold/artifacts/ws/b");
@@ -450,14 +449,14 @@ fn text_placeholder_deleted_sidecar_reconstructs_and_resolves() {
 }
 
 // ---------------------------------------------------------------------------
-// bn-drk3: comment-syntax-aware headers — end-to-end via a real auto-rebase
+// bn-drk3: comment-syntax-aware headers — end-to-end via a real sync
 // conflict on a `.rs` file, plus reconstruction from the `//`-form header.
 // ---------------------------------------------------------------------------
 
-/// Same shape as [`setup_committed_conflict_via_auto_rebase`] but conflicts
+/// Same shape as [`setup_committed_conflict_via_sync`] but conflicts
 /// on a `.rs` path — exercises the exact bn-1m4d item 2 field incident shape
 /// (a rebase-committed conflict placeholder inside a Rust source file).
-fn setup_committed_rs_conflict_via_auto_rebase(repo: &TestRepo) {
+fn setup_committed_rs_conflict_via_sync(repo: &TestRepo) {
     repo.seed_files(&[("src/lib.rs", "fn shared() -> i32 {\n    1\n}\n")]);
 
     repo.maw_ok(&["ws", "create", "a"]);
@@ -477,28 +476,30 @@ fn setup_committed_rs_conflict_via_auto_rebase(repo: &TestRepo) {
         "merge a",
     ]);
 
+    // The merge leaves `b` alone (bn-1gy5s); its own sync writes the conflict.
+    repo.maw_ok(&["ws", "sync", "b"]);
     let sidecar = repo
         .read_conflict_tree_sidecar("b")
-        .expect("auto-rebase should write conflict-tree.json for 'b'");
+        .expect("the sync should write conflict-tree.json for 'b'");
     let conflicts = sidecar
         .get("conflicts")
         .and_then(|v| v.as_object())
         .expect("sidecar should have a conflicts object");
     assert!(
         !conflicts.is_empty(),
-        "precondition: auto-rebase must record a conflict for 'b'"
+        "precondition: the sync must record a conflict for 'b'"
     );
 }
 
-/// bn-drk3 / bn-1m4d item 2: a real auto-rebase conflict committed into a
+/// bn-drk3 / bn-1m4d item 2: a real sync conflict committed into a
 /// `.rs` file must produce a `//`-prefixed header — the exact fix for the
 /// field incident where a `#` first line produced a mystery rustc syntax
 /// error ("expected one of '!' or '[', found 'structured'") instead of the
 /// `<<<<<<<` marker block, which rustc explains clearly.
 #[test]
-fn auto_rebase_conflict_on_rs_file_uses_slash_slash_header() {
+fn sync_conflict_on_rs_file_uses_slash_slash_header() {
     let repo = TestRepo::new();
-    setup_committed_rs_conflict_via_auto_rebase(&repo);
+    setup_committed_rs_conflict_via_sync(&repo);
 
     let on_disk = repo
         .read_file_bytes("b", "src/lib.rs")
@@ -533,7 +534,7 @@ fn auto_rebase_conflict_on_rs_file_uses_slash_slash_header() {
 #[test]
 fn rs_placeholder_slash_slash_header_deleted_sidecar_reconstructs_and_resolves() {
     let repo = TestRepo::new();
-    setup_committed_rs_conflict_via_auto_rebase(&repo);
+    setup_committed_rs_conflict_via_sync(&repo);
 
     let sidecar_dir = repo.root().join(".manifold/artifacts/ws/b");
     let sidecar_path = sidecar_dir.join("conflict-tree.json");
@@ -682,7 +683,7 @@ fn binary_placeholder_deleted_sidecar_reconstructs_and_resolves() {
 #[test]
 fn corrupted_placeholder_header_graceful_refusal_correct_guidance() {
     let repo = TestRepo::new();
-    setup_committed_conflict_via_auto_rebase(&repo);
+    setup_committed_conflict_via_sync(&repo);
 
     // Tamper: delete BOTH sidecars.
     let sidecar_dir = repo.root().join(".manifold/artifacts/ws/b");
@@ -740,7 +741,7 @@ fn corrupted_placeholder_header_graceful_refusal_correct_guidance() {
 #[test]
 fn merge_gate_blocks_before_reconstruction_not_auto_reconstructed() {
     let repo = TestRepo::new();
-    setup_committed_conflict_via_auto_rebase(&repo);
+    setup_committed_conflict_via_sync(&repo);
 
     // Tamper: delete BOTH sidecars.
     let sidecar_dir = repo.root().join(".manifold/artifacts/ws/b");
@@ -785,15 +786,15 @@ fn merge_gate_blocks_before_reconstruction_not_auto_reconstructed() {
 // (d) bn-6xpz: up-to-date-but-conflicted workspace — sync must surface it
 // ---------------------------------------------------------------------------
 
-/// After a quiet sibling auto-rebase commits a structured conflict into
+/// After a sync commits a structured conflict into
 /// workspace `b`, `maw ws sync b` on an already-current workspace must NOT
 /// silently print "up to date" — it must mention the unresolved conflict(s)
 /// and the resolve command.
 #[test]
 fn sync_up_to_date_but_conflicted_workspace_reports_conflict() {
     let repo = TestRepo::new();
-    setup_committed_conflict_via_auto_rebase(&repo);
-    // At this point `b` is already at the current epoch (the auto-rebase
+    setup_committed_conflict_via_sync(&repo);
+    // At this point `b` is already at the current epoch (the sync
     // advanced its refs).  A second `maw ws sync b` hits the no-op path.
 
     let sync = repo.maw_raw(&["ws", "sync", "b"]);
@@ -857,7 +858,7 @@ fn sync_up_to_date_but_conflicted_workspace_reports_conflict() {
 /// - workspace `a` also edits line 4 (the overlap) which becomes the epoch
 ///   after `maw ws merge a`.
 ///
-/// After the auto-rebase of `b`, the conflict is in line 4.  Line 9 is
+/// After the sync of `b`, the conflict is in line 4.  Line 9 is
 /// cleanly merged (no conflict): it survives in `b`'s HEAD commit alongside
 /// the placeholder blob.  A properly-run `--keep epoch` should preserve the
 /// line-9 edit while taking epoch's version of line 4.
@@ -887,7 +888,7 @@ fn setup_overlap_and_disjoint_conflict(repo: &TestRepo) {
     );
     repo.git_in_workspace("b", &["commit", "-aqm", "b-edits-ln4-and-ln9"]);
 
-    // Merge `a` → advances epoch; auto-rebase records a conflict for `b`.
+    // Merge `a` → advances epoch.
     repo.maw_ok(&[
         "ws",
         "merge",
@@ -898,17 +899,18 @@ fn setup_overlap_and_disjoint_conflict(repo: &TestRepo) {
         "merge a",
     ]);
 
-    // Precondition: sidecar must exist for b.
+    // The merge leaves `b` alone (bn-1gy5s); its own sync writes the conflict.
+    repo.maw_ok(&["ws", "sync", "b"]);
     let sidecar = repo
         .read_conflict_tree_sidecar("b")
-        .expect("auto-rebase should write conflict-tree.json for 'b'");
+        .expect("the sync should write conflict-tree.json for 'b'");
     let conflicts = sidecar
         .get("conflicts")
         .and_then(|v| v.as_object())
         .expect("sidecar should have a conflicts object");
     assert!(
         !conflicts.is_empty(),
-        "precondition: auto-rebase must record a conflict for 'b'"
+        "precondition: the sync must record a conflict for 'b'"
     );
 }
 

@@ -25,9 +25,11 @@ fn setup_committed_conflict(repo: &TestRepo) {
         "--message",
         "merge a",
     ]);
+    // The merge leaves `b` alone (bn-1gy5s); its own sync writes the conflict.
+    repo.maw_ok(&["ws", "sync", "b"]);
     assert!(
         repo.read_conflict_tree_sidecar("b").is_some(),
-        "auto-rebase should leave b in structured conflict state"
+        "the sync should leave b in structured conflict state"
     );
 }
 
@@ -52,6 +54,8 @@ fn setup_two_committed_conflicts(repo: &TestRepo) {
         "--message",
         "merge a",
     ]);
+    // The merge leaves `b` alone (bn-1gy5s); its own sync writes the conflict.
+    repo.maw_ok(&["ws", "sync", "b"]);
 }
 
 fn setup_named_committed_conflict(repo: &TestRepo, path: &str) {
@@ -73,6 +77,8 @@ fn setup_named_committed_conflict(repo: &TestRepo, path: &str) {
         "--message",
         "merge a",
     ]);
+    // The merge leaves `b` alone (bn-1gy5s); its own sync writes the conflict.
+    repo.maw_ok(&["ws", "sync", "b"]);
 }
 
 fn placeholder_header(content: &str) -> &str {

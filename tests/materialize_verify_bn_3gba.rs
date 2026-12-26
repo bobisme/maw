@@ -10,7 +10,7 @@
 //! This file owns the **no-false-positives** half of the contract, and runs in
 //! the default `just check` lane: a clean `ws create` / `ws sync` says nothing
 //! and writes no artifact, and every path where dirty state is preserved ON
-//! PURPOSE (a dirty sibling during a merge auto-rebase; a dirty sibling during
+//! PURPOSE (a dirty sibling during a merge; a dirty sibling during
 //! an FF-absorb) keeps its uncommitted bytes byte-for-byte. A repair that eats
 //! real work would be far worse than the bug it guards, so the skip-scoping is
 //! pinned here where every developer runs it.
@@ -136,12 +136,11 @@ fn clean_create_and_ff_sync_are_silent() {
 }
 
 /// **The skip-logic proof.** A sibling workspace holding INTENTIONAL
-/// uncommitted edits must come out of a merge's sibling auto-rebase with those
-/// bytes untouched. The auto-rebase classifies it `SkippedDirty`, which is NOT
-/// a clean-at-commit contract, so the verifier must never run — a repair here
+/// uncommitted edits must come out of a merge with those bytes untouched. The
+/// merge does not write to it, so the verifier must never run — a repair here
 /// would silently revert an agent's live work.
 #[test]
-fn dirty_sibling_edits_survive_merge_auto_rebase_untouched() {
+fn dirty_sibling_edits_survive_merge_untouched() {
     let repo = TestRepo::new();
     repo.seed_files(&[
         ("shared.txt", "epoch content\n"),
@@ -154,8 +153,7 @@ fn dirty_sibling_edits_survive_merge_auto_rebase_untouched() {
     // `keeper` has UNCOMMITTED work — the state that must survive verbatim.
     repo.modify_file("keeper", "keeper.txt", PRECIOUS);
 
-    // `mover` commits and merges, advancing the epoch and triggering the
-    // post-merge sibling auto-rebase over `keeper`.
+    // `mover` commits and merges, advancing the epoch past `keeper`.
     repo.add_file("mover", "shared.txt", "mover content\n");
     repo.git_in_workspace("mover", &["add", "-A"]);
     repo.git_in_workspace("mover", &["commit", "-m", "feat: mover work"]);
@@ -197,8 +195,7 @@ fn dirty_sibling_edits_survive_merge_auto_rebase_untouched() {
 
 /// The same skip logic on the FF-absorb path: a commit lands directly on trunk
 /// (outside maw), so the next merge must absorb the drift; a sibling holding
-/// uncommitted edits on a DISJOINT path is classified
-/// `SiblingPlan::FastForward` (dirty, re-checked under its lock) and keeps them on purpose.
+/// uncommitted edits keeps them.
 #[test]
 fn dirty_sibling_edits_survive_ff_absorb_untouched() {
     let repo = TestRepo::new();

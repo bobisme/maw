@@ -23,6 +23,7 @@
 //!   `git hash-object -w --stdin`. Enables O(1) hash-equality checks in the
 //!   resolve step.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -119,6 +120,13 @@ impl std::error::Error for CollectError {}
 // collect_snapshots
 // ---------------------------------------------------------------------------
 
+/// Workspaces that are behind, as a preflight judges them (bn-1gy5s).
+///
+/// Each has the epoch its commits were replayed onto and the last of these
+/// commits. A preflight merges that commit instead of the workspace, which has
+/// not been moved there.
+pub type ReplayedSources = BTreeMap<WorkspaceId, (EpochId, GitOid)>;
+
 /// Collect changed-file snapshots from a set of workspaces.
 ///
 /// For each workspace in `workspace_ids`:
@@ -149,6 +157,21 @@ pub fn collect_snapshots<B: WorkspaceBackend>(
     backend: &B,
     workspace_ids: &[WorkspaceId],
 ) -> Result<Vec<PatchSet>, CollectError> {
+    collect_snapshots_replayed(repo_root, backend, workspace_ids, &ReplayedSources::new())
+}
+
+/// [`collect_snapshots`], taking the changes of the workspaces in `replayed`
+/// from there.
+///
+/// # Errors
+///
+/// See [`collect_snapshots`].
+pub fn collect_snapshots_replayed<B: WorkspaceBackend>(
+    repo_root: &Path,
+    backend: &B,
+    workspace_ids: &[WorkspaceId],
+    replayed: &ReplayedSources,
+) -> Result<Vec<PatchSet>, CollectError> {
     // Load the epoch FileId map once; shared across all workspaces.
     // If the file doesn't exist yet (new repo), use an empty map.
     // bn-2dyz: layout-aware — `.maw/manifold/fileids` in the consolidated
@@ -160,7 +183,10 @@ pub fn collect_snapshots<B: WorkspaceBackend>(
 
     let mut patch_sets = Vec::with_capacity(workspace_ids.len());
     for ws_id in workspace_ids {
-        let patch_set = collect_one(repo_root, &file_id_map, backend, ws_id)?;
+        let patch_set = match replayed.get(ws_id) {
+            Some((epoch, tip)) => collect_commit(repo_root, &file_id_map, ws_id, epoch, tip)?,
+            None => collect_one(repo_root, &file_id_map, backend, ws_id)?,
+        };
         patch_sets.push(patch_set);
     }
 
@@ -321,6 +347,67 @@ fn collect_one<B: WorkspaceBackend>(
     }
 
     Ok(PatchSet::new(ws_id.clone(), epoch, changes))
+}
+
+/// What `tip` changes on top of `epoch`: the `PatchSet` [`collect_one`] gives
+/// for a clean workspace with this HEAD and base epoch.
+fn collect_commit(
+    repo_root: &Path,
+    file_id_map: &FileIdMap,
+    ws_id: &WorkspaceId,
+    epoch: &EpochId,
+    tip: &GitOid,
+) -> Result<PatchSet, CollectError> {
+    let failed = |reason: String| CollectError::SnapshotFailed {
+        workspace_id: ws_id.clone(),
+        reason,
+    };
+    let repo = GixRepo::open(repo_root).map_err(|e| failed(e.to_string()))?;
+    let tree_of = |commit: &str| {
+        let oid: maw_git::GitOid = commit.parse().map_err(|e| failed(format!("{e}")))?;
+        let commit = repo.read_commit(oid).map_err(|e| failed(e.to_string()))?;
+        Ok(commit.tree_oid)
+    };
+    let diff = repo
+        .diff_trees_exact(Some(tree_of(epoch.as_str())?), tree_of(tip.as_str())?)
+        .map_err(|e| failed(e.to_string()))?;
+
+    let mut changes = Vec::with_capacity(diff.len());
+    for (path, entry) in diff {
+        let file_id = file_id_map.id_for_path(&path);
+        if entry.new_oid.is_zero() {
+            let deleted = ChangeKind::Deleted;
+            changes.push(FileChange::with_identity(
+                path, deleted, None, file_id, None,
+            ));
+            continue;
+        }
+        // Like a directory in the worktree, a submodule is not collected.
+        if matches!(entry.new_mode, Some(GitEntryMode::Commit)) {
+            continue;
+        }
+        let content = repo
+            .read_blob(entry.new_oid)
+            .map_err(|e| CollectError::ReadFailed {
+                workspace_id: ws_id.clone(),
+                path: path.clone(),
+                reason: e.to_string(),
+            })?;
+        let (kind, file_id) = if entry.old_oid.is_zero() {
+            (ChangeKind::Added, Some(FileId::random()))
+        } else {
+            (ChangeKind::Modified, file_id)
+        };
+        changes.push(FileChange::with_mode(
+            path,
+            kind,
+            Some(content),
+            file_id,
+            GitOid::new(&entry.new_oid.to_string()).ok(),
+            entry.new_mode.map(EntryMode::from),
+        ));
+    }
+    Ok(PatchSet::new(ws_id.clone(), epoch.clone(), changes))
 }
 
 /// Check whether a file path exists in a given git commit's tree.

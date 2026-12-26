@@ -2,8 +2,8 @@
 //!
 //! Turns the Prime Invariant — *no sibling workspace ever loses committed work
 //! across an epoch mutation* — from a design goal into a runtime-enforced
-//! contract. Every epoch-mutating command (`ws merge` incl. FF-absorb and
-//! sibling auto-rebase, `ws sync --rebase`, `ws advance`, `epoch sync`) is
+//! contract. Every epoch-mutating command (`ws merge` incl. FF-absorb,
+//! `ws sync --rebase`, `ws advance`, `epoch sync`) is
 //! bracketed by two calls:
 //!
 //! 1. [`capture`] at the start of the critical section (INSIDE the repo-level
@@ -434,7 +434,7 @@ fn is_preserved(
     // (c) Replayed onto the new epoch: the current HEAD is a strict descendant
     // of the new epoch and sits at least as many commits ahead of it as the
     // sibling was ahead of its old base (commit-count parity of a faithful
-    // rebase). This is what keeps a legitimate auto-rebase from false-flagging —
+    // rebase). This is what keeps a legitimate rebase from false-flagging —
     // its pre-op OID is gone but its work rode forward as new commits.
     if let (Some(c), Some(e), Some(b)) = (current, new_epoch, base)
         && c != e

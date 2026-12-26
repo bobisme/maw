@@ -196,7 +196,7 @@ pub fn status(format: OutputFormat) -> Result<()> {
     // classifying drift against the default branch.
     let epoch_drift = {
         let cfg = super::MawConfig::load_or_warn(&root);
-        super::epoch_drift::classify_drift(&root, cfg.branch(), &backend)
+        super::epoch_drift::classify_drift(&root, cfg.branch())
             .ok()
             .flatten()
     };
@@ -221,12 +221,12 @@ pub fn status(format: OutputFormat) -> Result<()> {
             // `resolve --list` use) — NOT an unfiltered content scan, which
             // false-positives on committed marker literals (bn-16x2 class)
             // and disagrees with the gate. Stale sidecars (manual resolution
-            // committed) are auto-cleared by the helper.
-            let rebase_conflicts = super::conflict_state::effective_recorded_conflict_count(
-                &root,
-                ws.id.as_str(),
-                &ws.path,
-            );
+            // committed) are auto-cleared by the helper. bn-1gy5s: or from a
+            // replay, if the workspace is behind.
+            let standing =
+                super::sync::preview::standing_for_display(&root, ws.id.as_str(), &ws.path);
+            let rebase_conflicts = standing.conflict_count();
+            let commits_ahead = standing.to_merge(ws);
             // bn-242l: classify the workspace using the same signals
             // and priority order as `maw status --json` so the two
             // outputs cannot disagree. Skip classification for the
@@ -241,7 +241,7 @@ pub fn status(format: OutputFormat) -> Result<()> {
                 (
                     None,
                     None,
-                    ws.commits_ahead,
+                    commits_ahead,
                     Some(format!("maw merge promote {id}")),
                 )
             } else {
@@ -256,7 +256,7 @@ pub fn status(format: OutputFormat) -> Result<()> {
                     missing: !ws.path.exists(),
                     rebase_conflicts,
                     is_stale: ws.state.is_stale(),
-                    commits_ahead: ws.commits_ahead,
+                    commits_ahead,
                     has_uncommitted,
                     was_integrated: false,
                     has_pinned_snapshot: false,
@@ -266,8 +266,8 @@ pub fn status(format: OutputFormat) -> Result<()> {
                     WorkspaceState::Stale { behind_epochs } => Some(behind_epochs),
                     _ => None,
                 };
-                let fix = state.fix_command(ws.id.as_str(), ws_mode.is_persistent());
-                (Some(state), behind, ws.commits_ahead, fix)
+                let fix = standing.fix_command(state, ws.id.as_str(), ws_mode.is_persistent());
+                (Some(state), behind, commits_ahead, fix)
             };
             WorkspaceEntry {
                 name: ws.id.as_str().to_string(),
@@ -402,7 +402,7 @@ fn print_status_text(
     for ws in workspaces {
         let default_marker = if ws.is_default { "  (default)" } else { "" };
         let mut conflict_marker = if ws.rebase_conflicts > 0 {
-            format!(" [conflicted: {} rebase conflict(s)]", ws.rebase_conflicts)
+            format!(" [conflicted: {} conflict(s)]", ws.rebase_conflicts)
         } else {
             String::new()
         };
@@ -479,7 +479,7 @@ fn print_status_text(
     if !stale_ephemeral.is_empty() {
         println!();
         println!(
-            "Behind current epoch: {} (repository merge state moved forward — sync before merging)",
+            "Behind current epoch: {} (repository merge state moved forward — a merge brings them up to date first)",
             stale_ephemeral.join(", ")
         );
         for ws in &stale_ephemeral {
@@ -515,18 +515,12 @@ fn print_epoch_drift_text(epoch_drift: Option<&super::epoch_drift::EpochDriftRep
         }
         EpochDriftKind::FfBlocked => {
             println!(
-                "epoch drift: branch '{}' ahead of epoch by {} commit(s), blocked by workspace(s): {}",
+                "epoch drift: branch '{}' ahead of epoch by {} commit(s), blocked by uncommitted changes in: {}",
                 report.branch,
                 report.ff_commit_count,
                 report.blocking_workspaces.join(", "),
             );
-            println!(
-                "  Fix: maw ws merge {} --into default --check  (resolve, then retry)",
-                report
-                    .blocking_workspaces
-                    .first()
-                    .map_or("<ws>", String::as_str),
-            );
+            println!("  Fix: maw exec default -- git status  (commit or stash, then retry)");
         }
         EpochDriftKind::Diverged => {
             println!(
@@ -655,7 +649,7 @@ fn print_status_pretty(
     if !stale_ephemeral.is_empty() {
         println!();
         println!(
-            "{yellow}Behind current epoch:{reset} {} {gray}(repository merge state moved forward — sync before merging){reset}",
+            "{yellow}Behind current epoch:{reset} {} {gray}(repository merge state moved forward — a merge brings them up to date first){reset}",
             stale_ephemeral.join(", ")
         );
         for ws in &stale_ephemeral {
@@ -694,17 +688,13 @@ fn print_epoch_drift_pretty(
         }
         EpochDriftKind::FfBlocked => {
             println!(
-                "{yellow}Epoch drift:{reset} branch '{}' ahead by {} commit(s), blocked by: {}",
+                "{yellow}Epoch drift:{reset} branch '{}' ahead by {} commit(s), blocked by uncommitted changes in: {}",
                 report.branch,
                 report.ff_commit_count,
                 report.blocking_workspaces.join(", "),
             );
             println!(
-                "  {gray}Fix: maw ws merge {} --into default --check{reset}",
-                report
-                    .blocking_workspaces
-                    .first()
-                    .map_or("<ws>", String::as_str),
+                "  {gray}Fix: maw exec default -- git status  (commit or stash, then retry){reset}"
             );
         }
         EpochDriftKind::Diverged => {

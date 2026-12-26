@@ -30,8 +30,12 @@
 //!    DAG shape so downstream tooling sees a real merge commit; a future
 //!    follow-up can rebase the side branches and substitute the rebased
 //!    OIDs (bn-7mbe).
-//! 6. HEAD is moved via `GitRepo::set_head` and the worktree is
-//!    synchronized via `GitRepo::checkout_tree`.
+//!
+//! Up to here nothing but git objects is written, and [`replay`] returns the
+//! result as a [`Replay`]. That is all [`super::preview`] needs. A real rebase
+//! goes on with [`move_to_replay`] (bn-1gy5s):
+//!
+//! 6. The worktree is updated, then HEAD is moved, then the epoch ref.
 //! 7. Both sidecars (`rebase-conflicts.json`, `conflict-tree.json`) are
 //!    written by `materialize::write_legacy_sidecar` and
 //!    `materialize::write_structured_sidecar`.
@@ -62,7 +66,6 @@ use maw_git::{self as git, GitRepo, TreeEdit};
 
 use super::checks::{
     dirty_status_entries, format_dirty_paths, sync_worktree_to_epoch, sync_worktree_to_epoch_quiet,
-    workspace_has_uncommitted_changes,
 };
 use super::lock::WorkspaceRebaseLock;
 
@@ -159,92 +162,68 @@ pub fn write_rebase_conflicts(
 
 /// Structured outcome from a rebase invocation.
 ///
-/// Returned by the rebase core so callers (CLI flow, sibling auto-rebase) can
-/// surface results in their own format without parsing stdout. Stable enough
-/// to be exposed at crate root for downstream summarizers (bn-3vf5).
+/// Returned by the rebase core so callers can surface results in their own
+/// format without parsing stdout.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RebaseOutcome {
     /// Number of commits that were replayed onto the new epoch.
     pub replayed: usize,
     /// Number of unresolved conflict entries in the resulting state.
     pub conflicts: usize,
-    /// Number of replay steps that introduced at least one conflict.
-    pub conflicted_steps: usize,
-    /// Number of replay steps where the post-rebase sanity check (bn-2upt)
-    /// flagged at least one path. Distinct from `conflicted_steps`: a
-    /// step might fall into both buckets if it had a textual conflict
-    /// AND a sanity flag on a different path. With
-    /// `merge.strict_post_rebase_check = true` (default) sanity-flagged
-    /// paths are converted into conflicts and contribute to
-    /// `conflicted_steps` too.
-    pub sanity_flagged_steps: usize,
-    /// True when there were no commits to replay (workspace was already up
-    /// to date with the old epoch and just needed a fast-forward sync).
-    pub fast_forwarded: bool,
-    /// True iff the worktree files were synchronized to the new HEAD. When
-    /// `mutate_worktree` was false this is always false. When `mutate_worktree`
-    /// was true but `continue_past_worktree_failure` allowed the call to skip
-    /// the checkout (newly-dirty re-check or transient I/O), this is also
-    /// false and `worktree_skip_reason` carries the diagnostic.
-    pub worktree_updated: bool,
-    /// Diagnostic for callers that want to surface "refs synced, worktree
-    /// not". Empty when `worktree_updated` is true or worktree mutation was
-    /// not requested at all.
-    pub worktree_skip_reason: String,
 }
 
-/// Tunables for [`rebase_workspace_run`]. The two existing CLI entry points
-/// (`maw ws sync --rebase` and the sibling auto-rebase orchestrator) differ
-/// in whether they print progress, whether they sync the worktree, whether
-/// they own the per-workspace lock, and whether worktree-update failure is
-/// fatal. The bools are independent caller-specific guarantees — a state-
-/// machine refactor would just rename the same product type.
-#[allow(
-    clippy::struct_excessive_bools,
-    reason = "four orthogonal caller-specific guarantees, not a state machine"
-)]
-#[derive(Clone, Copy, Debug)]
-pub(super) struct RebaseRunOptions {
-    /// When true, emit progress / conflict-resolution help to stdout.
-    pub print: bool,
-    /// When true, advance HEAD via `set_head` AND `checkout_tree` so the
-    /// worktree files match. When false, only `set_head` runs — the worktree
-    /// is left at its old contents and will be reconciled the next time the
-    /// owning agent runs a workspace command.
-    pub mutate_worktree: bool,
-    /// When true, the function may itself acquire the per-workspace lock.
-    /// Set to `false` by callers that have already acquired the lock so the
-    /// re-checks (dirty / merge-state) can be done under that same lock —
-    /// see `auto_rebase_siblings` in `super::auto_rebase`.
-    pub acquire_lock: bool,
-    /// When true (and `mutate_worktree` is also true), failures during the
-    /// final worktree-update phase do NOT cause the function to return Err —
-    /// instead `RebaseOutcome::worktree_updated` is set to false and
-    /// `worktree_skip_reason` carries a short diagnostic. This is only used
-    /// by sibling auto-rebase (bn-103k): refs must advance even if a
-    /// transient I/O error or a freshly-dirty worktree blocks the checkout.
-    /// Also gates a final dirty re-check immediately before checkout, so a
-    /// worktree that becomes dirty between the lock acquisition and the
-    /// checkout is skipped (logged) rather than clobbered.
-    pub continue_past_worktree_failure: bool,
+/// What replaying a workspace's commits onto a newer epoch gives (bn-1gy5s).
+///
+/// Making one writes git objects and nothing else: the workspace's HEAD,
+/// index, files and refs are as they were. [`move_to_replay`] moves it there.
+pub struct Replay {
+    old_epoch: GitOid,
+    new_epoch: GitOid,
+    /// The workspace HEAD the commits were taken from.
+    pub head: git::GitOid,
+    /// The newest replayed commit; the new epoch if there was none to replay.
+    pub tip: git::GitOid,
+    /// Number of commits replayed.
+    pub replayed: usize,
+    /// The new epoch already has every change of the workspace.
+    pub landed: bool,
+    /// The state after the last commit. `None` if there was none to replay:
+    /// the new epoch has everything HEAD has.
+    state: Option<ConflictTree>,
+    conflicted_steps: usize,
+    /// Steps where the post-rebase sanity check (bn-2upt) flagged a path.
+    sanity_flagged_steps: usize,
+    sanity_flagged_paths: Vec<PathBuf>,
 }
 
-impl Default for RebaseRunOptions {
-    fn default() -> Self {
-        Self {
-            print: true,
-            mutate_worktree: true,
-            acquire_lock: true,
-            continue_past_worktree_failure: false,
-        }
+impl Replay {
+    pub fn old_epoch(&self) -> &str {
+        self.old_epoch.as_str()
+    }
+
+    pub fn new_epoch(&self) -> &str {
+        self.new_epoch.as_str()
+    }
+
+    /// The paths that both sides changed and that cannot be merged.
+    pub fn conflicts(&self) -> Vec<PathBuf> {
+        self.state
+            .iter()
+            .flat_map(|state| state.conflicts.keys().cloned())
+            .collect()
     }
 }
 
 /// Replay workspace commits onto the current epoch via the structured-merge
 /// engine. Zero shell-outs — everything goes through [`GitRepo`].
 ///
-/// Thin wrapper preserving the `pub ws sync --rebase` user-visible output;
-/// real work happens in [`rebase_workspace_run`].
+/// Prints its progress and the conflicts only if `print` (with `--format
+/// json`, stdout must hold nothing but the JSON, bn-1c98f). A rebase that left
+/// conflicts is `Ok`: they are in the outcome.
+///
+/// `trigger`: short context string for the oplog Rebase entry, e.g. `"sync"`
+/// for a direct `maw ws sync` or `"sync-all"` for a `maw ws sync --all` batch.
+#[allow(clippy::too_many_arguments)]
 pub fn rebase_workspace(
     root: &Path,
     ws_name: &str,
@@ -252,174 +231,52 @@ pub fn rebase_workspace(
     new_epoch: &str,
     ws_path: &Path,
     ahead_count: u32,
-    trigger: &str,
-) -> Result<()> {
-    rebase_workspace_run(
-        root,
-        ws_name,
-        old_epoch,
-        new_epoch,
-        ws_path,
-        ahead_count,
-        RebaseRunOptions::default(),
-        trigger,
-    )
-    .map(|_| ())
-}
-
-/// [`rebase_workspace`] for `maw ws advance`: returns the outcome, so that a
-/// rebase that left conflicts is not reported as a success, and prints its
-/// progress only if `print` (stdout must hold nothing but the JSON, bn-1c98f).
-pub fn rebase_workspace_for_advance(
-    root: &Path,
-    ws_name: &str,
-    old_epoch: &str,
-    new_epoch: &str,
-    ws_path: &Path,
-    ahead_count: u32,
     print: bool,
-) -> Result<RebaseOutcome> {
-    rebase_workspace_run(
-        root,
-        ws_name,
-        old_epoch,
-        new_epoch,
-        ws_path,
-        ahead_count,
-        RebaseRunOptions {
-            print,
-            ..RebaseRunOptions::default()
-        },
-        "advance",
-    )
-}
-
-/// FF-absorb sibling replay (bn-rah2).
-///
-/// When `maw ws merge` absorbs out-of-maw trunk commits into the epoch, every
-/// non-target sibling that has *committed* work ahead of the epoch must be
-/// replayed onto the absorbed tip through the SAME guarded rebase machinery
-/// the sibling auto-rebase uses — never raw-reset. This wrapper exposes
-/// [`rebase_workspace_run`] (which is `pub(super)`) to the `merge` module with
-/// the absorb-appropriate options: silent (`print: false`, the merge prints
-/// its own per-sibling NOTE), worktree-synced, self-locking, and strict
-/// (`continue_past_worktree_failure: false`) so any failure surfaces as `Err`
-/// and lets the caller abort the absorb cleanly rather than leave a
-/// half-moved sibling.
-///
-/// Returns the structured [`RebaseOutcome`] so the caller can report the
-/// replayed-commit count.
-pub fn rebase_sibling_for_absorb(
-    root: &Path,
-    ws_name: &str,
-    old_epoch: &str,
-    new_epoch: &str,
-    ws_path: &Path,
-    ahead_count: u32,
     trigger: &str,
 ) -> Result<RebaseOutcome> {
-    rebase_workspace_run(
-        root,
-        ws_name,
-        old_epoch,
-        new_epoch,
-        ws_path,
-        ahead_count,
-        RebaseRunOptions {
-            print: false,
-            mutate_worktree: true,
-            acquire_lock: true,
-            continue_past_worktree_failure: false,
-        },
-        trigger,
-    )
+    let _lock = lock_workspace(root, ws_name)?;
+    refuse_uncommitted(ws_name, ws_path)?;
+    if print {
+        println!(
+            "Rebasing workspace '{ws_name}' ({ahead_count} commit(s)) onto epoch {}...",
+            &new_epoch[..std::cmp::min(12, new_epoch.len())]
+        );
+        println!();
+    }
+    let replay = replay(root, ws_name, old_epoch, new_epoch, ws_path, print)?;
+    move_to_replay(root, ws_name, ws_path, &replay, print, trigger)
 }
 
-/// Core rebase routine. Returns a structured [`RebaseOutcome`] so callers
-/// that don't want the full stdout flow (sibling auto-rebase) can summarize
-/// the result themselves.
-#[expect(
-    clippy::too_many_lines,
-    reason = "rebase command follows the structured merge pipeline in order"
-)]
-// `trigger`: short context string for the oplog Rebase entry. Use `"sync"` for
-// a direct `maw ws sync --rebase` invocation, `"sync-all"` for a
-// `maw ws sync --all` batch, or `"auto-rebase:merge(<sources>)"` for a
-// sibling auto-rebase triggered by another workspace's merge.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn rebase_workspace_run(
-    root: &Path,
-    ws_name: &str,
-    old_epoch: &str,
-    new_epoch: &str,
-    ws_path: &Path,
-    ahead_count: u32,
-    opts: RebaseRunOptions,
-    trigger: &str,
-) -> Result<RebaseOutcome> {
-    macro_rules! say {
-        ($($arg:tt)*) => {
-            if opts.print {
-                println!($($arg)*);
-            }
-        };
+/// Take the workspace's rebase lock, or say who has it.
+///
+/// Serializes concurrent rebases on the same workspace (bn-1d1g). Without
+/// this, two racing `maw ws sync <ws>` processes both rewrite HEAD / the
+/// worktree and the loser aborts mid-pipeline with an internal error, leaving
+/// the workspace in a half-rebased state. The kernel releases the flock when
+/// the guard drops or the process dies.
+pub fn lock_workspace(root: &Path, ws_name: &str) -> Result<WorkspaceRebaseLock> {
+    match WorkspaceRebaseLock::try_acquire(root, ws_name) {
+        Ok(Some(guard)) => Ok(guard),
+        Ok(None) => bail!(
+            "Another rebase is in progress for workspace '{ws_name}'. \
+             Wait for it to finish and retry. \
+             (Lock file: {})",
+            maw_core::model::layout::LayoutFlavor::detect_with_env(root)
+                .manifold_dir(root)
+                .join("locks")
+                .join("rebase")
+                .join(format!("{ws_name}.lock"))
+                .display()
+        ),
+        Err(e) => bail!("Failed to acquire rebase lock for workspace '{ws_name}': {e}"),
     }
+}
 
-    // bn-mq6j: conflict-summary lines must be unmissable — prefixed with
-    // "WARNING:" and duplicated to stderr so the signal survives
-    // stdout-swallowing wrappers (agents that pipe/capture only stdout, or
-    // truncate long stdout logs). Respects `opts.print` like `say!` so the
-    // sibling auto-rebase path (print: false) stays silent.
-    macro_rules! warn_line {
-        ($($arg:tt)*) => {{
-            let msg = format!($($arg)*);
-            say!("WARNING: {msg}");
-            if opts.print {
-                eprintln!("WARNING: {msg}");
-            }
-        }};
-    }
-
-    // Serialize concurrent rebases on the same workspace (bn-1d1g). Without
-    // this, two racing `maw ws sync --rebase <ws>` processes both rewrite
-    // HEAD / the worktree and the loser aborts mid-pipeline with an internal
-    // error (e.g. `set_head failed: ... No such file or directory`), leaving
-    // the workspace in a half-rebased state.
-    //
-    // Lock is scoped to this function — it drops (and releases the kernel
-    // flock) when the function returns or panics. Callers that have already
-    // acquired the lock pass `acquire_lock: false`.
-    let _lock = if opts.acquire_lock {
-        match WorkspaceRebaseLock::try_acquire(root, ws_name) {
-            Ok(Some(guard)) => Some(guard),
-            Ok(None) => {
-                bail!(
-                    "Another rebase is in progress for workspace '{ws_name}'. \
-                     Wait for it to finish and retry. \
-                     (Lock file: {})",
-                    maw_core::model::layout::LayoutFlavor::detect_with_env(root)
-                        .manifold_dir(root)
-                        .join("locks")
-                        .join("rebase")
-                        .join(format!("{ws_name}.lock"))
-                        .display()
-                );
-            }
-            Err(e) => {
-                return Err(anyhow::anyhow!(
-                    "Failed to acquire rebase lock for workspace '{ws_name}': {e}"
-                ));
-            }
-        }
-    } else {
-        None
-    };
-
-    // Safety: refuse to rebase if the workspace has uncommitted changes.
+/// Refuse to rebase over uncommitted changes.
+fn refuse_uncommitted(ws_name: &str, ws_path: &Path) -> Result<()> {
     let dirty_entries = dirty_status_entries(ws_path).map_err(|e| {
         anyhow::anyhow!("Failed to check dirty state for workspace '{ws_name}': {e}")
     })?;
-
     if !dirty_entries.is_empty() {
         bail!(
             "Workspace '{ws_name}' has uncommitted changes that would be lost by rebase. \
@@ -430,16 +287,32 @@ pub(super) fn rebase_workspace_run(
             ws_path.display()
         );
     }
+    Ok(())
+}
 
-    say!(
-        "Rebasing workspace '{ws_name}' ({ahead_count} commit(s)) onto epoch {}...",
-        &new_epoch[..std::cmp::min(12, new_epoch.len())]
-    );
-    say!();
+/// Replay the commits `old_epoch..HEAD` of a workspace onto `new_epoch`,
+/// without moving anything (see [`Replay`]). Prints its progress if `print`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "the replay follows the structured merge pipeline in order"
+)]
+pub fn replay(
+    root: &Path,
+    ws_name: &str,
+    old_epoch: &str,
+    new_epoch: &str,
+    ws_path: &Path,
+    print: bool,
+) -> Result<Replay> {
+    macro_rules! say {
+        ($($arg:tt)*) => {
+            if print {
+                println!($($arg)*);
+            }
+        };
+    }
 
-    // Open the repo **at the workspace path**. For a linked worktree this
-    // makes `set_head` update the workspace's own HEAD (not the common-dir
-    // HEAD), matching the old `git checkout --detach` behavior.
+    // Open the repo **at the workspace path**, whose HEAD is the workspace's.
     let repo = git::GixRepo::open(ws_path)
         .map_err(|e| anyhow::anyhow!("Failed to open git repo at {}: {e}", ws_path.display()))?;
     let repo_dyn: &dyn GitRepo = &repo;
@@ -480,173 +353,17 @@ pub(super) fn rebase_workspace_run(
         .collect();
 
     if commits.is_empty() {
-        say!("No commits to replay. Performing normal sync.");
-        let mut worktree_updated = false;
-        let mut worktree_skip_reason = String::new();
-        if opts.mutate_worktree {
-            // Re-check dirty immediately before the worktree-touching phase
-            // (bn-103k race window: lock excludes other maw processes, but an
-            // editor save could have just landed). If we're allowed to skip,
-            // do so; otherwise let the original guard inside
-            // `sync_worktree_to_epoch` surface the error.
-            if opts.continue_past_worktree_failure {
-                match workspace_has_uncommitted_changes(ws_path) {
-                    Ok(true) => {
-                        worktree_skip_reason = "dirty re-check before checkout".to_string();
-                        let epoch_ref = manifold_refs::workspace_epoch_ref(ws_name);
-                        if let Err(e) = manifold_refs::write_ref(root, &epoch_ref, &new_core) {
-                            tracing::warn!(
-                                workspace = %ws_name,
-                                epoch_ref = %epoch_ref,
-                                oid = %new_core,
-                                error = %e,
-                                "failed to update workspace epoch ref during sibling auto-rebase"
-                            );
-                        }
-                    }
-                    Ok(false) => {
-                        // Sibling auto-rebase calls with print=false so the
-                        // chatty `  ✓ <ws> - synced ...` line doesn't leak
-                        // into the merge summary (regression from bn-103k
-                        // flipping mutate_worktree to true).
-                        // No CAS guard (None): we already hold the workspace
-                        // lock and re-checked dirty state above (bn-103k). The
-                        // lock prevents concurrent maw processes; the dirty
-                        // re-check is the guard we need here.
-                        let sync_res = if opts.print {
-                            sync_worktree_to_epoch(root, ws_name, new_epoch, None)
-                        } else {
-                            sync_worktree_to_epoch_quiet(root, ws_name, new_epoch)
-                        };
-                        match sync_res {
-                            Ok(_) => worktree_updated = true,
-                            Err(e) => {
-                                tracing::warn!(
-                                    workspace = %ws_name,
-                                    error = %e,
-                                    "sibling auto-rebase: worktree fast-forward failed; refs still advanced"
-                                );
-                                worktree_skip_reason = format!("worktree update: {e}");
-                                // Refs still need to advance even though checkout failed.
-                                let epoch_ref = manifold_refs::workspace_epoch_ref(ws_name);
-                                if let Err(e) =
-                                    manifold_refs::write_ref(root, &epoch_ref, &new_core)
-                                {
-                                    tracing::warn!(
-                                        workspace = %ws_name,
-                                        epoch_ref = %epoch_ref,
-                                        oid = %new_core,
-                                        error = %e,
-                                        "failed to update workspace epoch ref during sibling auto-rebase"
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        worktree_skip_reason = format!("dirty re-check failed: {e}");
-                        let epoch_ref = manifold_refs::workspace_epoch_ref(ws_name);
-                        if let Err(e) = manifold_refs::write_ref(root, &epoch_ref, &new_core) {
-                            tracing::warn!(
-                                workspace = %ws_name,
-                                epoch_ref = %epoch_ref,
-                                oid = %new_core,
-                                error = %e,
-                                "failed to update workspace epoch ref during sibling auto-rebase"
-                            );
-                        }
-                    }
-                }
-            } else {
-                // No CAS guard (None): caller holds the lock; this is a
-                // direct `maw ws sync --rebase` invocation, not an exec
-                // pre-hook racing against concurrent commits.
-                if opts.print {
-                    sync_worktree_to_epoch(root, ws_name, new_epoch, None)?;
-                } else {
-                    sync_worktree_to_epoch_quiet(root, ws_name, new_epoch)?;
-                }
-                worktree_updated = true;
-            }
-        } else {
-            // Refs-only path: advance only the per-workspace epoch ref so
-            // `WorkspaceStatus::is_stale` clears. The worktree gets updated
-            // the next time the owning agent runs a workspace command.
-            let epoch_ref = manifold_refs::workspace_epoch_ref(ws_name);
-            if let Err(e) = manifold_refs::write_ref(root, &epoch_ref, &new_core) {
-                tracing::warn!(
-                    workspace = %ws_name,
-                    epoch_ref = %epoch_ref,
-                    oid = %new_core,
-                    error = %e,
-                    "failed to update workspace epoch ref during sibling auto-rebase"
-                );
-            }
-        }
-        say!();
-        // bn-6xpz: the fast-forward advanced HEAD but may land on a target
-        // epoch that carries committed conflict content from an earlier
-        // auto-rebase. Check before claiming success.
-        let effective_conflicts = match crate::workspace::conflict_state::effective_conflict_state(
-            root, ws_name, ws_path,
-        ) {
-            Ok(residual) if residual.is_conflicted() => {
-                let n = residual.conflict_count();
-                say!(
-                    "Workspace synced, but has {n} unresolved conflict(s) from an earlier \
-                         rebase still committed in this workspace:"
-                );
-                if opts.print {
-                    for path in residual.unresolved_paths() {
-                        println!("  - {}", path.display());
-                    }
-                    print_conflict_guidance(ws_name);
-                }
-                n
-            }
-            Ok(_) => {
-                say!("Workspace synced successfully.");
-                0
-            }
-            Err(e) => {
-                // Could not verify — do NOT claim success; warn and let
-                // the caller inspect manually. Keep conservative: 0 so
-                // the caller can still proceed if it ignores warnings.
-                tracing::warn!(
-                    workspace = %ws_name,
-                    error = %e,
-                    "fast-forward: could not verify conflict state after sync"
-                );
-                say!(
-                    "Workspace synced, but could not verify conflict state ({e}); \
-                         run `maw ws resolve {ws_name} --list` to confirm."
-                );
-                0
-            }
-        };
-        // bn-20sa (Part 4): record a Rebase oplog entry for the fast-forward
-        // path too so `maw ws history <ws>` shows ff operations.
-        record_rebase_op(
-            root,
-            ws_name,
-            &ws_id,
-            old_epoch,
-            new_epoch,
-            &head_git.to_string(),
-            new_epoch, // new_head == new_epoch for a fast-forward
-            0,         // replayed = 0
-            0,         // conflicts = 0 (effective_conflicts may be > 0 from a prior rebase)
-            trigger,
-        );
-
-        return Ok(RebaseOutcome {
+        return Ok(Replay {
+            old_epoch: old_core,
+            new_epoch: new_core,
+            head: head_git,
+            tip: new_git,
             replayed: 0,
-            conflicts: effective_conflicts,
+            landed: true,
+            state: None,
             conflicted_steps: 0,
             sanity_flagged_steps: 0,
-            fast_forwarded: true,
-            worktree_updated,
-            worktree_skip_reason,
+            sanity_flagged_paths: Vec::new(),
         });
     }
 
@@ -860,216 +577,327 @@ pub(super) fn rebase_workspace_run(
         }
     }
 
-    // Final dirty re-check BEFORE we move HEAD. Once `set_head` runs, the
-    // worktree (still at the old contents) will look "dirty" relative to the
-    // new HEAD even though no user write happened — so this check has to
-    // come first to be meaningful. The auto-rebase orchestrator already did
-    // one dirty check at lock acquisition; this closes the window between
-    // that and the destructive write. With `continue_past_worktree_failure`
-    // set we honour the result by skipping the checkout (refs still advance
-    // below). Without it, behave as the CLI sync path does — the user
-    // explicitly asked for a rebase, the dirty check at function entry has
-    // already passed, and `checkout_tree` is allowed to overwrite tracked
-    // edits.
-    let mut worktree_updated = false;
-    let mut worktree_skip_reason = String::new();
-    let mut skip_checkout = false;
-    if opts.mutate_worktree && opts.continue_past_worktree_failure {
-        match workspace_has_uncommitted_changes(ws_path) {
-            Ok(true) => {
-                worktree_skip_reason = "dirty re-check before checkout".to_string();
-                skip_checkout = true;
-                tracing::warn!(
-                    workspace = %ws_name,
-                    "sibling auto-rebase: worktree became dirty after lock-time check; \
-                     skipping worktree checkout"
-                );
-            }
-            Ok(false) => {}
-            Err(e) => {
-                worktree_skip_reason = format!("dirty re-check failed: {e}");
-                skip_checkout = true;
-                tracing::warn!(
-                    workspace = %ws_name,
-                    error = %e,
-                    "sibling auto-rebase: dirty re-check failed; skipping worktree checkout"
-                );
-            }
+    // bn-20sa: NEVER-ABANDON GUARD — if HEAD carried commits exclusive to it
+    // (it is ahead of old_epoch) but ZERO of them were replayed, something is
+    // wrong: the walk silently returned nothing workable from a non-empty
+    // range. This is the exact failure mode of the bn-1qtj / bn-3d4a
+    // incidents: base=d8542518, head=4be34a20 (1 commit), yet the rebase
+    // replayed 0 and called set_head(new_epoch), orphaning the commit.
+    // (A workspace with nothing to replay returned above.)
+    if replayed == 0 && head_git != old_git {
+        // If head_git IS an ancestor of the new tip, the commits were already
+        // incorporated and it is safe to go on.
+        let already_contained = repo_dyn.is_ancestor(head_git, parent_git).unwrap_or(false);
+        if !already_contained {
+            bail!(
+                "SAFETY ABORT: workspace '{ws_name}' walk-start HEAD ({head_git_short}) is \
+                 ahead of old epoch ({old_epoch_short}) but this rebase replayed 0 commits — \
+                 the commit walk returned no workable entries even though exclusive work exists. \
+                 Moving HEAD would silently orphan that work.\n  \
+                 Walk-start HEAD: {head_git}\n  \
+                 Old epoch:       {old_epoch}\n  \
+                 New epoch tip:   {parent_git}\n  \
+                 Remediation: maw ws sync {ws_name}",
+                head_git_short = &head_git.to_string()[..12.min(head_git.to_string().len())],
+                old_epoch_short = &old_epoch[..12.min(old_epoch.len())],
+            );
         }
     }
 
-    // bn-20sa: NEVER-ABANDON GUARD — verify that set_head will not silently
-    // orphan commits. Two conditions trigger a refusal:
-    //
-    // (a) CAS check: HEAD must not have moved since we did the walk. If it
-    //     did, a concurrent commit landed between the walk and now and we
-    //     would orphan it. The caller must re-run `maw ws sync <ws>`.
-    //
-    // (b) Non-consumed-work check: if HEAD carried commits exclusive to it
-    //     (i.e. it is ahead of old_epoch) but this run replayed ZERO of them,
-    //     something is wrong — the walk silently returned empty against a
-    //     non-empty range. This is the exact failure mode of the bn-1qtj /
-    //     bn-3d4a incidents: base=d8542518, head=4be34a20 (1 commit), yet
-    //     the rebase replayed 0 and called set_head(new_epoch), orphaning the
-    //     commit. We refuse unless old HEAD == old epoch (i.e. no exclusive
-    //     work existed — pure fast-forward).
-    //
-    // Legitimate fast-forward case: head_git == old_git (workspace was at
-    // its epoch base; commits is empty and replayed==0 correctly). This is
-    // already handled by the `commits.is_empty()` early return above, so we
-    // should never reach this point with replayed==0 unless the commit walk
-    // failed silently. We still check explicitly as belt-and-suspenders.
-    //
+    let landed = repo_dyn
+        .read_commit(parent_git)
+        .is_ok_and(|tip| tip.tree_oid == new_epoch_tree);
+    Ok(Replay {
+        old_epoch: old_core,
+        new_epoch: new_core,
+        head: head_git,
+        tip: parent_git,
+        replayed,
+        landed,
+        state: Some(state),
+        conflicted_steps,
+        sanity_flagged_steps,
+        sanity_flagged_paths: sanity_flagged_paths_total,
+    })
+}
+
+/// Move a workspace to a [`Replay`] of its commits: record the conflicts, then
+/// files, then HEAD, then its epoch ref. The caller holds the workspace's
+/// rebase lock ([`lock_workspace`]).
+///
+/// Refuses, with the workspace as it was, if there are uncommitted changes or
+/// HEAD is not where the replay started. The files come first (bn-1gy5s): if
+/// maw is killed in between, main's changes are uncommitted changes of a
+/// workspace that is still behind, and no merge takes it. With HEAD first,
+/// they looked as if the workspace had undone them, and the next merge of it
+/// would have deleted the files main had added. Conflicts come before the
+/// files, so that no marker is ever in them unrecorded; a record without
+/// markers is cleared when it is read.
+pub fn move_to_replay(
+    root: &Path,
+    ws_name: &str,
+    ws_path: &Path,
+    replay: &Replay,
+    print: bool,
+    trigger: &str,
+) -> Result<RebaseOutcome> {
     // bn-2byw: deterministic interleaving point. A test can arm a callback
     // failpoint here (via `failpoints::set_callback`) that moves the
-    // workspace HEAD — simulating a concurrent commit landing between the
-    // walk and the CAS re-read below — and assert the never-abandon CAS
-    // guard catches it. No real threads; fully replayable. This is the
-    // production-code home for the spike's outcome-C interleaving (see
+    // workspace HEAD, or edits a file — simulating a concurrent commit or edit
+    // landing between the walk and the checks below — and assert that they
+    // catch it. No real threads; fully replayable (see
     // notes/sg1-race-feasibility-spike-bn-3ny7.md). Without the `failpoints`
     // feature this expands to nothing (zero overhead).
     if let Err(e) = maw::fp!("FP_REBASE_BEFORE_SETHEAD") {
         return Err(anyhow::anyhow!("failpoint FP_REBASE_BEFORE_SETHEAD: {e}"));
     }
-    {
-        let current_head = repo_dyn
-            .rev_parse("HEAD")
-            .map_err(|e| anyhow::anyhow!("never-abandon guard: failed to re-read HEAD: {e}"))?;
+    super::refuse_cross_target(root, ws_name, replay.old_epoch(), replay.new_epoch())?;
+    refuse_uncommitted(ws_name, ws_path)?;
 
-        // (a) CAS: HEAD must not have moved since the walk.
-        if current_head != head_git {
-            bail!(
-                "SAFETY ABORT: workspace '{ws_name}' HEAD moved between rebase walk and \
-                 set_head — a concurrent commit landed and would be orphaned.\n  \
-                 HEAD at walk-start: {head_git}\n  \
-                 HEAD now:          {current_head}\n  \
-                 Remediation: maw ws sync {ws_name}",
-            );
-        }
-
-        // (b) Non-consumed-work: replayed==0 yet workspace had exclusive commits.
-        // head_git != old_git means there were commits in old_epoch..HEAD;
-        // we already returned early if commits.is_empty(), so this branch is
-        // only reachable if the walk returned a non-empty list but ALL commits
-        // were skipped (e.g., every commit was a root-commit and we `continue`d
-        // past it). Refuse loudly rather than silently orphaning them.
-        if replayed == 0 && head_git != old_git {
-            // Check that head_git is truly not an ancestor of parent_git
-            // (i.e. not already contained in the new chain). If head_git IS
-            // an ancestor of the new tip, the commits were already incorporated
-            // and we can proceed safely. This handles the pathological case
-            // where the workspace's HEAD happens to be the new epoch (all
-            // commits absorbed via epoch advancement).
-            let already_contained = repo_dyn.is_ancestor(head_git, parent_git).unwrap_or(false);
-            if !already_contained {
-                bail!(
-                    "SAFETY ABORT: workspace '{ws_name}' walk-start HEAD ({head_git_short}) is \
-                     ahead of old epoch ({old_epoch_short}) but this rebase replayed 0 commits — \
-                     the commit walk returned no workable entries even though exclusive work exists. \
-                     Moving HEAD would silently orphan that work.\n  \
-                     Walk-start HEAD: {head_git}\n  \
-                     Old epoch:       {old_epoch}\n  \
-                     New epoch tip:   {parent_git}\n  \
-                     Remediation: maw ws sync {ws_name}",
-                    head_git_short = &head_git.to_string()[..12.min(head_git.to_string().len())],
-                    old_epoch_short = &old_epoch[..12.min(old_epoch.len())],
-                    head_git = head_git,
-                    old_epoch = old_epoch,
-                    parent_git = parent_git,
-                );
-            }
-        }
+    // Opened at the workspace path: for a linked worktree, HEAD is the
+    // workspace's own (not the common-dir HEAD).
+    let repo = git::GixRepo::open(ws_path)
+        .map_err(|e| anyhow::anyhow!("Failed to open git repo at {}: {e}", ws_path.display()))?;
+    // bn-20sa: NEVER-ABANDON GUARD — HEAD must not have moved since the walk.
+    // If it did, a concurrent commit landed and would be orphaned.
+    let current_head = repo
+        .rev_parse("HEAD")
+        .map_err(|e| anyhow::anyhow!("never-abandon guard: failed to re-read HEAD: {e}"))?;
+    if current_head != replay.head {
+        bail!(
+            "SAFETY ABORT: workspace '{ws_name}' HEAD moved between rebase walk and \
+             set_head — a concurrent commit landed and would be orphaned.\n  \
+             HEAD at walk-start: {}\n  \
+             HEAD now:          {current_head}\n  \
+             Remediation: maw ws sync {ws_name}",
+            replay.head,
+        );
     }
 
-    // Advance HEAD to the new chain tip. This is a refs-only step, always
-    // performed even if we're going to skip the worktree checkout below.
-    repo_dyn
-        .set_head(parent_git)
-        .map_err(|e| anyhow::anyhow!("set_head failed: {e}"))?;
+    let outcome = match &replay.state {
+        None => fast_forward(root, ws_name, ws_path, replay, print)?,
+        Some(state) => {
+            // The legacy sidecar is what `maw ws resolve` still consumes; the
+            // structured one is for future tooling (bn-3rah).
+            if state.has_conflicts() {
+                write_legacy_sidecar(ws_path, state, &replay.old_epoch, &replay.new_epoch)
+                    .map_err(|e| anyhow::anyhow!("failed to write legacy sidecar: {e}"))?;
+                write_structured_sidecar(ws_path, state)
+                    .map_err(|e| anyhow::anyhow!("failed to write structured sidecar: {e}"))?;
+            }
+            move_files_and_refs(root, ws_name, ws_path, &repo, replay)?;
+            report_replay(root, ws_name, ws_path, replay, state, print)
+        }
+    };
 
-    if opts.mutate_worktree && !skip_checkout {
-        match repo_dyn.checkout_tree_report(parent_git, ws_path) {
-            Ok(report) => {
-                worktree_updated = true;
-                // bn-13aze: directories kept in place of the rebased tree's
-                // files (they held ignored content).
-                super::super::merge::report_kept_paths(
-                    ws_path,
-                    ws_name,
-                    "epoch",
-                    &report.kept(),
-                    None,
-                    &parent_git.to_string(),
+    // bn-20sa (Part 4): record a Rebase oplog entry, also for a fast-forward,
+    // so `maw ws history <ws>` shows it. Best-effort: oplog failures must not
+    // abort a successful rebase.
+    if let Ok(ws_id) = WorkspaceId::new(ws_name) {
+        record_rebase_op(
+            root,
+            ws_name,
+            &ws_id,
+            replay.old_epoch.as_str(),
+            replay.new_epoch.as_str(),
+            &replay.head.to_string(),
+            &replay.tip.to_string(),
+            replay.replayed,
+            replay.conflicts().len(),
+            trigger,
+        );
+    }
+    super::preview::record_synced(root, ws_name, replay);
+    Ok(outcome)
+}
+
+/// [`move_to_replay`] for a workspace with nothing to replay.
+fn fast_forward(
+    root: &Path,
+    ws_name: &str,
+    ws_path: &Path,
+    replay: &Replay,
+    print: bool,
+) -> Result<RebaseOutcome> {
+    macro_rules! say {
+        ($($arg:tt)*) => {
+            if print {
+                println!($($arg)*);
+            }
+        };
+    }
+    say!("No commits to replay. Performing normal sync.");
+    // No CAS guard (None): the caller holds the lock and HEAD was just
+    // re-read; this is not an exec pre-hook racing against concurrent commits.
+    let new_epoch = replay.new_epoch.as_str();
+    if print {
+        sync_worktree_to_epoch(root, ws_name, new_epoch, None)?;
+    } else {
+        sync_worktree_to_epoch_quiet(root, ws_name, new_epoch)?;
+    }
+    say!();
+    // bn-6xpz: the fast-forward advanced HEAD but may land on a target
+    // epoch that carries committed conflict content from an earlier
+    // rebase. Check before claiming success.
+    let conflicts =
+        match crate::workspace::conflict_state::effective_conflict_state(root, ws_name, ws_path) {
+            Ok(residual) if residual.is_conflicted() => {
+                let n = residual.conflict_count();
+                say!(
+                    "Workspace synced, but has {n} unresolved conflict(s) from an earlier \
+                     rebase still committed in this workspace:"
                 );
+                if print {
+                    for path in residual.unresolved_paths() {
+                        println!("  - {}", path.display());
+                    }
+                    print_conflict_guidance(ws_name);
+                }
+                n
+            }
+            Ok(_) => {
+                say!("Workspace synced successfully.");
+                0
             }
             Err(e) => {
-                if opts.continue_past_worktree_failure {
-                    tracing::warn!(
-                        workspace = %ws_name,
-                        error = %e,
-                        "sibling auto-rebase: checkout_tree failed; refs still advanced"
-                    );
-                    worktree_skip_reason = format!("checkout_tree: {e}");
-                } else {
-                    return Err(anyhow::anyhow!("checkout_tree failed: {e}"));
-                }
+                // Could not verify — do NOT claim success; warn and let
+                // the caller inspect manually. Keep conservative: 0 so
+                // the caller can still proceed if it ignores warnings.
+                tracing::warn!(
+                    workspace = %ws_name,
+                    error = %e,
+                    "fast-forward: could not verify conflict state after sync"
+                );
+                say!(
+                    "Workspace synced, but could not verify conflict state ({e}); \
+                     run `maw ws resolve {ws_name} --list` to confirm."
+                );
+                0
             }
-        }
-    }
+        };
+    Ok(RebaseOutcome {
+        replayed: 0,
+        conflicts,
+    })
+}
 
-    // Step 3: Update the workspace's epoch ref to the new epoch. Silent
-    // failure would leave a stale ref (bn-3pkx) — surface as a warn.
-    {
-        let epoch_ref = manifold_refs::workspace_epoch_ref(ws_name);
-        if let Err(e) = manifold_refs::write_ref(root, &epoch_ref, &new_core) {
-            tracing::warn!(
-                workspace = %ws_name,
-                epoch_ref = %epoch_ref,
-                oid = %new_core,
-                error = %e,
-                "failed to update workspace epoch ref after rebase — \
-                 downstream commands may see a stale epoch"
-            );
-        }
+/// Files, then HEAD, then the epoch ref (see [`move_to_replay`]).
+fn move_files_and_refs(
+    root: &Path,
+    ws_name: &str,
+    ws_path: &Path,
+    repo: &git::GixRepo,
+    replay: &Replay,
+) -> Result<()> {
+    let report = repo
+        .checkout_tree_report(replay.tip, ws_path)
+        .map_err(|e| anyhow::anyhow!("checkout_tree failed: {e}"))?;
+    if let Err(e) = maw::fp!("FP_REBASE_AFTER_CHECKOUT") {
+        return Err(anyhow::anyhow!("failpoint FP_REBASE_AFTER_CHECKOUT: {e}"));
     }
+    // A compare-and-swap under git's own HEAD.lock: a commit that landed while
+    // the files were written stays where it is.
+    repo.set_head_detached_cas(replay.head, replay.tip)
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "Workspace '{ws_name}' was not rebased: its HEAD could not be moved ({e}).\n  \
+                 No commit was lost, but its files are already those of the rebased commit {}.\n  \
+                 To go back to the files of HEAD: git -C {} restore --source=HEAD --staged --worktree :/\n  \
+                 Then retry: maw ws sync {ws_name}",
+                &replay.tip.to_string()[..12],
+                super::super::merge::shell_quote_path(ws_path),
+            )
+        })?;
 
-    // bn-20sa (Part 4): Record a Rebase oplog entry so `maw ws history`
-    // shows that the workspace was rebased. Before this, sibling auto-rebases
-    // and sync rebases were invisible — `maw ws history <ws>` showed only
-    // [create] even after a workspace had been rebased multiple times by other
-    // agents' merges.
-    //
-    // Best-effort: oplog failures must not abort a successful rebase.
-    record_rebase_op(
-        root,
+    // bn-13aze: directories kept in place of the rebased tree's files (they
+    // held ignored content).
+    super::super::merge::report_kept_paths(
+        ws_path,
         ws_name,
-        &ws_id,
-        old_epoch,
-        new_epoch,
-        &head_git.to_string(),
-        &parent_git.to_string(),
-        replayed,
-        // effective_conflicts not yet computed; use conflict_count (raw).
-        // We'll update this below once effective_conflicts is known, but that
-        // requires the sidecar pass. Use state.conflicts.len() here, which is
-        // the same value used for `effective_conflicts` in the conflicts branch.
-        state.conflicts.len(),
-        trigger,
+        "epoch",
+        &report.kept(),
+        None,
+        &replay.tip.to_string(),
     );
 
-    // Write both sidecars. The legacy one is what `maw ws resolve` still
-    // consumes; the structured one is for future tooling (bn-3rah).
-    let conflict_count = state.conflicts.len();
-    let has_conflicts = state.has_conflicts();
-    let mut effective_conflicts = if has_conflicts { conflict_count } else { 0 };
-    if has_conflicts {
-        write_legacy_sidecar(ws_path, &state, &old_core, &new_core)
-            .map_err(|e| anyhow::anyhow!("failed to write legacy sidecar: {e}"))?;
-        write_structured_sidecar(ws_path, &state)
-            .map_err(|e| anyhow::anyhow!("failed to write structured sidecar: {e}"))?;
+    // Silent failure would leave a stale ref (bn-3pkx) — surface as a warn.
+    let epoch_ref = manifold_refs::workspace_epoch_ref(ws_name);
+    if let Err(e) = manifold_refs::write_ref(root, &epoch_ref, &replay.new_epoch) {
+        tracing::warn!(
+            workspace = %ws_name,
+            epoch_ref = %epoch_ref,
+            oid = %replay.new_epoch,
+            error = %e,
+            "failed to update workspace epoch ref after rebase — \
+             downstream commands may see a stale epoch"
+        );
+    }
 
+    // bn-3gba: without conflicts the workspace must now be clean at its new
+    // HEAD. Assert it, and repair from HEAD if the checkout did not fully land.
+    // The caller's lock spans this: the verifier can snapshot and write files.
+    if replay.conflicts().is_empty() {
+        // Test-only interleaving point for proving that. A sleep action widens
+        // the otherwise tiny window without changing production builds.
+        let _ = maw::fp!("FP_REBASE_BEFORE_VERIFY");
+        super::super::materialize_verify::verify_clean_materialization(
+            root,
+            ws_name,
+            ws_path,
+            super::super::materialize_verify::MaterializeOp::Rebase,
+        );
+    }
+    Ok(())
+}
+
+/// Say how the rebase went, and clear the sidecars of an earlier one if it left
+/// no conflict.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one message per outcome, nothing else"
+)]
+fn report_replay(
+    root: &Path,
+    ws_name: &str,
+    ws_path: &Path,
+    replay: &Replay,
+    state: &ConflictTree,
+    print: bool,
+) -> RebaseOutcome {
+    macro_rules! say {
+        ($($arg:tt)*) => {
+            if print {
+                println!($($arg)*);
+            }
+        };
+    }
+
+    // bn-mq6j: conflict-summary lines must be unmissable — prefixed with
+    // "WARNING:" and duplicated to stderr so the signal survives
+    // stdout-swallowing wrappers (agents that pipe/capture only stdout, or
+    // truncate long stdout logs). Respects `print` like `say!`.
+    macro_rules! warn_line {
+        ($($arg:tt)*) => {{
+            let msg = format!($($arg)*);
+            say!("WARNING: {msg}");
+            if print {
+                eprintln!("WARNING: {msg}");
+            }
+        }};
+    }
+
+    let Replay {
+        replayed,
+        conflicted_steps,
+        sanity_flagged_steps,
+        sanity_flagged_paths,
+        ..
+    } = replay;
+    let conflict_count = state.conflicts.len();
+    let mut effective_conflicts = conflict_count;
+    if state.has_conflicts() {
         say!();
-        if sanity_flagged_steps > 0 {
+        if *sanity_flagged_steps > 0 {
             warn_line!(
                 "Rebase complete: {replayed} commit(s) replayed, \
                  {conflicted_steps} with conflicts ({sanity_flagged_steps} sanity-flagged).",
@@ -1081,20 +909,17 @@ pub(super) fn rebase_workspace_run(
             );
         }
         warn_line!("Workspace '{ws_name}' has {conflict_count} unresolved conflict(s).");
-        if opts.print {
+        if print {
             print_conflict_guidance(ws_name);
         }
     } else {
         // bn-21cj: this replay run introduced no NEW conflicts, but the
         // replayed commits may carry committed conflict content from an
-        // earlier rebase (e.g. a quiet sibling auto-rebase committed marker
-        // blobs + sidecars during another workspace's merge, and this sync
-        // replayed those marker-laden commits onto a newer epoch as ordinary
-        // content). "Replayed cleanly" must never print — and the sidecar
-        // must never be deleted — while unresolved conflict evidence still
-        // sits in HEAD. Inspect the FINAL workspace state with the same
-        // helper `maw ws resolve --list` and the merge gate use, so this
-        // summary always matches what they report (bn-8zqz).
+        // earlier rebase whose record is gone. "Replayed cleanly" must never
+        // print — and the sidecar must never be deleted — while unresolved
+        // conflict evidence still sits in HEAD. Inspect the FINAL workspace
+        // state with the same helper `maw ws resolve --list` and the merge
+        // gate use, so this summary always matches what they report (bn-8zqz).
         match crate::workspace::conflict_state::effective_conflict_state(root, ws_name, ws_path) {
             Ok(residual) if residual.is_conflicted() => {
                 effective_conflicts = residual.conflict_count();
@@ -1104,7 +929,7 @@ pub(super) fn rebase_workspace_run(
                      {effective_conflicts} unresolved conflict(s) from an earlier \
                      rebase are still committed in this workspace:"
                 );
-                if opts.print {
+                if print {
                     for path in residual.unresolved_paths() {
                         println!("  - {}", path.display());
                         eprintln!("  - {}", path.display());
@@ -1122,7 +947,7 @@ pub(super) fn rebase_workspace_run(
                         super::super::resolve_structured::clear_conflict_sidecars(root, ws_name);
                 }
                 say!();
-                if sanity_flagged_steps > 0 {
+                if *sanity_flagged_steps > 0 {
                     // Reachable only with strict_post_rebase_check = false:
                     // the check tripped but we accepted the merge anyway.
                     // Surface the flag count alongside the clean count so
@@ -1154,24 +979,19 @@ pub(super) fn rebase_workspace_run(
             }
         }
     }
-    if !sanity_flagged_paths_total.is_empty() {
+    if !sanity_flagged_paths.is_empty() {
         tracing::warn!(
             workspace = %ws_name,
-            count = sanity_flagged_paths_total.len(),
-            paths = ?sanity_flagged_paths_total,
+            count = sanity_flagged_paths.len(),
+            paths = ?sanity_flagged_paths,
             "post-rebase sanity check flagged paths"
         );
     }
 
-    Ok(RebaseOutcome {
-        replayed,
+    RebaseOutcome {
+        replayed: *replayed,
         conflicts: effective_conflicts,
-        conflicted_steps,
-        sanity_flagged_steps,
-        fast_forwarded: false,
-        worktree_updated,
-        worktree_skip_reason,
-    })
+    }
 }
 
 /// Print the conflict-resolution guidance block shared by the "new conflicts
@@ -2025,7 +1845,7 @@ impl PostRebaseSanityConfig {
 
     /// Disabled config: never trips. Used by callers that explicitly opt
     /// out (config-load failure path treats this like "load defaults
-    /// instead of bypass" — see `rebase_workspace_run`).
+    /// instead of bypass" — see `replay`).
     #[allow(
         dead_code,
         reason = "used by integration tests that construct rebase machinery directly"
@@ -2504,14 +2324,11 @@ fn collect_blob_paths(
 /// Best-effort: any failure is logged as a warning and does NOT abort the
 /// rebase that already succeeded.
 ///
-/// `pub`: bn-2fto — the merge FF-absorb fast-forward path advances a
-/// sibling's HEAD without going through the rebase engine, and it must record
-/// the same kind of entry so `maw ws history` shows that advance too.
 #[expect(
     clippy::too_many_arguments,
     reason = "oplog Rebase records require all these fields; a struct would be more ceremony than the single call-site justifies"
 )]
-pub fn record_rebase_op(
+fn record_rebase_op(
     root: &Path,
     ws_name: &str,
     ws_id: &WorkspaceId,
@@ -2818,7 +2635,7 @@ mod tests {
     // -----------------------------------------------------------------------
     #[cfg(feature = "failpoints")]
     mod never_abandon_cas {
-        use super::super::{RebaseRunOptions, rebase_workspace_run};
+        use super::super::rebase_workspace;
         use std::path::Path;
         use std::process::Command;
 
@@ -2926,20 +2743,14 @@ mod tests {
                 })),
             );
 
-            let opts = RebaseRunOptions {
-                print: false,
-                mutate_worktree: false,
-                acquire_lock: true,
-                continue_past_worktree_failure: false,
-            };
-            let res = rebase_workspace_run(
+            let res = rebase_workspace(
                 root,
                 "feat",
                 &epoch0,
                 &new_epoch,
                 &feat,
                 1,
-                opts,
+                false,
                 "test:bn-2byw",
             );
             drop(fp);

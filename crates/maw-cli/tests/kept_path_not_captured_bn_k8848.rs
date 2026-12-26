@@ -224,14 +224,14 @@ fn sync_kept_dir_then_git_add_all_commit_and_merge_keeps_merged_file() {
     );
 }
 
-/// The kept directory reached through the auto-rebase of a sibling with
-/// committed work (the rebase checkout) and through `maw ws advance` of a
+/// The kept directory reached through the replay of a sibling with committed
+/// work: before its next git command, and through `maw ws advance` of a
 /// persistent one.
 #[test]
-fn auto_rebased_and_advanced_siblings_keep_merged_file() {
+fn replayed_and_advanced_siblings_keep_merged_file() {
     for (persistent, op) in [
-        (false, Vec::<&str>::new()),
-        (true, vec!["ws", "advance", "s"]),
+        (false, ["exec", "s", "--", "git", "status"].as_slice()),
+        (true, &["ws", "advance", "s"]),
     ] {
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path();
@@ -246,9 +246,9 @@ fn auto_rebased_and_advanced_siblings_keep_merged_file() {
         std::fs::write(s.join("s.txt"), "s\n").expect("io");
         commit_in(root, "s", "feat: s.txt");
         merge_d_becomes_file(root);
-        if !op.is_empty() {
-            maw(root, &op);
-        }
+        // `advance` exits 1 to report the kept directory.
+        let text = combined(&maw_raw(root, op, None));
+        assert!(text.contains("directory_change"), "{text}");
         let context = format!("persistent={persistent}");
         assert!(s.join("d").is_dir(), "{context}: d/ not kept");
         assert_eq!(
@@ -353,7 +353,7 @@ fn root_kept_dir_survives_direct_commits_and_later_merges() {
 }
 
 /// `d/` becomes the file `d` in a commit made directly on main, outside maw;
-/// the next merge (of `w`) absorbs it and fast-forwards the sibling `s`.
+/// the next merge (of `w`) absorbs it, and leaves the sibling `s` alone.
 fn absorb_d_becomes_file(root: &Path) -> String {
     maw(root, &["ws", "create", "w", "--from", "main"]);
     std::fs::write(ws_path(root, "w").join("w.txt"), "w\n").expect("io");
@@ -365,8 +365,7 @@ fn absorb_d_becomes_file(root: &Path) -> String {
     merge_ok(root, "w", true)
 }
 
-/// The fast-forward of a dirty sibling writes files one by one, not through
-/// a checkout: the kept directory must be recorded there too.
+/// The sibling's own sync after an absorbed commit records the kept directory.
 #[test]
 fn absorbed_trunk_commit_keeps_merged_file() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -376,21 +375,22 @@ fn absorbed_trunk_commit_keeps_merged_file() {
     let s = ws_path(root, "s");
     std::fs::write(s.join("d/.env"), "SIB=1\n").expect("io");
     std::fs::write(s.join("base.txt"), "s edit\n").expect("io");
-    let text = absorb_d_becomes_file(root);
-    assert!(text.contains("s: fast-forwarded"), "{text}");
-    assert_no_phantom(&s, "after absorb");
-    assert!(!s.join("d/a.txt").exists(), "deleted file left behind");
+    absorb_d_becomes_file(root);
+    assert!(s.join("d/a.txt").exists(), "the merge wrote to the sibling");
     commit_in(root, "s", "feat: s");
     maw(root, &["ws", "sync", "s"]);
+    assert_no_phantom(&s, "after sync");
+    assert!(!s.join("d/a.txt").exists(), "deleted file left behind");
     let text = merge_ok(root, "s", false);
     assert_eq!(main_has(root, "d").as_deref(), Some("merged d\n"), "{text}");
     assert_eq!(main_has(root, "base.txt").as_deref(), Some("s edit\n"));
 }
 
-/// If the kept path cannot be recorded, the sibling is left as it was: moved
-/// on without the record, its next merge would delete `d`.
+/// If the kept path cannot be recorded, the workspace is left as it was, by its
+/// sync and by its merge: moved on without the record, the merge would delete
+/// `d`.
 #[test]
-fn absorb_leaves_the_sibling_alone_when_it_cannot_record() {
+fn a_workspace_stays_as_it_is_when_the_kept_path_cannot_be_recorded() {
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path();
     init(root);
@@ -398,24 +398,34 @@ fn absorb_leaves_the_sibling_alone_when_it_cannot_record() {
     let s = ws_path(root, "s");
     std::fs::write(s.join("d/.env"), "SIB=1\n").expect("io");
     std::fs::write(s.join("base.txt"), "s edit\n").expect("io");
+    commit_in(root, "s", "feat: s");
     let head = git_out(&s, &["rev-parse", "HEAD"]);
     // A directory in the way of the record: it cannot be read or replaced.
     let git_dir = git_out(&s, &["rev-parse", "--absolute-git-dir"]);
     let record = Path::new(git_dir.trim()).join("maw-kept-conflicts");
     std::fs::create_dir(&record).expect("io");
 
-    let text = absorb_d_becomes_file(root);
-    assert!(text.contains("cannot record the kept paths"), "{text}");
-    assert_eq!(git_out(&s, &["rev-parse", "HEAD"]), head);
-    assert_eq!(
-        std::fs::read_to_string(s.join("d/a.txt")).expect("a"),
-        "a\n"
-    );
-    assert!(!merge(root, "s", false).status.success());
-    assert_eq!(main_has(root, "d").as_deref(), Some("merged d\n"));
+    absorb_d_becomes_file(root);
+    for refused in [
+        maw_raw(root, &["ws", "sync", "s"], None),
+        merge(root, "s", false),
+    ] {
+        let text = combined(&refused);
+        assert!(!refused.status.success(), "{text}");
+        assert!(
+            text.contains("cannot read kept-conflict record")
+                || text.contains("cannot read the kept conflicts"),
+            "{text}"
+        );
+        assert_eq!(git_out(&s, &["rev-parse", "HEAD"]), head, "{text}");
+        assert_eq!(
+            std::fs::read_to_string(s.join("d/a.txt")).expect("a"),
+            "a\n"
+        );
+        assert_eq!(main_has(root, "d").as_deref(), Some("merged d\n"));
+    }
 
     std::fs::remove_dir(&record).expect("io");
-    commit_in(root, "s", "feat: s");
     maw(root, &["ws", "sync", "s"]);
     let text = merge_ok(root, "s", false);
     assert_eq!(main_has(root, "d").as_deref(), Some("merged d\n"), "{text}");

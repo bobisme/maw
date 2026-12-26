@@ -83,20 +83,13 @@ pub fn committed_ahead_of_epoch(ws_path: &Path, base: &BaseEpoch) -> Option<u32>
     repo.count_commits_between(base_oid, head_oid).ok()
 }
 
-pub(super) fn workspace_has_uncommitted_changes(ws_path: &Path) -> Result<bool> {
-    Ok(!dirty_status_entries(ws_path)?.is_empty())
-}
-
 /// Return the dirty [`StatusEntry`] set (HEAD→worktree, including staged
-/// changes) for the workspace at `ws_path`.
+/// changes) for the workspace at `ws_path`, so that refusals can name the
+/// offending paths instead of just reporting "dirty" (bn-3rst).
 ///
-/// This is the same status computation [`workspace_has_uncommitted_changes`]
-/// uses to decide whether to refuse — exposed separately so refusal sites
-/// can name the offending paths instead of just reporting "dirty" (bn-3rst).
-///
-/// See [`workspace_has_uncommitted_changes`] for why HEAD→worktree (not
-/// index→worktree) is required here (bn-pfh7 class).
-pub(super) fn dirty_status_entries(ws_path: &Path) -> Result<Vec<StatusEntry>> {
+/// HEAD→worktree, not index→worktree: the latter omits staged files that were
+/// not edited again (bn-pfh7 class).
+pub fn dirty_status_entries(ws_path: &Path) -> Result<Vec<StatusEntry>> {
     let repo = maw_git::GixRepo::open(ws_path)
         .map_err(|e| anyhow::anyhow!("failed to open repo at {}: {e}", ws_path.display()))?;
     repo.status_head_to_worktree()
@@ -124,7 +117,7 @@ const fn status_letter(status: FileStatus) -> &'static str {
 ///
 /// Returns an empty string for an empty slice so callers can splice the
 /// result directly into a message without a conditional blank line.
-pub(super) fn format_dirty_paths(entries: &[StatusEntry]) -> String {
+pub fn format_dirty_paths(entries: &[StatusEntry]) -> String {
     if entries.is_empty() {
         return String::new();
     }
@@ -188,12 +181,10 @@ pub(super) enum SyncOutcome {
 /// — this is always safe.
 ///
 /// Pass `None` to disable the CAS guard. Used by callers that already hold the
-/// workspace lock and re-read HEAD themselves (sibling auto-rebase in
-/// `auto_rebase.rs`).
+/// workspace lock and re-read HEAD themselves (`rebase.rs`).
 ///
-/// Emits a success line to stdout. Internal callers that need silence
-/// (sibling auto-rebase, bn-3vf5) should call [`sync_worktree_to_epoch_quiet`]
-/// instead so the merge summary stays clean.
+/// Emits a success line to stdout. Internal callers that need silence should
+/// call [`sync_worktree_to_epoch_quiet`] instead.
 pub(super) fn sync_worktree_to_epoch(
     root: &Path,
     ws_name: &str,
@@ -205,12 +196,11 @@ pub(super) fn sync_worktree_to_epoch(
 
 /// Quiet variant of [`sync_worktree_to_epoch`]: same effect, no stdout output.
 ///
-/// Used by the sibling auto-rebase orchestrator so its per-sibling summary is
-/// the only line emitted for each sibling — the CLI sync paths still use the
-/// chatty wrapper above.
+/// Used where stdout belongs to a merge or holds JSON — the CLI sync paths
+/// still use the chatty wrapper above.
 ///
 /// No CAS guard — callers already hold the workspace lock and re-read HEAD
-/// themselves (`auto_rebase.rs`).
+/// themselves (`rebase.rs`).
 pub(super) fn sync_worktree_to_epoch_quiet(
     root: &Path,
     ws_name: &str,

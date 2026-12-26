@@ -647,14 +647,11 @@ fn merge_check_refuses_workspace_with_unresolved_rebase_conflict() {
 }
 
 #[test]
-fn merge_check_with_force_bypasses_sidecar_gate_like_real_merge() {
-    // bn-qw4i: --force bypasses the sidecar gate on the real merge path,
-    // so it must also bypass on --check. Without --force, the gate refuses.
-    // With --force, the sidecar gate is skipped and --check proceeds to the
-    // build phase — which (for this scenario) produces structured engine
-    // conflicts, so --check still reports BLOCKED but with a different,
-    // post-gate diagnostic. The point: --force changes the failure mode in
-    // the same way it changes it on the real merge.
+fn force_does_not_bypass_a_real_conflict_in_check_or_merge() {
+    // bn-qw4i: --check judges --force as the real merge does. bn-1gy5s: neither
+    // lets a conflict through whose markers maw wrote, with or without --force.
+    // (Text that only looks like markers can still be forced, see
+    // `force_merges_text_that_only_looks_like_a_recorded_conflict`.)
     let repo = TestRepo::new();
     repo.seed_files(&[("shared.txt", "original\n")]);
 
@@ -697,18 +694,45 @@ fn merge_check_with_force_bypasses_sidecar_gate_like_real_merge() {
         "without --force, --check must cite the sidecar conflict; got: {no_force_combined}"
     );
 
-    let with_force = repo.maw_raw(&[
-        "ws", "merge", "beta", "--into", "default", "--check", "--force",
-    ]);
-    let with_force_combined = format!(
-        "{}{}",
-        String::from_utf8_lossy(&with_force.stdout),
-        String::from_utf8_lossy(&with_force.stderr)
-    );
+    let epoch = repo.current_epoch();
+    for args in [&["--check", "--force"][..], &["--message", "m", "--force"]] {
+        let args = [&["ws", "merge", "beta", "--into", "default"], args].concat();
+        let said = repo.maw_fails(&args);
+        assert!(
+            said.contains("unresolved conflict") && said.contains("shared.txt"),
+            "{args:?} must cite the conflict; got: {said}"
+        );
+        assert_eq!(repo.current_epoch(), epoch, "{args:?} must merge nothing");
+    }
+}
+
+/// A conflict resolved with text that looks like markers, but not like maw's,
+/// is refused with a hint, and `--force` merges it (bn-3h90, bn-1gy5s).
+#[test]
+fn force_merges_text_that_only_looks_like_a_recorded_conflict() {
+    let repo = TestRepo::new();
+    repo.seed_files(&[("howto.txt", "base\n")]);
+    for ws in ["alpha", "beta"] {
+        repo.maw_ok(&["ws", "create", ws]);
+        repo.add_file(ws, "howto.txt", &format!("{ws}\n"));
+        repo.git_in_workspace(ws, &["commit", "-qam", ws]);
+    }
+    repo.maw_ok(&["ws", "merge", "alpha", "--message", "alpha"]);
+    repo.maw_ok(&["ws", "sync", "beta"]);
+    let howto = "git writes:\n<<<<<<< HEAD\nalpha\n=======\nbeta\n>>>>>>> topic\n";
+    repo.add_file("beta", "howto.txt", howto);
+    repo.git_in_workspace("beta", &["commit", "-qam", "explain markers"]);
+
+    let refused = repo.maw_fails(&["ws", "merge", "beta", "--message", "beta"]);
     assert!(
-        !with_force_combined.contains("unresolved conflict"),
-        "with --force, --check must bypass the sidecar gate (no 'unresolved conflict' \
-         diagnostic); got: {with_force_combined}"
+        refused.contains("howto.txt") && refused.contains("--force"),
+        "{refused}"
+    );
+    repo.maw_ok(&["ws", "merge", "beta", "--force", "--check"]);
+    repo.maw_ok(&["ws", "merge", "beta", "--force", "--message", "beta"]);
+    assert_eq!(
+        repo.read_file("default", "howto.txt").as_deref(),
+        Some(howto)
     );
 }
 
@@ -799,8 +823,8 @@ fn status_list_resolve_still_flag_genuine_recorded_conflict() {
     repo.add_file("b", "f.txt", "line1\nFROM_B\nline3\n");
     repo.git_in_workspace("b", &["commit", "-aqm", "b-change"]);
 
-    // Merge `a` — advances the epoch and auto-rebases sibling `b` into a
-    // REAL recorded conflict (sidecar written).
+    // Merge `a` — advances the epoch. Syncing `b` then gives a REAL recorded
+    // conflict (sidecar written).
     repo.maw_ok(&[
         "ws",
         "merge",
@@ -810,6 +834,7 @@ fn status_list_resolve_still_flag_genuine_recorded_conflict() {
         "--message",
         "merge a",
     ]);
+    repo.maw_ok(&["ws", "sync", "b"]);
 
     // Sidecar must now exist for `b`.
     let sidecar = repo
@@ -817,7 +842,7 @@ fn status_list_resolve_still_flag_genuine_recorded_conflict() {
         .join(".manifold/artifacts/ws/b/conflict-tree.json");
     assert!(
         sidecar.exists(),
-        "a real auto-rebase conflict must record a structured sidecar for 'b'"
+        "a real sync conflict must record a structured sidecar for 'b'"
     );
 
     // `ws list` must classify `b` conflicted.

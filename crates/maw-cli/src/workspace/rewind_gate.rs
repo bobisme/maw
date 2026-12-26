@@ -28,6 +28,7 @@ use anyhow::{Result, bail};
 use maw_git::{GitOid, GitRepo, GixRepo};
 
 use super::merge::shell_quote_path;
+use super::sync::rebase::Replay;
 
 /// The paths a workspace would undo, and the epoch it is on.
 struct Undone {
@@ -39,15 +40,17 @@ struct Undone {
 }
 
 /// Refuse, or with `force` only warn, if merging `ws_name` would undo changes
-/// of the target that none of its commits made.
+/// of the target that none of its commits made. If the workspace is behind,
+/// what gets merged is not its HEAD but `replay`.
 pub(super) fn refuse_undone_target_changes(
     root: &Path,
     ws_name: &str,
     ws_path: &Path,
+    replay: Option<&Replay>,
     force: bool,
     into_target: &str,
 ) -> Result<()> {
-    let undone = match undone_target_changes(root, ws_name, ws_path) {
+    let undone = match undone_target_changes(root, ws_name, ws_path, replay) {
         Ok(Some(undone)) => undone,
         Ok(None) => return Ok(()),
         Err(e) if force => {
@@ -118,10 +121,20 @@ fn quoted(paths: &[PathBuf]) -> String {
         .join(" ")
 }
 
-fn undone_target_changes(root: &Path, ws_name: &str, ws_path: &Path) -> Result<Option<Undone>> {
+fn undone_target_changes(
+    root: &Path,
+    ws_name: &str,
+    ws_path: &Path,
+    replay: Option<&Replay>,
+) -> Result<Option<Undone>> {
     let repo = GixRepo::open(ws_path)?;
-    let head = repo.rev_parse("HEAD")?;
-    let Some(epoch) = epoch_under(&repo, root, ws_name, head)? else {
+    let (epoch, head) = if let Some(replay) = replay {
+        (Some(replay.new_epoch().parse()?), replay.tip)
+    } else {
+        let head = repo.rev_parse("HEAD")?;
+        (epoch_under(&repo, root, ws_name, head)?, head)
+    };
+    let Some(epoch) = epoch else {
         return Ok(None);
     };
     let Some(own) = plain_changes(&repo, epoch, head)? else {

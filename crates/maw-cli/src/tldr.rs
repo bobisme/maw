@@ -59,8 +59,11 @@ const BLOCKS: &[Block] = &[
         ],
     },
     Block {
-        title: "Refresh a stale workspace onto the latest epoch",
-        note: None,
+        title: "Take main's changes into a workspace that is behind (stale)",
+        note: Some(
+            "Merges of other workspaces never change yours. If it conflicts with main, every\n\
+             `maw exec <name>` prints a CONFLICT: line until you resolve it.",
+        ),
         cmds: &["maw ws sync <name>"],
     },
     Block {
@@ -88,6 +91,7 @@ const BLOCKS: &[Block] = &[
         note: None,
         cmds: &[
             "maw ws conflicts <name>\t# what conflicts, and where",
+            "maw ws sync <name>\t# write a conflict with main into the files",
             "maw ws resolve <name> --list\t# conflicted files in the workspace",
             "maw ws resolve <name> --keep epoch | --keep <name> | --keep both",
         ],

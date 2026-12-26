@@ -9,10 +9,11 @@
 //!   1. Workspace owner commits (HEAD → C1, parent = `old_epoch`).
 //!   2. A concurrent agent merges an unrelated workspace → epoch advances to
 //!      `new_epoch`.
-//!   3. The sibling auto-rebase orchestrator opens the workspace:
+//!   3. The sibling auto-rebase of that time (gone since bn-1gy5s, but `maw ws
+//!      sync` and `maw exec` run the same rebase) opens the workspace:
 //!      - Locks it (OK).
 //!      - Re-checks dirty state (OK, clean).
-//!      - Calls `rebase_workspace_run(old_epoch, new_epoch, ..., trigger="auto-rebase:merge(...)")`.
+//!      - Calls the rebase with `old_epoch`, `new_epoch`.
 //!      - Inside: `commits = walk_commits(old_epoch, HEAD)` — the walk somehow
 //!        returns an empty list despite HEAD being 1 commit ahead.
 //!      - Since `commits.is_empty()`, the code falls into the fast-forward path
@@ -35,8 +36,8 @@
 //! 3. Reflog trail: after a `maw ws sync --rebase`, `git -C ws reflog` shows
 //!    the maw `set_head` entry.
 //!
-//! 4. Oplog visibility: after a sibling auto-rebase, `maw ws history <ws>` shows
-//!    a `rebase` entry.
+//! 4. Oplog visibility: after the replay before a git command, `maw ws history
+//!    <ws>` shows a `rebase` entry.
 
 mod manifold_common;
 
@@ -126,18 +127,20 @@ fn rebase_preserves_single_commit_normal_path() {
 }
 
 // ---------------------------------------------------------------------------
-// Test 2: sibling auto-rebase does NOT abandon a 1-commit-ahead workspace
+// Test 2: neither a merge nor the next git command abandons a
+// 1-commit-ahead workspace
 // ---------------------------------------------------------------------------
 
 /// Regression test for the bn-1qtj/bn-3d4a incident shape:
 ///   - alice commits 1 commit (ahead of old epoch)
 ///   - another workspace merges, advancing the epoch
-///   - sibling auto-rebase runs on alice
+///   - the merge leaves alice alone (bn-1gy5s); alice's next git command
+///     rebases it
 ///
-/// The commit MUST survive as a replayed twin. Alice's HEAD after the merge
-/// must be 1 commit ahead of the new epoch (replayed commit is there).
+/// The commit MUST survive as a replayed twin: alice's HEAD is then 1 commit
+/// ahead of the new epoch.
 #[test]
-fn sibling_auto_rebase_does_not_abandon_committed_workspace() {
+fn exec_replay_does_not_abandon_committed_workspace() {
     let repo = TestRepo::new();
     repo.seed_files(&[("shared.txt", "base\n")]);
 
@@ -147,13 +150,12 @@ fn sibling_auto_rebase_does_not_abandon_committed_workspace() {
     commit_all(&repo, "alice", "feat: alice precious work");
     let alice_commit_before = workspace_head(&repo, "alice");
 
-    // A peer merges an unrelated workspace, triggering sibling auto-rebase.
+    // A peer merges an unrelated workspace.
     repo.maw_ok(&["ws", "create", "peer"]);
     repo.add_file("peer", "peer.txt", "peer change\n");
     commit_all(&repo, "peer", "chore: peer");
     let new_epoch_before_merge = repo.current_epoch();
 
-    // Merge peer (auto-rebase is ON by default — alice will be rebased).
     let merge_output = repo.maw_ok(&[
         "ws",
         "merge",
@@ -168,50 +170,30 @@ fn sibling_auto_rebase_does_not_abandon_committed_workspace() {
         "epoch must advance after merge"
     );
 
-    // alice's commit was committed before the merge — the auto-rebase must
-    // have produced a REPLAYED twin, not abandoned alice_commit_before.
-    let alice_head_after = workspace_head(&repo, "alice");
-
-    // alice's HEAD must NOT equal the new epoch — it must be 1 ahead.
-    assert_ne!(
-        alice_head_after, new_epoch,
-        "alice's HEAD must be 1 commit AHEAD of the new epoch (replayed commit), not equal to it"
+    assert_eq!(
+        workspace_head(&repo, "alice"),
+        alice_commit_before,
+        "the merge must not move alice"
     );
-
-    // The original commit must NOT be reachable from alice's HEAD via a path
-    // that bypasses the rebase — i.e. the parent of alice's HEAD must be in
-    // the new epoch's ancestry (the commit was replayed, not just retained).
-    let alice_parent = std::process::Command::new("git")
-        .args(["rev-parse", &format!("{alice_head_after}^")])
-        .current_dir(repo.root())
-        .output()
-        .expect("git rev-parse ^");
-    let alice_parent_sha = String::from_utf8_lossy(&alice_parent.stdout)
-        .trim()
-        .to_owned();
-
-    // alice's parent should be the new epoch (replayed onto it) or an
-    // ancestor of the new epoch (deep chain). At minimum, it must not be
-    // alice_commit_before (which would mean no rebase happened).
-    assert_ne!(
-        alice_parent_sha, alice_commit_before,
-        "alice's rebased commit parent must NOT be alice's old commit — \
-         that would mean no replay happened and the old chain is in place"
-    );
-
-    // alice_work.txt must be present — content preserved.
-    assert!(
-        repo.file_exists("alice", "alice_work.txt"),
-        "alice_work.txt must survive auto-rebase"
-    );
-
-    // The merge output should mention alice in the AUTO-REBASE section.
     assert!(
         merge_output.contains("alice"),
-        "merge output should mention alice in the rebase section:\n{merge_output}"
+        "merge output should say how alice stands:\n{merge_output}"
     );
-    // Confirms the auto-rebase ran a real replay (not a skip):
-    let _ = alice_commit_before; // used above
+
+    // The next git command must produce a REPLAYED twin on the new epoch, not
+    // abandon alice_commit_before.
+    repo.maw_ok(&["exec", "alice", "--", "git", "status"]);
+    assert_eq!(
+        repo.git_in_workspace("alice", &["log", "--format=%P %s", "-1"])
+            .trim(),
+        format!("{new_epoch} feat: alice precious work"),
+        "alice's HEAD must be its commit, replayed onto the new epoch"
+    );
+    assert_eq!(
+        repo.read_file("alice", "alice_work.txt").as_deref(),
+        Some("precious work\n"),
+        "alice_work.txt must survive"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -284,25 +266,26 @@ fn sync_rebase_writes_reflog_entry() {
 }
 
 // ---------------------------------------------------------------------------
-// Test 4: oplog visibility — sibling auto-rebase appears in `maw ws history`
+// Test 4: oplog visibility — the replay before a git command appears in
+// `maw ws history`
 // ---------------------------------------------------------------------------
 
-/// After a sibling auto-rebase, `maw ws history <ws>` must show a `rebase`
-/// entry with the correct operation type.
+/// After the replay before a git command, `maw ws history <ws>` must show a
+/// `rebase` entry with the correct operation type.
 ///
 /// Before bn-20sa, `maw ws history` showed only `[create]` even after multiple
-/// auto-rebases.
+/// automatic rebases.
 #[test]
-fn sibling_auto_rebase_visible_in_oplog() {
+fn exec_replay_visible_in_oplog() {
     let repo = TestRepo::new();
     repo.seed_files(&[("base.txt", "base\n")]);
 
-    // Create alice (will be a sibling that gets auto-rebased).
+    // Create alice (will be behind).
     repo.maw_ok(&["ws", "create", "alice"]);
     repo.add_file("alice", "alice.txt", "alice\n");
     commit_all(&repo, "alice", "feat: alice");
 
-    // Create peer, merge it (this triggers auto-rebase of alice).
+    // Create peer, merge it.
     repo.maw_ok(&["ws", "create", "peer"]);
     repo.add_file("peer", "peer.txt", "peer\n");
     commit_all(&repo, "peer", "chore: peer");
@@ -315,13 +298,15 @@ fn sibling_auto_rebase_visible_in_oplog() {
         "merge peer",
     ]);
 
+    repo.maw_ok(&["exec", "alice", "--", "git", "status"]);
+
     // Now check alice's oplog history.
     let history = ws_history(&repo, "alice");
 
     // The history must contain a "rebase" entry.
     assert!(
         history.contains("rebase"),
-        "maw ws history alice must contain a 'rebase' entry after sibling auto-rebase \
+        "maw ws history alice must contain a 'rebase' entry after the exec replay \
          (bn-20sa oplog visibility):\n{history}"
     );
 }

@@ -982,7 +982,7 @@ pub const BN_RAH2_REGRESSION_SEED: u64 = 0x2BCC_0000_0000_0001;
 pub const BN_1XMK_REGRESSION_SEED: u64 = 0x2BCC_0000_0000_0002;
 
 /// Sentinel seed tagging the [`bn_286g_regression_plan`] (conflicting sibling
-/// auto-rebase — conflict-as-data must not read as an orphan). See
+/// replay — conflict-as-data must not read as an orphan). See
 /// [`BN_RAH2_REGRESSION_SEED`].
 pub const BN_286G_REGRESSION_SEED: u64 = 0x2BCC_0000_0000_0003;
 
@@ -1196,18 +1196,19 @@ pub fn bn_1xmk_regression_plan() -> ScenarioPlan {
 }
 
 /// The **bn-286g** shape as a named, deterministic regression plan: a
-/// post-merge sibling auto-rebase that **conflicts**.
+/// sibling replay that **conflicts**.
 ///
 /// A sibling workspace commits `shared/hot.txt`; a second workspace commits a
 /// DIFFERENT `shared/hot.txt` and is merged into default. The merge advances
-/// the epoch and auto-rebases the sibling, which conflicts on that path — so
+/// the epoch and leaves the sibling alone (bn-1gy5s; it used to rebase it). The
+/// sibling's sync then replays it, which conflicts on that path — so
 /// maw rewrites the sibling's committed blob into a diff3 conflict-marker blob
 /// (fresh OID) and pins the original OID in the sibling's
 /// `rebase-conflicts.json`. The original blob is then reachable from no tree.
 ///
 /// That is maw's first-class **conflict-as-data** state, not work loss:
-/// `SiblingRefFaithfulness` must stay GREEN. Before bn-286g it fired
-/// `SiblingWorkOrphaned` here — the deep-DST failure (`DST_TRACES=48
+/// the oracles must stay GREEN. Before bn-286g, `SiblingRefFaithfulness` fired
+/// `SiblingWorkOrphaned` on the replay inside the merge — the deep-DST failure (`DST_TRACES=48
 /// DST_STEPS=48`, seeds 0/15/18) that the 16x24 default budget never reached.
 /// Reverting the bn-286g conflict-as-data carveout turns this plan RED.
 ///
@@ -1218,7 +1219,8 @@ pub fn bn_1xmk_regression_plan() -> ScenarioPlan {
 /// 3. create `ws-merge`, from main
 /// 4. edit the SAME `shared/hot.txt` in `ws-merge`, different content
 /// 5. commit `ws-merge`
-/// 6. merge `ws-merge` into default → epoch bump + conflicting sibling replay
+/// 6. merge `ws-merge` into default → epoch bump
+/// 7. sync `ws-sibling` → conflicting replay
 #[must_use]
 pub fn bn_286g_regression_plan() -> ScenarioPlan {
     let sibling = WsId("ws-sibling".to_owned());
@@ -1244,7 +1246,7 @@ pub fn bn_286g_regression_plan() -> ScenarioPlan {
         regression_step(
             2,
             Op::Commit {
-                ws: sibling,
+                ws: sibling.clone(),
                 msg: Seeded("sibling: commit shared/hot.txt (bn-286g)".to_owned()),
             },
         ),
@@ -1280,6 +1282,7 @@ pub fn bn_286g_regression_plan() -> ScenarioPlan {
                 destroy: false,
             },
         ),
+        regression_step(7, Op::Sync { ws: sibling }),
     ];
     ScenarioPlan {
         seed: BN_286G_REGRESSION_SEED,
@@ -2823,8 +2826,8 @@ mod tests {
     }
 
     /// The bn-286g regression plan makes TWO workspaces commit the SAME path
-    /// before merging one of them — that collision is what forces the sibling
-    /// auto-rebase to conflict (and rewrite the sibling's blob into markers).
+    /// before merging one of them — that collision is what forces the sibling's
+    /// replay to conflict (and rewrite the sibling's blob into markers).
     /// Without the collision the plan would be vacuous.
     #[test]
     fn bn_286g_regression_plan_has_expected_shape() {
@@ -2860,11 +2863,15 @@ mod tests {
         contents.sort_unstable();
         contents.dedup();
         assert_eq!(contents.len(), 2, "the two sides must differ textually");
-        // The conflicting-sibling merge is last, and only ws-merge is a source.
+        // The merge has only ws-merge as a source; the sibling's sync is last.
+        let [.., merge, sync] = plan.steps.as_slice() else {
+            panic!("too few steps");
+        };
         assert!(matches!(
-            &plan.steps.last().unwrap().op,
+            &merge.op,
             Op::Merge { srcs, into: Target::Default, .. } if srcs.len() == 1 && srcs[0].0 == "ws-merge"
         ));
+        assert!(matches!(&sync.op, Op::Sync { ws } if ws.0 == "ws-sibling"));
         validate_plan_against_model(&plan, plan.seed);
     }
 

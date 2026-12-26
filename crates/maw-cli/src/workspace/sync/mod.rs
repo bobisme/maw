@@ -1,8 +1,7 @@
-pub(crate) mod auto_rebase;
 pub(crate) mod checks; // pub(crate): advance.rs uses committed_ahead_of_epoch (bn-8flz)
 mod cross_target;
 pub(crate) mod lock;
-pub(crate) mod notice;
+pub(crate) mod preview;
 pub(crate) mod rebase; // pub(crate): advance.rs uses rebase_workspace (bn-8flz)
 pub(crate) mod sanity;
 
@@ -15,6 +14,7 @@ use tracing::instrument;
 use maw_core::backend::WorkspaceBackend;
 use maw_core::model::types::WorkspaceId;
 use maw_core::refs as manifold_refs;
+use maw_git::GitRepo as _;
 
 use crate::format::OutputFormat;
 
@@ -22,15 +22,17 @@ use super::{MawConfig, get_backend, repo_root};
 
 use checks::{
     SyncOutcome, committed_ahead_of_epoch, dirty_status_entries, format_dirty_paths,
-    is_default_workspace, sync_worktree_to_epoch, workspace_name_from_cwd,
+    is_default_workspace, sync_worktree_to_epoch, sync_worktree_to_epoch_quiet,
+    workspace_name_from_cwd,
 };
 use cross_target::cross_target_sync_risk;
+pub use cross_target::refuse_cross_target;
+use rebase::rebase_workspace;
 
 /// Merge quarantines (`merge-quarantine-<id>`) are never synced (bn-2dyz).
 fn is_quarantine(name: &str) -> bool {
     maw_core::merge::quarantine_id::merge_id_from_name(name).is_some()
 }
-use rebase::rebase_workspace;
 
 pub use rebase::{
     RebaseConflict, RebaseConflicts, RebaseOutcome, delete_rebase_conflicts, read_rebase_conflicts,
@@ -41,6 +43,37 @@ pub use rebase::{
 // super::sync::rebase::rebase_workspace and super::sync::checks::committed_ahead_of_epoch
 // respectively, without needing re-exports here.
 // See crates/maw-cli/src/workspace/advance.rs.
+
+/// bn-mq6j: loud, unmissable — WARNING-prefixed and duplicated to stderr so
+/// this doesn't blend into ordinary stdout noise.
+///
+/// A workspace that is behind and has open conflicts is not replayed again:
+/// that would put markers into markers (bn-1gy5s).
+fn print_open_conflicts(
+    ws_name: &str,
+    state: &super::conflict_state::EffectiveConflictState,
+    is_stale: bool,
+) {
+    let n = state.conflict_count();
+    let mut lines = vec![if is_stale {
+        format!(
+            "WARNING: Workspace '{ws_name}' was not synced: it has {n} unresolved conflict(s) from an earlier sync:"
+        )
+    } else {
+        format!("WARNING: Workspace '{ws_name}' is up to date, but has {n} unresolved conflict(s):")
+    }];
+    for path in state.unresolved_paths() {
+        lines.push(format!("  - {}", path.display()));
+    }
+    lines.push(format!("  Resolve: maw ws resolve {ws_name} --list"));
+    if is_stale {
+        lines.push(format!("  Then: maw ws sync {ws_name}"));
+    }
+    for line in lines {
+        println!("{line}");
+        eprintln!("{line}");
+    }
+}
 
 /// Verify recorded conflict metadata against reality via the shared
 /// effective-conflict-state helper and print [`STALE_CLEAR_NOTICE`] when a
@@ -109,7 +142,7 @@ pub struct SyncJsonOutput {
     /// field name and shape as the merge sibling entry's `overlap_hint`. Absent
     /// unless `action == "rebased"` and an overlap was found.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub overlap_hint: Option<auto_rebase::OverlapHint>,
+    pub overlap_hint: Option<preview::OverlapHint>,
     /// Human-readable summary of what happened.
     pub message: String,
 }
@@ -173,10 +206,6 @@ pub fn sync(name: Option<&str>, all: bool, no_rebase: bool, format: OutputFormat
 /// Sync a single workspace, printing plain-text progress (the historical
 /// `maw ws sync <name>` behavior). Split out of [`sync`] so the JSON path
 /// (`build_sync_json`) can share none of this printing.
-#[expect(
-    clippy::too_many_lines,
-    reason = "sync handles multiple staleness/conflict paths; factoring them out would obscure the control flow"
-)]
 fn sync_one_text(name: Option<&str>, no_rebase: bool) -> Result<()> {
     let root = repo_root()?;
     let backend = get_backend()?;
@@ -211,11 +240,6 @@ fn sync_one_text(name: Option<&str>, no_rebase: bool) -> Result<()> {
         return Ok(());
     }
 
-    // bn-1abp: a user-initiated sync supersedes any pending auto-rebase
-    // notice — print it now (still informative) and consume it so it can't
-    // pop up, stale, after this sync re-points the workspace.
-    notice::print_notice_if_any(&root, &workspace_name);
-
     let ws_status = backend.status(&ws_id).map_err(|e| anyhow::anyhow!("{e}"))?;
     let ws_path = maw_core::model::layout::LayoutFlavor::detect_with_env(&root)
         .workspace_path(&root, &workspace_name);
@@ -229,33 +253,38 @@ fn sync_one_text(name: Option<&str>, no_rebase: bool) -> Result<()> {
     // bn-6xpz: reuse the returned state on the no-op path to surface any
     // residual committed conflicts instead of silently claiming "up to date".
     let conflict_state = report_cleared_stale_sidecar(&root, &workspace_name, &ws_path);
+    if let Some(ref state) = conflict_state
+        && state.is_conflicted()
+    {
+        print_open_conflicts(&workspace_name, state, ws_status.is_stale);
+        return Ok(());
+    }
 
     if !ws_status.is_stale {
-        // bn-6xpz: if the workspace is current but carries unresolved
-        // committed conflicts (e.g. a quiet sibling auto-rebase just recorded
-        // a conflict into it), report them so the caller isn't misled.
-        if let Some(ref state) = conflict_state
-            && state.is_conflicted()
-        {
-            // bn-mq6j: loud, unmissable — WARNING-prefixed and duplicated to
-            // stderr so this doesn't blend into ordinary stdout noise.
-            let n = state.conflict_count();
-            let header = format!(
-                "WARNING: Workspace '{workspace_name}' is up to date, but has {n} unresolved conflict(s):"
-            );
-            println!("{header}");
-            eprintln!("{header}");
-            for path in state.unresolved_paths() {
-                let line = format!("  - {}", path.display());
-                println!("{line}");
-                eprintln!("{line}");
-            }
-            let footer = format!("  Resolve: maw ws resolve {workspace_name} --list");
-            println!("{footer}");
-            eprintln!("{footer}");
-            return Ok(());
-        }
         println!("Workspace '{workspace_name}' is up to date.");
+        return Ok(());
+    }
+
+    if let Some(active_change) = cross_target_sync_risk(
+        &root,
+        &workspace_name,
+        ws_status.base_epoch.as_str(),
+        current_epoch.as_str(),
+    )? {
+        println!(
+            "Workspace '{workspace_name}' is behind current epoch, but that epoch tracks active change '{}' ({}) not yet on trunk.",
+            active_change.change_id, active_change.change_branch
+        );
+        println!(
+            "  Refusing to sync this unbound workspace to avoid pulling change-only commits into a trunk-targeted flow."
+        );
+        println!(
+            "  To continue change work, create/use a change-bound workspace: maw ws create --change {} <name>",
+            active_change.change_id
+        );
+        println!(
+            "  To continue trunk-only work, keep this workspace on its current base and merge with --into default."
+        );
         return Ok(());
     }
 
@@ -294,34 +323,12 @@ fn sync_one_text(name: Option<&str>, no_rebase: bool) -> Result<()> {
                 current_epoch.as_str(),
                 &ws_path,
                 ahead,
+                true,
                 "sync",
             )?;
             return Ok(());
         }
         Some(_) => {}
-    }
-
-    if let Some(active_change) = cross_target_sync_risk(
-        &root,
-        &workspace_name,
-        ws_status.base_epoch.as_str(),
-        current_epoch.as_str(),
-    )? {
-        println!(
-            "Workspace '{workspace_name}' is behind current epoch, but that epoch tracks active change '{}' ({}) not yet on trunk.",
-            active_change.change_id, active_change.change_branch
-        );
-        println!(
-            "  Refusing to sync this unbound workspace to avoid pulling change-only commits into a trunk-targeted flow."
-        );
-        println!(
-            "  To continue change work, create/use a change-bound workspace: maw ws create --change {} <name>",
-            active_change.change_id
-        );
-        println!(
-            "  To continue trunk-only work, keep this workspace on its current base and merge with --into default."
-        );
-        return Ok(());
     }
 
     println!("Workspace '{workspace_name}' is stale (behind current epoch), syncing...");
@@ -344,9 +351,9 @@ fn sync_one_text(name: Option<&str>, no_rebase: bool) -> Result<()> {
 /// printing text. Shared by `ws sync --format json` (prints one object) and
 /// `ws sync --all --format json` (collects one per stale workspace).
 ///
-/// Mirrors [`sync_one_text`]'s branches exactly, but every rebase runs with
-/// `RebaseRunOptions { print: false, .. }` so no stray text lands on
-/// stdout/stderr ahead of the JSON payload.
+/// Mirrors [`sync_one_text`]'s branches exactly, but every rebase runs
+/// without printing so no stray text lands on stdout/stderr ahead of the JSON
+/// payload.
 #[expect(
     clippy::too_many_lines,
     reason = "mirrors sync_one_text's staleness/conflict branches 1:1; factoring them out would obscure the parity between the text and JSON paths"
@@ -397,10 +404,6 @@ fn build_sync_json(name: Option<&str>, no_rebase: bool) -> Result<SyncJsonOutput
         });
     }
 
-    // bn-1abp: still consume any pending auto-rebase notice — it prints to
-    // stderr only, so it never corrupts the JSON payload on stdout.
-    notice::print_notice_if_any(&root, &workspace_name);
-
     let ws_status = backend.status(&ws_id).map_err(|e| anyhow::anyhow!("{e}"))?;
     let ws_path = maw_core::model::layout::LayoutFlavor::detect_with_env(&root)
         .workspace_path(&root, &workspace_name);
@@ -410,31 +413,56 @@ fn build_sync_json(name: Option<&str>, no_rebase: bool) -> Result<SyncJsonOutput
     let conflict_state =
         super::conflict_state::effective_conflict_state(&root, &workspace_name, &ws_path).ok();
 
+    if let Some(ref state) = conflict_state
+        && state.is_conflicted()
+    {
+        let n = state.conflict_count();
+        return Ok(SyncJsonOutput {
+            workspace: workspace_name.clone(),
+            action: "residual_conflicts".to_string(),
+            stale: ws_status.is_stale,
+            conflict_count: n,
+            conflicted_paths: state
+                .unresolved_paths()
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect(),
+            message: if ws_status.is_stale {
+                format!(
+                    "Workspace '{workspace_name}' was not synced: it has {n} unresolved conflict(s) from an earlier sync. Resolve: maw ws resolve {workspace_name} --list"
+                )
+            } else {
+                format!(
+                    "Workspace '{workspace_name}' is up to date, but has {n} unresolved conflict(s)."
+                )
+            },
+            ..Default::default()
+        });
+    }
+
     if !ws_status.is_stale {
-        if let Some(ref state) = conflict_state
-            && state.is_conflicted()
-        {
-            return Ok(SyncJsonOutput {
-                workspace: workspace_name.clone(),
-                action: "residual_conflicts".to_string(),
-                stale: false,
-                conflict_count: state.conflict_count(),
-                conflicted_paths: state
-                    .unresolved_paths()
-                    .iter()
-                    .map(|p| p.display().to_string())
-                    .collect(),
-                message: format!(
-                    "Workspace '{workspace_name}' is up to date, but has {} unresolved conflict(s).",
-                    state.conflict_count()
-                ),
-                ..Default::default()
-            });
-        }
         return Ok(SyncJsonOutput {
             workspace: workspace_name.clone(),
             action: "up_to_date".to_string(),
             message: format!("Workspace '{workspace_name}' is up to date."),
+            ..Default::default()
+        });
+    }
+
+    if let Some(active_change) = cross_target_sync_risk(
+        &root,
+        &workspace_name,
+        ws_status.base_epoch.as_str(),
+        current_epoch.as_str(),
+    )? {
+        return Ok(SyncJsonOutput {
+            workspace: workspace_name.clone(),
+            action: "cross_target_skip".to_string(),
+            stale: true,
+            message: format!(
+                "Workspace '{workspace_name}' is behind current epoch, but that epoch tracks active change '{}' ({}) not yet on trunk.",
+                active_change.change_id, active_change.change_branch
+            ),
             ..Default::default()
         });
     }
@@ -464,24 +492,25 @@ fn build_sync_json(name: Option<&str>, no_rebase: bool) -> Result<SyncJsonOutput
             // bn-20fp: compute the bn-2cvx overlap hint BEFORE the rebase
             // mutates the workspace — same field the merge sibling entry
             // carries, for schema consistency.
-            let overlap_hint = auto_rebase::compute_overlap_hint(
-                &root,
-                &backend,
-                &ws_id,
-                &ws_status,
-                current_epoch.as_str(),
-            );
-            let outcome = rebase::rebase_workspace_run(
+            let overlap_hint = maw_git::GixRepo::open(&ws_path)
+                .and_then(|repo| repo.rev_parse("HEAD"))
+                .ok()
+                .and_then(|head| {
+                    preview::compute_overlap_hint(
+                        &root,
+                        ws_status.base_epoch.as_str(),
+                        head,
+                        current_epoch.as_str(),
+                    )
+                });
+            let outcome = rebase_workspace(
                 &root,
                 &workspace_name,
                 ws_status.base_epoch.as_str(),
                 current_epoch.as_str(),
                 &ws_path,
                 ahead,
-                rebase::RebaseRunOptions {
-                    print: false,
-                    ..Default::default()
-                },
+                false,
                 "sync",
             )?;
             let final_state =
@@ -520,25 +549,8 @@ fn build_sync_json(name: Option<&str>, no_rebase: bool) -> Result<SyncJsonOutput
         Some(_) => {}
     }
 
-    if let Some(active_change) = cross_target_sync_risk(
-        &root,
-        &workspace_name,
-        ws_status.base_epoch.as_str(),
-        current_epoch.as_str(),
-    )? {
-        return Ok(SyncJsonOutput {
-            workspace: workspace_name.clone(),
-            action: "cross_target_skip".to_string(),
-            stale: true,
-            message: format!(
-                "Workspace '{workspace_name}' is behind current epoch, but that epoch tracks active change '{}' ({}) not yet on trunk.",
-                active_change.change_id, active_change.change_branch
-            ),
-            ..Default::default()
-        });
-    }
-
-    sync_worktree_to_epoch(&root, &workspace_name, current_epoch.as_str(), None)?;
+    // Quiet: stdout holds the JSON.
+    sync_worktree_to_epoch_quiet(&root, &workspace_name, current_epoch.as_str())?;
 
     Ok(SyncJsonOutput {
         workspace: workspace_name.clone(),
@@ -646,6 +658,14 @@ fn sync_all(no_rebase: bool) -> Result<()> {
         let ws_path = maw_core::model::layout::LayoutFlavor::detect_with_env(&root)
             .workspace_path(&root, name);
         let ws_status = backend.status(&ws.id).map_err(|e| anyhow::anyhow!("{e}"))?;
+        if super::conflict_state::effective_conflict_state(&root, name, &ws_path)
+            .is_ok_and(|state| state.is_conflicted())
+        {
+            skipped_with_work.push(format!(
+                "{name} (unresolved conflicts from an earlier sync \u{2014} maw ws resolve {name} --list)"
+            ));
+            continue;
+        }
         let ahead_count = match committed_ahead_of_epoch(&ws_path, &ws_status.base_epoch) {
             None => {
                 skipped_with_work.push(format!(
@@ -685,9 +705,10 @@ fn sync_all(no_rebase: bool) -> Result<()> {
                 current_epoch.as_str(),
                 &ws_path,
                 ahead,
+                true,
                 "sync-all",
             ) {
-                Ok(()) => {
+                Ok(_) => {
                     rebased += 1;
                 }
                 Err(e) => errors.push(format!("{name}: {e}")),
@@ -782,9 +803,14 @@ fn claim_stale_warning_slot() -> bool {
     !STALE_WARNING_EMITTED.swap(true, std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Auto-sync a stale workspace before running a command.
+/// Auto-sync a stale workspace before running a git command in it.
+///
 /// In the git worktree model, this updates the worktree HEAD to the current epoch.
 /// Returns `Ok(())` whether or not it was stale (idempotent).
+///
+/// This is how a workspace gets main's changes without asking for them
+/// (bn-1gy5s): commits of its own are replayed, but only if that is clean and
+/// nothing is uncommitted. A conflict waits for `maw ws sync`.
 ///
 /// The stale-workspace WARNING blocks are emitted at most once per maw
 /// process (bn-1abp) — repeated calls stay silent but still skip the sync.
@@ -884,40 +910,30 @@ pub fn auto_sync_if_stale(name: &str, _path: &Path) -> Result<()> {
     };
 
     // Under the lock: perform all checks and capture HEAD atomically.
-    // Safety: never auto-sync over committed work. When epoch advances laterally
-    // (another workspace merged while this one has commits), the workspace is
-    // stale AND has diverged commits. Syncing would wipe those commits.
-    // The lead agent must merge this workspace first.
+    // Safety: never fast-forward over committed work. When the epoch advances
+    // laterally (another workspace merged while this one has commits), the
+    // workspace is stale AND has diverged commits, which must be replayed.
     // NOTE: Compare against base epoch, not current — see bn-18dj.
-    match committed_ahead_of_epoch(&ws_path, &ws_status.base_epoch) {
-        None => {
-            drop(lock);
-            if claim_stale_warning_slot() {
-                eprintln!(
-                    "WARNING: Workspace '{name}' is behind the current epoch (another merge advanced repository state), \
-                     but git could not determine commit count. Skipping auto-sync to preserve committed work."
-                );
-                eprintln!(
-                    "  The lead agent should merge this workspace: maw ws merge {name} --into default --message \"<msg>\""
-                );
-            }
-            return Ok(());
+    let Some(ahead) = committed_ahead_of_epoch(&ws_path, &ws_status.base_epoch) else {
+        drop(lock);
+        if claim_stale_warning_slot() {
+            eprintln!(
+                "WARNING: Workspace '{name}' is behind the current epoch (another merge advanced repository state), \
+                 but git could not determine commit count. Skipping auto-sync to preserve committed work."
+            );
+            eprintln!(
+                "  The lead agent should merge this workspace: maw ws merge {name} --into default --message \"<msg>\""
+            );
         }
-        Some(ahead) if ahead > 0 => {
-            drop(lock);
-            if claim_stale_warning_slot() {
-                eprintln!(
-                    "WARNING: Workspace '{name}' is behind the current epoch (another merge advanced repository state since \
-                     this one was created), and has {ahead} committed commit(s) not yet merged."
-                );
-                eprintln!("  Skipping auto-sync to preserve committed work.");
-                eprintln!(
-                    "  The lead agent should merge or rebase this workspace: maw ws merge {name} --into default --message \"<msg>\"  or  maw ws sync {name}"
-                );
-            }
-            return Ok(());
-        }
-        Some(_) => {}
+        return Ok(());
+    };
+
+    if git_operation_in_progress(&ws_path) {
+        eprintln!(
+            "note: workspace '{name}' is behind the current epoch; not synced during a git \
+             merge, rebase, cherry-pick, revert or bisect"
+        );
+        return Ok(());
     }
 
     if let Some(active_change) = cross_target_sync_risk(
@@ -962,6 +978,12 @@ pub fn auto_sync_if_stale(name: &str, _path: &Path) -> Result<()> {
         return Ok(());
     }
 
+    if ahead > 0 {
+        // The epoch lock comes before the workspace's.
+        drop(lock);
+        return replay_before_command(&root, name, &ws_path);
+    }
+
     // bn-29z8 Defect B (CAS): capture HEAD OID NOW, under the lock, AFTER all
     // the skip checks passed. This is the "expected" value for the CAS in
     // sync_worktree_to_epoch_inner. If a concurrent git commit lands between
@@ -969,9 +991,9 @@ pub fn auto_sync_if_stale(name: &str, _path: &Path) -> Result<()> {
     // the move and skips the sync.
     //
     // Note: the lock guards against concurrent MAW processes; we cannot hold
-    // the lock across the git subprocess (that would deadlock sibling auto-
-    // rebase). The CAS provides the final safety net for the small window
-    // between lock release and the actual checkout syscall.
+    // the lock across the git subprocess (it may run maw itself). The CAS
+    // provides the final safety net for the small window between lock release
+    // and the actual checkout syscall.
     let expected_head_hex: Option<String> = {
         use maw_git::GitRepo as _;
         maw_git::GixRepo::open(&ws_path)
@@ -998,6 +1020,9 @@ pub fn auto_sync_if_stale(name: &str, _path: &Path) -> Result<()> {
     match outcome {
         SyncOutcome::Synced => {
             eprintln!("Workspace '{name}' synced. Proceeding with command.");
+            if let Some(before) = expected_head_hex {
+                print_changed_files(&ws_path, &before, current_epoch.as_str());
+            }
             eprintln!();
         }
         SyncOutcome::SkippedHeadMoved => {
@@ -1007,6 +1032,98 @@ pub fn auto_sync_if_stale(name: &str, _path: &Path) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// The rest of [`auto_sync_if_stale`] for a workspace with commits of its own.
+///
+/// Whatever stands in the way, the user's command then runs on the workspace
+/// as it is; `maw exec` reports a conflict or a failed replay right after this.
+fn replay_before_command(root: &Path, name: &str, ws_path: &Path) -> Result<()> {
+    // Not while an epoch mutation runs: it may be merging this workspace. The
+    // next git command tries again.
+    let Ok(Some(_epoch_lock)) = crate::epoch_lock::EpochLock::try_acquire(root, "exec auto-sync")
+    else {
+        return Ok(());
+    };
+    let Ok(Some(_lock)) = lock::WorkspaceRebaseLock::try_acquire(root, name) else {
+        return Ok(());
+    };
+    // Everything again, now that it cannot change under us.
+    let epoch = manifold_refs::read_epoch_current(root)?;
+    let base = manifold_refs::read_ref(root, &manifold_refs::workspace_epoch_ref(name))?;
+    let (Some(epoch), Some(base)) = (epoch, base) else {
+        return Ok(());
+    };
+    if cross_target_sync_risk(root, name, base.as_str(), epoch.as_str())?.is_some() {
+        return Ok(());
+    }
+    let ready = preview::current_standing(root, name, ws_path)
+        .is_ok_and(|standing| standing.behind && standing.conflict.is_none())
+        && super::conflict_state::effective_conflict_state(root, name, ws_path)
+            .is_ok_and(|state| !state.is_conflicted())
+        && dirty_status_entries(ws_path).is_ok_and(|dirty| dirty.is_empty());
+    if !ready {
+        return Ok(());
+    }
+    let Ok(replay) = rebase::replay(root, name, base.as_str(), epoch.as_str(), ws_path, false)
+    else {
+        return Ok(());
+    };
+    if !replay.conflicts().is_empty() {
+        return Ok(());
+    }
+    eprintln!(
+        "Workspace '{name}' is behind the current epoch \u{2014} replaying its {} commit(s) onto it before running command...",
+        replay.replayed
+    );
+    match rebase::move_to_replay(root, name, ws_path, &replay, false, "exec") {
+        Ok(_) => {
+            eprintln!("Workspace '{name}' synced. Proceeding with command.");
+            print_changed_files(ws_path, &replay.head.to_string(), &replay.tip.to_string());
+            if let Some(hint) =
+                preview::compute_overlap_hint(root, base.as_str(), replay.head, epoch.as_str())
+            {
+                eprintln!("  {}", hint.advice());
+            }
+        }
+        Err(e) => eprintln!("WARNING: {e:#}\n  Proceeding with command."),
+    }
+    eprintln!();
+    Ok(())
+}
+
+/// Tell the agent which files a sync before its command changed on disk.
+fn print_changed_files(ws_path: &Path, before: &str, after: &str) {
+    let changed = || -> Result<Vec<String>> {
+        let repo = maw_git::GixRepo::open(ws_path)?;
+        let paths =
+            super::ff_absorb::compute_ff_changed_paths(&repo, &before.parse()?, &after.parse()?)?;
+        Ok(paths.iter().map(|p| p.display().to_string()).collect())
+    };
+    match changed() {
+        Ok(paths) if !paths.is_empty() => eprintln!(
+            "  {} file(s) changed, re-read them before editing: {}",
+            paths.len(),
+            preview::name_some(&paths)
+        ),
+        Ok(_) => {}
+        Err(e) => tracing::warn!(error = %e, "could not list the files a sync changed"),
+    }
+}
+
+/// Whether git is in the middle of an operation that goes over several
+/// commands. It has HEAD where it needs it, often with a clean worktree.
+fn git_operation_in_progress(ws_path: &Path) -> bool {
+    const STATE: [&str; 6] = [
+        "MERGE_HEAD",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+        "BISECT_LOG",
+        "rebase-merge",
+        "rebase-apply",
+    ];
+    maw_git::GixRepo::open(ws_path)
+        .is_ok_and(|repo| STATE.iter().any(|name| repo.git_dir().join(name).exists()))
 }
 
 #[cfg(test)]

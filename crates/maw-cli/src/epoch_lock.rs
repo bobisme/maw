@@ -1,13 +1,13 @@
 //! Repo-level single-writer epoch lock (bn-13rc).
 //!
 //! maw's core use case is many agents mutating one repository concurrently.
-//! Epoch mutations — `ws merge` (including FF-absorb and sibling auto-rebase),
+//! Epoch mutations — `ws merge` (including FF-absorb and updating its sources),
 //! `ws advance`, `epoch sync`, `gc`, `ws destroy`, `doctor --repair` and
 //! `merge promote` — all read-modify-write
 //! shared manifold state (`refs/manifold/epoch/current`, per-workspace epoch
 //! refs, the branch tip, destroy/recovery records). If two maw processes
 //! interleave those phases the result is undefined: a lost epoch write, a
-//! sibling rebased onto a tip that no longer exists, a half-pruned record.
+//! workspace rebased onto a tip that no longer exists, a half-pruned record.
 //!
 //! This module provides ONE advisory lock for the whole repo's epoch state at
 //! `<repo>/.manifold/locks/epoch.lock`, so at most one maw process is ever
@@ -34,11 +34,13 @@
 //! **The epoch lock is ALWAYS acquired BEFORE any per-workspace lock, never
 //! after.** `ws sync --rebase` takes the epoch lock first (in [`crate::workspace::sync`])
 //! and only then the per-workspace rebase lock deeper in the pipeline. `ws merge`
-//! holds the epoch lock across its own sibling auto-rebase, which takes
-//! per-workspace locks — again epoch-first. No code path acquires the epoch lock
-//! while already holding a per-workspace lock. The best-effort
-//! `auto_sync_if_stale` path takes only a *try*-lock on the per-workspace lock
-//! and never the epoch lock, so it cannot deadlock or serialize read commands.
+//! holds the epoch lock and takes the locks of its own sources — again
+//! epoch-first. No code path acquires the epoch lock while already holding a
+//! per-workspace lock. The best-effort `auto_sync_if_stale` path
+//! (`maw exec <ws> -- git ...`) only ever *tries* to take a lock, and skips the
+//! update if it is held, so it cannot deadlock or serialize read commands. It
+//! takes the epoch lock only to replay commits (bn-1gy5s): that must not run
+//! while the workspace is being merged.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -212,27 +214,28 @@ impl EpochLock {
         Self::acquire_with(root, command, WaitPolicy::resolve(root, command)?)
     }
 
+    /// Take the lock if nobody holds it, without waiting or printing.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the lock directory or file cannot be
+    /// created/opened.
+    pub fn try_acquire(root: &Path, command: &str) -> Result<Option<Self>> {
+        let (file, path) = open_lockfile(root)?;
+        if !try_lock(&file)? {
+            return Ok(None);
+        }
+        write_holder(&file, command)?;
+        Ok(Some(Self { _file: file, path }))
+    }
+
     /// Acquire with an explicit [`WaitPolicy`] (used by tests).
     ///
     /// # Errors
     ///
     /// See [`EpochLock::acquire`].
     pub fn acquire_with(root: &Path, command: &str, policy: WaitPolicy) -> Result<Self> {
-        let path = lock_path(root);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("failed to create epoch lock dir {}", parent.display()))?;
-        }
-
-        // create-if-missing, never truncate — a stale (crashed-holder) file is
-        // reused as-is; its content is overwritten only once WE hold the lock.
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)
-            .with_context(|| format!("failed to open epoch lockfile {}", path.display()))?;
+        let (file, path) = open_lockfile(root)?;
 
         // Fast, uncontended path: a single non-blocking attempt.
         if try_lock(&file)? {
@@ -271,6 +274,25 @@ impl EpochLock {
         );
         Err(EpochLockBusy.into())
     }
+}
+
+/// Open the lockfile, creating it if missing.
+fn open_lockfile(root: &Path) -> Result<(File, PathBuf)> {
+    let path = lock_path(root);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create epoch lock dir {}", parent.display()))?;
+    }
+    // create-if-missing, never truncate — a stale (crashed-holder) file is
+    // reused as-is; its content is overwritten only once WE hold the lock.
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .with_context(|| format!("failed to open epoch lockfile {}", path.display()))?;
+    Ok((file, path))
 }
 
 /// Non-blocking exclusive lock attempt. `Ok(true)` = acquired, `Ok(false)` =

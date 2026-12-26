@@ -169,6 +169,19 @@ fn mutation_bn_p3m9_global_ff_paths_only_breaks_coherence() {
     );
 }
 
+/// The sibling auto-rebase before bn-1gy5s: it lost nothing, but moved files
+/// under whoever worked there.
+#[test]
+fn mutation_pre_bn_1gy5s_merge_rebases_others() {
+    expect_counterexample(
+        mutated(
+            configs::fast_merge_crash_destroy(),
+            Mutation::MergeRebasesOthers,
+        ),
+        P_OTHERS_ALONE,
+    );
+}
+
 #[test]
 fn mutation_split_commit_cas_breaks_atomicity() {
     expect_counterexample(
@@ -279,61 +292,76 @@ fn mutation_pre_bn_3w2b_promote_unlocked_regresses_epoch() {
 // bn-302v: former residuals, now must-hold, with the old shapes as mutations
 // ---------------------------------------------------------------------------
 
-/// With agents editing and committing at ANY time, the FF-absorb sibling loop
-/// (sibling try-lock + re-check on fresh facts + HEAD CAS) loses nothing.
+/// With agents editing and committing at ANY time, a merge that absorbs and
+/// brings its source up to date (try-lock + re-check on fresh facts + HEAD CAS)
+/// loses nothing.
 /// Was `residual_ff_absorb_races_concurrent_agent`.
 #[test]
 fn fast_ff_absorb_agents_anytime() {
     check_green(configs::fast_ff_absorb_agents_anytime());
 }
 
-/// Pre-bn-302v sibling write (no lock, classification-time dirty set,
-/// unconditional `set_head`): a concurrent agent write is dropped.
+/// Pre-bn-302v write (no re-check, unconditional `set_head`): a concurrent
+/// agent write is dropped.
 #[test]
-fn mutation_pre_bn_302v_ff_no_sibling_lock_loses_agent_work() {
+fn mutation_pre_bn_302v_no_recheck_loses_agent_work() {
     expect_counterexample(
         mutated(
             configs::fast_ff_absorb_agents_anytime(),
-            Mutation::FfNoSiblingLockRecheck,
+            Mutation::UpdateNoRecheck,
         ),
         P_NO_LOST_WORK,
     );
 }
 
-/// A crash anywhere inside the FF-absorb sibling loop leaves every sibling
-/// coherent: its epoch ref is written last, so it is never ahead of HEAD.
+/// A crash anywhere inside the update of the source leaves it coherent: its
+/// epoch ref is written last, so it is never ahead of HEAD.
 /// Was `residual_ff_absorb_crash_leaves_leading_epoch_ref`.
 #[test]
-fn fast_ff_absorb_crash_in_loop() {
-    check_green(configs::fast_ff_absorb_crash_in_loop());
+fn fast_ff_absorb_crash_in_update() {
+    check_green(configs::fast_ff_absorb_crash_in_update());
 }
 
 /// Pre-bn-302v order (epoch ref first): a crash leaves it AHEAD of HEAD.
 #[test]
-fn mutation_pre_bn_302v_ff_ref_before_head_breaks_coherence() {
+fn mutation_pre_bn_302v_ref_first_breaks_coherence() {
     expect_counterexample(
         mutated(
-            configs::fast_ff_absorb_crash_in_loop(),
-            Mutation::FfRefBeforeHead,
+            configs::fast_ff_absorb_crash_in_update(),
+            Mutation::UpdateRefFirst,
         ),
         P_WS_COHERENT,
     );
 }
 
-/// ... and the next merge of that sibling cannot silently revert the
+/// ... and the next merge of that workspace cannot silently revert the
 /// absorbed hunks. Was `residual_ff_absorb_crash_then_merge_reverts`.
 #[test]
-fn fast_ff_absorb_crash_then_merge_sibling() {
-    check_green(configs::fast_ff_absorb_crash_then_merge_sibling());
+fn fast_ff_absorb_crash_then_merge_again() {
+    check_green(configs::fast_ff_absorb_crash_then_merge_again());
 }
 
-/// Pre-bn-302v order: the next merge of the sibling silently reverts.
+/// Pre-bn-1gy5s order of a rebase (HEAD, then the files): after a crash the
+/// files look as if the workspace had undone what the epoch brought, and its
+/// next merge does undo it.
 #[test]
-fn mutation_pre_bn_302v_ff_ref_before_head_then_merge_reverts() {
+fn mutation_pre_bn_1gy5s_head_first_then_merge_reverts() {
     expect_counterexample(
         mutated(
-            configs::fast_ff_absorb_crash_then_merge_sibling(),
-            Mutation::FfRefBeforeHead,
+            configs::fast_ff_absorb_crash_then_merge_again(),
+            Mutation::UpdateHeadFirst,
+        ),
+        P_NO_SILENT_REVERT,
+    );
+}
+
+/// Pre-bn-302v order: the next merge of the workspace silently reverts.
+#[test]
+fn mutation_pre_bn_302v_ref_first_then_merge_reverts() {
+    expect_counterexample(
+        mutated(
+            configs::fast_ff_absorb_crash_then_merge_again(),
+            Mutation::UpdateRefFirst,
         ),
         P_NO_SILENT_REVERT,
     );
@@ -346,7 +374,7 @@ fn mutation_pre_bn_302v_ff_ref_before_head_then_merge_reverts() {
 fn mutation_pre_bn_302v_ff_absorb_ignores_merge_journal_strands_recovery() {
     expect_counterexample(
         mutated(
-            configs::fast_ff_absorb_crash_then_merge_sibling(),
+            configs::fast_ff_absorb_crash_then_merge_again(),
             Mutation::FfAbsorbIgnoresMergeJournal,
         ),
         P_RECOVERY_CONVERGES,

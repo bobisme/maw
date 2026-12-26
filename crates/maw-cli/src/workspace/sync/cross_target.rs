@@ -136,3 +136,28 @@ pub(super) fn cross_target_sync_risk(
 
     Ok(None)
 }
+
+/// Refuse to move a workspace of the trunk to the epoch of an active change.
+///
+/// See [`cross_target_sync_risk`]: it would take in commits of that
+/// change, and carry them to the trunk with its next merge.
+///
+/// Everything that moves a workspace to an epoch calls this for exactly that
+/// epoch, before anything is written.
+///
+/// # Errors
+///
+/// Returns the refusal, or an error if that cannot be told.
+pub fn refuse_cross_target(root: &Path, ws_name: &str, base: &str, epoch: &str) -> Result<()> {
+    if let Some(change) = cross_target_sync_risk(root, ws_name, base, epoch)? {
+        bail!(
+            "Workspace '{ws_name}' is not bound to a change, but the current epoch tracks active change '{}' ({}), which is not on trunk yet. Nothing was changed.\n  \
+             To work on that change: maw ws create --change {} <name>\n  \
+             Otherwise keep this workspace on its base until the change has landed.",
+            change.change_id,
+            change.change_branch,
+            change.change_id
+        );
+    }
+    Ok(())
+}

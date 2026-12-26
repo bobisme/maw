@@ -240,9 +240,8 @@ fn try_repair_epoch_drift(root: Option<&Path>) -> Option<DoctorCheck> {
     };
     let branch = config.branch();
     let default_ws = config.default_workspace();
-    let backend = maw_core::backend::git::GitWorktreeBackend::new(root.to_path_buf());
 
-    match auto_advance_if_safe(root, branch, default_ws, &backend) {
+    match auto_advance_if_safe(root, branch, default_ws) {
         Ok(AutoAdvanceOutcome::Advanced {
             report,
             new_epoch_short,
@@ -790,8 +789,8 @@ fn check_epoch_lock(root: Option<&Path>) -> DoctorCheck {
 /// - `in_sync` → `[OK]` "epoch is in sync".
 /// - `ff_absorbable` → `[WARN]` "branch ahead of epoch by N commit(s);
 ///   safe to advance" + fix hint `maw epoch sync`.
-/// - `ff_blocked` → `[WARN]` "auto-advance blocked by workspace(s) ...";
-///   the merge will absorb when those workspaces resolve.
+/// - `ff_blocked` → `[WARN]` "blocked by uncommitted changes in ...";
+///   the merge will absorb once they are committed or stashed.
 /// - `diverged` → `[FAIL]` "epoch and branch have forked".
 ///
 /// `warn` (not `fail`) for the auto-advanceable case because the system is
@@ -830,8 +829,7 @@ fn check_epoch_drift(root: Option<&Path>) -> DoctorCheck {
     };
     let branch = config.branch();
 
-    let backend = maw_core::backend::git::GitWorktreeBackend::new(root.to_path_buf());
-    let report = match classify_drift(root, branch, &backend) {
+    let report = match classify_drift(root, branch) {
         Ok(Some(r)) => r,
         Ok(None) => {
             return DoctorCheck {
@@ -876,20 +874,17 @@ fn check_epoch_drift(root: Option<&Path>) -> DoctorCheck {
             status: "warn".to_string(),
             message: format!(
                 "epoch drift: branch '{branch}' is {} commit(s) ahead of epoch \
-                 ({} → {}), blocked by workspace(s) {}. The next `maw ws merge` \
-                 will absorb the FF range once those workspaces are resolved.",
+                 ({} → {}), blocked by uncommitted changes in {}. The next \
+                 `maw ws merge` absorbs the commits once they are committed or stashed.",
                 report.ff_commit_count,
                 report.epoch_short,
                 report.branch_short,
                 report.blocking_workspaces.join(", "),
             ),
-            fix: Some(format!(
-                "Fix: maw ws merge {} --into default --check  (resolve, then retry)",
-                report
-                    .blocking_workspaces
-                    .first()
-                    .map_or("<ws>", String::as_str),
-            )),
+            fix: Some(
+                "Fix: maw exec default -- git status  (commit or stash the changes, then retry)"
+                    .to_string(),
+            ),
         },
         EpochDriftKind::Diverged => DoctorCheck {
             name,

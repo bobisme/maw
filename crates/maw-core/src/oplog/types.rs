@@ -140,13 +140,13 @@ pub enum OpPayload {
         data: BTreeMap<String, serde_json::Value>,
     },
 
-    /// A workspace was rebased onto a new epoch (either by `maw ws sync
-    /// --rebase` or by the sibling auto-rebase orchestrator after a merge).
+    /// A workspace was rebased onto a new epoch: by `maw ws sync` or `advance`,
+    /// before a git command of `maw exec`, or by its own merge. (Before
+    /// bn-1gy5s, also by the merges of other workspaces.)
     ///
     /// This variant makes rebase operations visible in `maw ws history`
-    /// (bn-20sa: sibling auto-rebases and sync rebases were invisible, so
-    /// `maw ws history` showed only [create] for a workspace that had been
-    /// rebased multiple times by other agents' merges).
+    /// (bn-20sa: they were invisible, so `maw ws history` showed only [create]
+    /// for a workspace that had been rebased multiple times).
     Rebase {
         /// The old epoch that was the workspace's base before the rebase.
         old_epoch: EpochId,
@@ -162,9 +162,9 @@ pub enum OpPayload {
         replayed: usize,
         /// Number of unresolved conflicts in the rebased state.
         conflicts: usize,
-        /// Trigger context: one of `"sync"`, `"sync-all"`, or a string of
-        /// the form `"auto-rebase:merge(<sources>)"` when triggered by a
-        /// sibling merge.
+        /// Trigger context: one of `"sync"`, `"sync-all"`, `"advance"`,
+        /// `"exec"`, `"merge"`; in old entries also a string of the form
+        /// `"auto-rebase:merge(<sources>)"`.
         trigger: String,
     },
 }

@@ -9,6 +9,9 @@
 //! The worktree kept the OLD blobs behind a HEAD that claimed otherwise, so
 //! `git status` reported them as a local revert of the skipped commit.
 //!
+//! Since bn-1gy5s an absorb writes to no sibling. The same shapes must hold for
+//! the sibling's own sync, which now brings those paths.
+//!
 //! These tests drive the built `maw` binary so the whole merge/absorb wiring
 //! is exercised. Rebuild `maw-cli` before trusting a run.
 
@@ -89,10 +92,9 @@ fn setup(dir: &Path) {
 /// survives byte-for-byte, and — the symptom that made this a data-loss bug —
 /// its next commit must NOT revert the sibling's hunk.
 ///
-/// This shape never reaches FF-absorb (epoch == branch at merge time); it is
-/// handled by the post-merge sibling auto-rebase, which skips dirty siblings.
-/// The test pins that end-to-end behaviour so a future change to either path
-/// cannot reintroduce the field symptom.
+/// This shape never reaches FF-absorb (epoch == branch at merge time). The test
+/// pins the end-to-end behaviour so a future change cannot reintroduce the
+/// field symptom.
 #[test]
 fn dirty_sibling_editing_the_merged_file_is_not_advanced_no_silent_revert() {
     let td = tempfile::tempdir().expect("tempdir");
@@ -142,8 +144,8 @@ fn dirty_sibling_editing_the_merged_file_is_not_advanced_no_silent_revert() {
         ],
     );
     assert!(
-        out.contains("victim") && out.contains("skipped: dirty"),
-        "merge must report the dirty sibling as skipped; got:\n{out}"
+        out.contains("victim \u{2014} behind"),
+        "merge must report the dirty sibling as behind; got:\n{out}"
     );
 
     // HEAD must not have moved: an advance here is what strands the stale
@@ -194,9 +196,9 @@ fn dirty_sibling_editing_the_merged_file_is_not_advanced_no_silent_revert() {
 
 /// Drive the exact continuum shape:
 ///   `ws_epoch` (A)  <  `pre_absorb_epoch` (B)  <  branch tip (C)
-/// and assert the FF-absorbed sibling's worktree matches its new HEAD.
+/// and assert the sibling's worktree matches its new HEAD once it is synced.
 #[test]
-fn ff_absorb_refreshes_paths_a_doubly_stale_sibling_missed() {
+fn sync_refreshes_all_paths_of_a_doubly_stale_sibling() {
     let td = tempfile::tempdir().expect("tempdir");
     let root = td.path();
     setup(root);
@@ -242,13 +244,19 @@ fn ff_absorb_refreshes_paths_a_doubly_stale_sibling_missed() {
     );
 
     let victim = root.join(".maw/workspaces/victim");
+    assert_eq!(
+        std::fs::read_to_string(victim.join("f2.txt")).expect("read victim f2"),
+        "f2-at-A\n",
+        "the merge must not write to the sibling"
+    );
+    maw(root, &["ws", "sync", "victim"]);
 
     // The bug: f1.txt kept its A content because `ff_paths` (diff B..C) only
     // named f2.txt, while HEAD and the index jumped to the tip.
     let f1 = std::fs::read_to_string(victim.join("f1.txt")).expect("read victim f1");
     assert_eq!(
         f1, "f1-at-B\n",
-        "FF-absorb left a doubly-stale sibling holding the pre-B blob of f1.txt"
+        "a doubly-stale sibling holds the pre-B blob of f1.txt"
     );
     let f2 = std::fs::read_to_string(victim.join("f2.txt")).expect("read victim f2");
     assert_eq!(f2, "f2-at-C\n", "absorbed-range path was not materialized");
@@ -258,26 +266,17 @@ fn ff_absorb_refreshes_paths_a_doubly_stale_sibling_missed() {
     let status = git(&victim, &["status", "--porcelain"]);
     assert!(
         status.is_empty(),
-        "FF-absorbed sibling must be clean, got:\n{status}"
-    );
-
-    // bn-2fto (field-report Expected item 3): the FF-absorb moved this
-    // sibling's HEAD and epoch ref behind the agent's back. That advance must
-    // be visible in `maw ws history` — it used to leave no trace at all.
-    let history = maw(root, &["ws", "history", "victim"]);
-    assert!(
-        history.contains("[rebase]") && history.contains("absorb:ff("),
-        "FF-absorb advance must be recorded in ws history; got:\n{history}"
+        "the synced sibling must be clean, got:\n{status}"
     );
 }
 
-/// A directory-to-file transition must be applied child-first during an FF
-/// absorb. If the new file is written before the old tracked child is removed,
-/// the directory still occupies the destination and the write fails. The old
-/// code then moved HEAD and the index anyway, leaving the sibling dirty at a
-/// path that should have been cleanly materialized.
+/// A directory-to-file transition must be applied child-first. If the new file
+/// is written before the old tracked child is removed, the directory still
+/// occupies the destination and the write fails. The FF absorb then moved HEAD
+/// and the index anyway, leaving the sibling dirty at a path that should have
+/// been cleanly materialized.
 #[test]
-fn ff_absorb_materializes_directory_to_file_transition_cleanly() {
+fn sync_after_ff_absorb_materializes_directory_to_file_transition_cleanly() {
     let td = tempfile::tempdir().expect("tempdir");
     let root = td.path();
     setup(root);
@@ -297,8 +296,7 @@ fn ff_absorb_materializes_directory_to_file_transition_cleanly() {
     git_quiet(root, &["add", "-A"]);
     git_quiet(root, &["commit", "-m", "B: shape becomes a file"]);
 
-    // Give the source real work. Its merge absorbs A..B and refreshes the
-    // clean victim workspace as a sibling.
+    // Give the source real work. Its merge absorbs A..B.
     let src_path = root.join(".maw/workspaces/src");
     std::fs::write(src_path.join("src.txt"), "src work\n").expect("write src file");
     maw(root, &["exec", "src", "--", "git", "add", "-A"]);
@@ -320,9 +318,10 @@ fn ff_absorb_materializes_directory_to_file_transition_cleanly() {
     );
 
     let victim = root.join(".maw/workspaces/victim");
+    maw(root, &["ws", "sync", "victim"]);
     assert!(
         victim.join("shape").is_file(),
-        "FF absorb must replace the old directory with the target file"
+        "the sync must replace the old directory with the target file"
     );
     assert_eq!(
         std::fs::read_to_string(victim.join("shape")).expect("read materialized shape"),
@@ -331,7 +330,7 @@ fn ff_absorb_materializes_directory_to_file_transition_cleanly() {
     let status = git(&victim, &["status", "--porcelain"]);
     assert!(
         status.is_empty(),
-        "directory-to-file FF absorb must leave the sibling clean, got:\n{status}"
+        "directory-to-file sync must leave the sibling clean, got:\n{status}"
     );
 }
 
@@ -343,8 +342,8 @@ fn ff_absorb_materializes_directory_to_file_transition_cleanly() {
 /// sibling's next commit then silently REVERTED the epoch's hunks in that path
 /// (data loss that only surfaced at review time).
 ///
-/// The safe behavior: leave the sibling exactly where it is (like auto-rebase's
-/// `SkippedDirty`), warn, and let a later `maw ws sync` do a real 3-way rebase.
+/// The safe behavior: leave the sibling exactly where it is, say that it is
+/// behind, and let a later `maw ws sync` do a real 3-way rebase.
 #[test]
 fn ff_absorb_leaves_stale_dirty_sibling_untouched_no_silent_revert() {
     let td = tempfile::tempdir().expect("tempdir");
@@ -399,10 +398,10 @@ fn ff_absorb_leaves_stale_dirty_sibling_untouched_no_silent_revert() {
         f1, "f1-EDITED-BY-AGENT\n",
         "FF-absorb must never clobber an uncommitted local edit"
     );
-    // The merge names the stale sibling it declined to fast-forward.
+    // The merge names the stale sibling.
     assert!(
-        out.contains("left stale (NOT fast-forwarded)"),
-        "merge must warn that the stale-but-edited sibling was left stale; got:\n{out}"
+        out.contains("victim \u{2014} behind"),
+        "merge must say that the edited sibling is behind; got:\n{out}"
     );
     // The core invariant: HEAD did NOT move. Advancing it is what makes the
     // next commit silently revert the epoch's hunks.
@@ -450,20 +449,20 @@ fn ff_absorb_leaves_stale_dirty_sibling_untouched_no_silent_revert() {
         "agent commit must carry the agent's own f1 edit"
     );
 
-    // bn-2fto (field-report Expected item 3): a skipped sibling is as important
-    // to see as an advanced one — the agent needs to learn from its own history
-    // why its workspace stayed behind the epoch.
-    let history = maw(root, &["ws", "history", "victim"]);
+    // bn-2fto (field-report Expected item 3): the agent needs to learn that its
+    // workspace is behind, and here that its edit conflicts with the epoch's.
+    let told = maw(root, &["exec", "victim", "--", "true"]);
     assert!(
-        history.contains("ff-absorb-skipped") && history.contains("f1.txt"),
-        "FF-absorb skip must be recorded in ws history (naming the stale path); got:\n{history}"
+        told.contains("CONFLICT:") && told.contains("f1.txt"),
+        "the conflict must be reported with its path; got:\n{told}"
     );
 }
 
 /// A stale descendant path conflicts with a dirty ancestor path. Exact set
 /// intersection misses this directory/file shape, which previously let the
 /// FF materializer follow an untracked symlink and write outside the sibling
-/// workspace before advancing its HEAD.
+/// workspace before advancing its HEAD. Neither the merge nor the sibling's own
+/// sync may do that.
 #[cfg(unix)]
 #[test]
 fn ff_absorb_does_not_write_through_dirty_ancestor_symlink() {
@@ -518,8 +517,17 @@ fn ff_absorb_does_not_write_through_dirty_ancestor_symlink() {
     );
 
     assert!(
-        out.contains("left stale (NOT fast-forwarded)"),
-        "merge must report the prefix-conflicting sibling as stale; got:\n{out}"
+        out.contains("victim \u{2014} behind"),
+        "merge must report the sibling as behind; got:\n{out}"
+    );
+    let sync = Command::new(MAW)
+        .current_dir(root)
+        .args(["ws", "sync", "victim"])
+        .output()
+        .expect("run maw ws sync");
+    assert!(
+        !sync.status.success() && String::from_utf8_lossy(&sync.stderr).contains("shape"),
+        "the sync must refuse and name the symlink"
     );
     assert_eq!(
         git(&victim, &["rev-parse", "HEAD"]),
@@ -535,6 +543,6 @@ fn ff_absorb_does_not_write_through_dirty_ancestor_symlink() {
     );
     assert!(
         !outside.join("file.txt").exists(),
-        "FF absorb must not materialize the stale descendant through the symlink"
+        "nothing may materialize the stale descendant through the symlink"
     );
 }

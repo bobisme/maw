@@ -14,18 +14,16 @@
 //!
 //! # The mechanism that was subsequently found
 //!
-//! `merge`'s FF-absorb sibling materialization
-//! ([`super::merge`]'s `sync_ff_paths_in_worktree`, driven from
-//! `reconcile_epoch_with_branch`) applies the **global** `epoch..branch` delta
-//! to every sibling and then moves that sibling's HEAD and index to the
-//! absorbed tip. A sibling whose *own* base epoch is OLDER than the global
-//! epoch therefore keeps stale blobs on every path the global delta does not
-//! cover, while its HEAD and index say it is at the tip — byte-for-byte the
-//! field-report signature. `MaterializeOp::FfAbsorbFastForward` is that call
-//! site, and the repair here completes the materialization from HEAD.
+//! A merge that absorbed direct commits used to write them into every other
+//! workspace. It applied the **global** `epoch..branch` delta and then moved
+//! HEAD and index to the absorbed tip. A workspace whose *own* base epoch was
+//! OLDER than the global epoch therefore kept stale blobs on every path the
+//! global delta did not cover, while its HEAD and index said it was at the tip
+//! — byte-for-byte the field-report signature. Since bn-1gy5s a merge writes
+//! to no other workspace at all.
 //!
-//! The defense is still written mechanism-independently (all four
-//! clean-at-commit sites are instrumented), because a fix at that one call site
+//! The defense is still written mechanism-independently (every
+//! clean-at-commit site is instrumented), because removing that one cause
 //! cannot prove no other path produces the same state.
 //!
 //! # The contract this asserts
@@ -71,29 +69,21 @@
 //!
 //! # Where it is (and is NOT) called
 //!
-//! Called from the four sites whose contract is clean-at-commit:
+//! Called from the three sites whose contract is clean-at-commit:
 //!
 //! | Site | Call |
 //! |------|------|
 //! | `maw ws create` | `create::create_with_output` after `backend.create` |
 //! | `maw ws sync` fast-forward | `sync::checks::sync_worktree_to_epoch_inner` after `checkout_detach` (and, via `preserve_divergence_before_overwrite`, **before** it — bn-154g) |
-//! | FF-absorb sibling FF/replay | `merge::reconcile_epoch_with_branch` (clean siblings only) |
-//! | post-merge sibling auto-rebase | `sync::auto_rebase::rebase_one_sibling` on `RebasedClean` |
+//! | a rebase without conflicts | `sync::rebase::move_to_replay` |
 //!
 //! Deliberately **NOT** called where dirty state is preserved on purpose —
 //! asserting there would make the repair itself a Prime-Invariant violation:
 //!
 //! * snapshot / preserve-and-replay paths (`working_copy::snapshot_working_copy`
 //!   and the trunk dirty preserve/replay) — dirty state is the *input*;
-//! * `ws sync` when it **replays local commits** (the rebase path) — the
-//!   workspace can legitimately end conflicted with marker bytes on disk;
-//! * conflicted workspaces after a conflicting rebase (`RebasedWithConflicts*`)
-//!   — conflict-as-data is a first-class state, not divergence;
-//! * FF-absorb siblings classified `FastForward { dirty: true }` — the safety
-//!   predicate *proved* the dirty paths are disjoint from the FF range and the
-//!   edits are preserved on purpose;
-//! * `RebasedCleanRefsOnly` (worktree update deliberately skipped) — the
-//!   worktree is *expected* to lag HEAD there.
+//! * workspaces after a rebase with conflicts — conflict-as-data is a
+//!   first-class state, not divergence.
 //!
 //! # How divergence is detected: TREES, not `git status`
 //!
@@ -149,13 +139,15 @@ pub enum MaterializeOp {
     Create,
     /// `maw ws sync` fast-forward path (no local commits to replay).
     SyncFastForward,
-    /// FF-absorb fast-forwarded a **clean** sibling onto the absorbed tip.
-    FfAbsorbFastForward,
-    /// FF-absorb replayed a committed-ahead (clean) sibling onto the tip.
-    FfAbsorbReplay,
-    /// Post-merge sibling auto-rebase that ended clean with the worktree
-    /// synced.
-    AutoRebase,
+    /// The workspace's commits were replayed without a conflict (`maw ws sync`
+    /// and the like, or the workspace's own merge). The aliases are the
+    /// operations of older records that did the same to a sibling workspace.
+    #[serde(
+        alias = "auto-rebase",
+        alias = "ff-absorb-replay",
+        alias = "ff-absorb-fast-forward"
+    )]
+    Rebase,
 }
 
 impl MaterializeOp {
@@ -165,9 +157,7 @@ impl MaterializeOp {
         match self {
             Self::Create => "ws create",
             Self::SyncFastForward => "ws sync (fast-forward)",
-            Self::FfAbsorbFastForward => "merge FF-absorb (sibling fast-forward)",
-            Self::FfAbsorbReplay => "merge FF-absorb (sibling replay)",
-            Self::AutoRebase => "merge auto-rebase (sibling)",
+            Self::Rebase => "rebase onto the epoch",
         }
     }
 
@@ -175,10 +165,7 @@ impl MaterializeOp {
     const fn manual_hint(self) -> &'static str {
         match self {
             Self::Create => "maw ws destroy <ws> && maw ws create <ws>",
-            Self::SyncFastForward
-            | Self::AutoRebase
-            | Self::FfAbsorbFastForward
-            | Self::FfAbsorbReplay => "maw ws sync <ws>",
+            Self::SyncFastForward | Self::Rebase => "maw ws sync <ws>",
         }
     }
 }
@@ -1408,9 +1395,7 @@ mod tests {
         let ops = [
             MaterializeOp::Create,
             MaterializeOp::SyncFastForward,
-            MaterializeOp::FfAbsorbFastForward,
-            MaterializeOp::FfAbsorbReplay,
-            MaterializeOp::AutoRebase,
+            MaterializeOp::Rebase,
         ];
         let mut labels: Vec<&str> = ops.iter().map(|o| o.label()).collect();
         labels.sort_unstable();

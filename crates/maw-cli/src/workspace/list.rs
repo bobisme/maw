@@ -11,6 +11,7 @@ use maw_core::model::types::WorkspaceState;
 
 use maw::merge::quarantine::QUARANTINE_NAME_PREFIX;
 
+use super::sync::preview::{Standing, standing_for_display};
 use super::{DEFAULT_WORKSPACE, get_backend, metadata, repo_root};
 
 #[derive(Serialize)]
@@ -209,6 +210,17 @@ pub fn list(verbose: bool, check: bool, format: OutputFormat) -> Result<()> {
         return Ok(());
     }
 
+    // bn-1gy5s: how each workspace stands against main. It names a conflict that
+    // no sync has written markers for yet, and the work of those behind.
+    let standings: HashMap<String, Standing> = backend_workspaces
+        .iter()
+        .map(|ws| {
+            let name = ws.id.as_str().to_string();
+            let standing = standing_for_display(&root, &name, &ws.path);
+            (name, standing)
+        })
+        .collect();
+
     // If --check requested, run merge checks for workspaces with pending commits.
     let merge_checks: HashMap<String, MergeCheckSummary> = if check {
         let mut checks = HashMap::new();
@@ -216,7 +228,7 @@ pub fn list(verbose: bool, check: bool, format: OutputFormat) -> Result<()> {
             let name = ws.id.as_str().to_string();
             // bn-2dyz: quarantines are not merge candidates for `ws merge`.
             if name == DEFAULT_WORKSPACE
-                || ws.commits_ahead == 0
+                || standings[&name].to_merge(ws) == 0
                 || name.starts_with(QUARANTINE_NAME_PREFIX)
             {
                 continue;
@@ -283,6 +295,8 @@ pub fn list(verbose: bool, check: bool, format: OutputFormat) -> Result<()> {
             // dir is gone from disk. Detect that here so we don't claim "ready
             // to merge" when the merge would error with "does not exist".
             let missing = !is_default && !ws.path.exists();
+            let standing = &standings[&name];
+            let commits_ahead = standing.to_merge(ws);
             // bn-16x2: conflicted-ness comes from the recorded rebase-conflict
             // sidecar (the same signal `maw ws merge --check` uses), NOT from
             // scanning tracked-file content for `<<<<<<<` markers. Scanning
@@ -291,15 +305,7 @@ pub fn list(verbose: bool, check: bool, format: OutputFormat) -> Result<()> {
             // bn-8zqz: the sidecar is additionally VERIFIED against reality —
             // a stale sidecar (manual resolution committed) is auto-cleared
             // so `ws list` agrees with the gate without an extra `ws sync`.
-            let rebase_conflicts = if missing {
-                0
-            } else {
-                super::conflict_state::effective_recorded_conflict_count(
-                    &root,
-                    ws.id.as_str(),
-                    &ws.path,
-                )
-            };
+            let rebase_conflicts = standing.conflict_count();
             // bn-242l: classify lifecycle state and compute the
             // exact fix command. Use the same signals/priority order
             // as `maw status --json` and `maw ws status` so the three
@@ -329,13 +335,13 @@ pub fn list(verbose: bool, check: bool, format: OutputFormat) -> Result<()> {
                     missing,
                     rebase_conflicts,
                     is_stale: ws.state.is_stale(),
-                    commits_ahead: ws.commits_ahead,
+                    commits_ahead,
                     has_uncommitted,
                     was_integrated: false,
                     has_pinned_snapshot: false,
                 };
                 let state = LifecycleState::classify(signals);
-                let fix = state.fix_command(ws.id.as_str(), ws_mode.is_persistent());
+                let fix = standing.fix_command(state, ws.id.as_str(), ws_mode.is_persistent());
                 (Some(state), fix)
             };
             WorkspaceInfo {
@@ -351,17 +357,19 @@ pub fn list(verbose: bool, check: bool, format: OutputFormat) -> Result<()> {
                     "active".to_owned()
                 } else if rebase_conflicts > 0 {
                     format!("conflicted ({rebase_conflicts} conflict(s))")
-                } else if branch.is_some() && ws.commits_ahead > 0 {
-                    format!("active (+{} on branch)", ws.commits_ahead)
-                } else if ws.commits_ahead > 0 {
-                    format!("active (+{} to merge)", ws.commits_ahead)
+                } else if ws.state.is_stale() {
+                    format!("{}", ws.state)
+                } else if branch.is_some() && commits_ahead > 0 {
+                    format!("active (+{commits_ahead} on branch)")
+                } else if commits_ahead > 0 {
+                    format!("active (+{commits_ahead} to merge)")
                 } else {
                     format!("{}", ws.state)
                 },
                 mode: format!("{ws_mode}"),
                 path: Some(ws.path.display().to_string()),
                 behind_epochs: behind,
-                commits_ahead: ws.commits_ahead,
+                commits_ahead,
                 template: ws_meta.template.map(|t| t.to_string()),
                 template_defaults: ws_meta.template_defaults,
                 branch,
@@ -499,12 +507,16 @@ pub fn list_names() -> Result<()> {
     Ok(())
 }
 
-/// Whether this workspace has unresolved rebase conflict markers in its HEAD
-/// (bn-2l00). This is the single classification predicate shared by every
-/// `ws list` render path; it is derived from `rebase_conflicts`, which is
-/// computed via `resolve::find_conflicted_files` — the *same* source of truth
-/// `ws status` and the `ws merge` gate use. Keeping all three readers behind
-/// one predicate is what guarantees they can never disagree.
+/// Being behind is normal: every merge leaves the other workspaces as they are
+/// (bn-1gy5s).
+const BEHIND_HINT: &str = "Merging them, or their next `maw exec <name> -- git ...`, brings them up to date. To do it now: maw ws sync --all";
+
+/// Whether this workspace has unresolved conflicts with main (bn-2l00). This is
+/// the single classification predicate shared by every `ws list` render path;
+/// it is derived from `rebase_conflicts`, which comes from
+/// `sync::preview::standing` — the *same* source of truth `ws status` and the
+/// `ws merge` gate use. Keeping all three readers behind one predicate is what
+/// guarantees they can never disagree.
 const fn is_conflicted(ws: &WorkspaceInfo) -> bool {
     ws.rebase_conflicts > 0 && !ws.missing
 }
@@ -524,6 +536,11 @@ fn is_merge_suggestable(ws: &WorkspaceInfo) -> bool {
         && !ws.missing
         && !is_conflicted(ws)
         && quarantine_id(ws).is_none()
+}
+
+/// The command that gets a conflicted workspace out of it.
+fn conflict_fix(ws: &WorkspaceInfo) -> &str {
+    ws.fix_command.as_deref().unwrap_or("maw ws status")
 }
 
 /// The two ways out of a merge quarantine.
@@ -558,14 +575,21 @@ fn text_annotation(ws: &WorkspaceInfo, check_annotation: Option<&str>) -> String
         // validation. It is never "ready to merge" (`ws merge` refuses it).
         format!(" (merge quarantine — maw merge promote {id} | maw merge abandon {id})")
     } else if is_conflicted(ws) {
-        // bn-2l00: a workspace whose HEAD still carries unresolved rebase
-        // conflict markers is NOT ready to merge — `maw ws merge` hard-gates
-        // it. Surface the conflicted state here so `ws list` stays consistent
+        // bn-2l00: a workspace that conflicts with main, or whose HEAD still
+        // carries conflict markers, is NOT ready to merge — `maw ws merge`
+        // hard-gates it. Surface the conflicted state here so `ws list` stays consistent
         // with `ws status` / `ws conflicts` / the merge gate and never lures
         // context-free agents into a guaranteed-fail `--destroy` command.
         format!(
-            " (conflicted: {} — resolve before merge; maw ws resolve {} --list)",
-            ws.rebase_conflicts, ws.name
+            " (conflicted: {} — resolve before merge; {})",
+            ws.rebase_conflicts,
+            conflict_fix(ws)
+        )
+    } else if ws.state.contains("stale") && ws.commits_ahead > 0 {
+        format!(
+            " (stale, {} commit(s) to merge){}",
+            ws.commits_ahead,
+            check_annotation.unwrap_or("")
         )
     } else if ws.state.contains("stale") {
         " (stale)".to_string()
@@ -614,9 +638,7 @@ fn print_list_text(
     for ws in workspaces {
         let path = ws.path.as_deref().unwrap_or("");
         let check_annotation = ws.merge_check.as_ref().map(|mc| {
-            if mc.stale {
-                " [stale]".to_string()
-            } else if mc.ready {
+            if mc.ready {
                 " [clean]".to_string()
             } else {
                 format!(" [{} conflict(s)]", mc.conflict_count)
@@ -682,13 +704,10 @@ fn print_list_text(
         println!();
         for ws in &conflicted {
             println!(
-                "Conflicted: {} has {} unresolved rebase conflict(s) — resolve before merge.",
+                "Conflicted: {} has {} unresolved conflict(s) — resolve before merge.",
                 ws.name, ws.rebase_conflicts
             );
-            println!(
-                "  Fix: maw ws resolve {} --list, then --keep <side>",
-                ws.name
-            );
+            println!("  Fix: {}", conflict_fix(ws));
         }
     }
 
@@ -757,13 +776,7 @@ fn print_list_pretty(
             .merge_check
             .as_ref()
             .map(|mc| {
-                if mc.stale {
-                    if use_color {
-                        " \x1b[33m[stale]\x1b[0m".to_string()
-                    } else {
-                        " [stale]".to_string()
-                    }
-                } else if mc.ready {
+                if mc.ready {
                     if use_color {
                         " \x1b[32m[clean]\x1b[0m".to_string()
                     } else {
@@ -830,8 +843,9 @@ fn print_list_pretty(
             // bn-2l00: surface the conflict and the resolve path so this stays
             // consistent with `ws status` / the merge gate (which hard-refuses).
             let msg = format!(
-                "{} unresolved rebase conflict(s) — resolve before merge: maw ws resolve {} --list",
-                ws.rebase_conflicts, ws.name
+                "{} unresolved conflict(s) — resolve before merge: {}",
+                ws.rebase_conflicts,
+                conflict_fix(ws)
             );
             if use_color {
                 println!("    \x1b[31m{msg}\x1b[0m");
@@ -872,21 +886,16 @@ fn print_list_pretty(
         println!();
         if use_color {
             println!(
-                "\x1b[1;33m\u{25b2} WARNING: stale ephemeral workspace(s):\x1b[0m {}",
+                "\x1b[1;33m\u{25b2} Behind main (stale):\x1b[0m {}",
                 stale_ephemeral.join(", ")
             );
         } else {
             println!(
-                "\u{25b2} WARNING: stale ephemeral workspace(s): {}",
+                "\u{25b2} Behind main (stale): {}",
                 stale_ephemeral.join(", ")
             );
         }
-        println!(
-            "  Ephemeral workspaces should be merged or destroyed — they survived an epoch advance."
-        );
-        println!(
-            "  Fix: maw ws sync --all  (to sync) or maw ws merge <name> --into default --destroy --message \"...\" (to merge and destroy)"
-        );
+        println!("  {BEHIND_HINT}");
     }
 
     if !missing.is_empty() {
@@ -953,23 +962,23 @@ fn print_list_json(
     // resolve first" signal the human output gives, consistent with the merge
     // gate. (Per-workspace `rebase_conflicts`/`state` fields already carry the
     // raw signal; this advice mirrors the missing/stale advice pattern.)
-    let conflicted: Vec<String> = workspaces
+    let (conflicted, fixes): (Vec<String>, Vec<String>) = workspaces
         .iter()
         .filter(|ws| is_conflicted(ws))
-        .map(|ws| ws.name.clone())
-        .collect();
+        .map(|ws| (ws.name.clone(), conflict_fix(ws).to_owned()))
+        .unzip();
     if !conflicted.is_empty() {
         advice.push(Advice {
             level: "warn",
             message: format!(
-                "{} workspace(s) conflicted — unresolved rebase conflict markers in HEAD; \
+                "{} workspace(s) conflicted — unresolved conflicts with main; \
                  NOT ready to merge: {}",
                 conflicted.len(),
                 conflicted.join(", ")
             ),
             details: Some(AdviceDetails {
                 workspaces: conflicted,
-                fix: "maw ws resolve <name> --list, then --keep <side>".to_string(),
+                fix: fixes.join("; "),
             }),
         });
     }
@@ -1006,9 +1015,9 @@ fn print_list_json(
 
     if !stale_ephemeral.is_empty() {
         advice.push(Advice {
-            level: "warn",
+            level: "info",
             message: format!(
-                "{} stale ephemeral workspace(s): {} — survived epoch advance; merge or destroy",
+                "{} workspace(s) behind main (stale): {}. {BEHIND_HINT}",
                 stale_ephemeral.len(),
                 stale_ephemeral.join(", ")
             ),
@@ -1063,12 +1072,8 @@ fn print_stale_warning_text(
     }
     if !stale_ephemeral.is_empty() {
         println!();
-        println!(
-            "WARNING: stale ephemeral workspace(s): {}",
-            stale_ephemeral.join(", ")
-        );
-        println!("  Survived epoch advance — merge or destroy:");
-        println!("  Fix: maw ws sync --all");
+        println!("Behind main (stale): {}", stale_ephemeral.join(", "));
+        println!("  {BEHIND_HINT}");
     }
     // Fallback for workspaces with unknown mode.
     if stale_persistent.is_empty() && stale_ephemeral.is_empty() && !stale.is_empty() {

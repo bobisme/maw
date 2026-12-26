@@ -8,8 +8,8 @@ use serde::Deserialize;
 
 use crate::changes::store::ChangesStore;
 use crate::format::OutputFormat;
+use maw_core::backend::AnyBackend;
 use maw_core::backend::platform;
-use maw_core::backend::{AnyBackend, WorkspaceBackend};
 use maw_core::config::{BackendKind, ManifoldConfig};
 use maw_core::model::layout::{LayoutFlavor, MAW_DIR, V2_WORKSPACES_DIR};
 use maw_core::model::types::WorkspaceId;
@@ -74,16 +74,6 @@ pub use sync::auto_sync_if_stale;
 /// stable API.
 #[doc(hidden)]
 pub use merge::update_default_workspace;
-
-/// Print (and consume) a pending one-time auto-rebase notice for a
-/// workspace (bn-1abp). No-op for the default workspace — the sibling
-/// auto-rebase orchestrator never touches it.
-pub fn print_auto_rebase_notice_if_any(root: &std::path::Path, ws_name: &str) {
-    if ws_name == DEFAULT_WORKSPACE {
-        return;
-    }
-    sync::notice::print_notice_if_any(root, ws_name);
-}
 
 /// Default workspace name -- the persistent workspace used for merging,
 /// pushing, and coordination. Lives at ws/default/ in the bare repo model.
@@ -876,8 +866,8 @@ pub enum WorkspaceCommands {
     /// Lifecycle state vocabulary (text: `[lifecycle:<slug>]` tag; JSON:
     /// `lifecycle_state` field, paired with a `fix_command`):
     ///   missing                  worktree dir gone from disk; check `maw ws recover <name>`
-    ///   conflicted                unresolved rebase conflict markers; `maw ws resolve <name> --list`
-    ///   stale                     base epoch behind current; `maw ws sync <name>` (or `advance` if persistent)
+    ///   conflicted                conflicts with main; `maw ws sync <name>`, or `maw ws resolve <name> --list` once it has markers
+    ///   stale                     base epoch behind current, merges cleanly; `maw ws sync <name>` (or `advance` if persistent)
     ///   committed-unintegrated    commits ahead of epoch, not yet merged; `maw ws merge <name> --into default --check`
     ///   dirty-uncommitted         uncommitted edits in the working tree; commit or stash first
     ///   abandoned-with-snapshot   destroyed with committed work pinned; `maw ws recover <name> --to <name>-restored`
@@ -1065,7 +1055,8 @@ pub enum WorkspaceCommands {
     ///
     /// Run this at the start of every session. If the working copy is stale
     /// (behind the current epoch), this updates your workspace to match.
-    /// Safe to run even if not stale.
+    /// Safe to run even if not stale. Merges of other workspaces never change
+    /// yours; this is how it takes their changes when you want them.
     ///
     /// Use --all to sync all workspaces at once, useful after epoch
     /// advancement or when multiple workspaces may be stale.
@@ -1076,6 +1067,7 @@ pub enum WorkspaceCommands {
     /// workflow blockers): conflict markers are written to the working
     /// tree and the workspace is marked as 'conflicted'. The agent can
     /// then edit conflicted files, remove markers, and commit to resolve.
+    /// Until then, sync leaves the workspace as it is.
     ///
     /// Pass --no-rebase to refuse the sync if the workspace has commits
     /// ahead — the workspace is left untouched (no destructive reset).
@@ -1377,13 +1369,21 @@ pub enum WorkspaceCommands {
     /// Merge work from workspaces into default, a branch workspace, or an active change
     ///
     /// Creates a merge commit combining work from the specified workspaces.
-    /// Works with one or more workspaces. Stale workspaces are automatically
-    /// synced before merge to avoid spurious conflicts. After merge, check
-    /// output for undescribed commits (commits with no message) that may
-    /// block push.
+    /// Works with one or more workspaces. After merge, check output for
+    /// undescribed commits (commits with no message) that may block push.
     ///
-    /// Use --check for a dry-run conflict detection that undoes itself:
-    ///   exit 0 = safe to merge, non-zero = blocked (conflicts/stale).
+    /// A workspace that is behind main (stale) is brought up to date first: the
+    /// merge replays its commits onto main. It refuses, with nothing changed, if
+    /// they conflict with main (then: maw ws sync <name>) or if the workspace
+    /// has uncommitted changes (commit them first).
+    ///
+    /// No other workspace is written to. The output says how each stands
+    /// against the new main, and which conflict with it. They take main's
+    /// changes with their own next maw ws sync, maw exec <name> -- git ..., or
+    /// merge.
+    ///
+    /// Use --check for a dry-run conflict detection that changes nothing:
+    ///   exit 0 = safe to merge, non-zero = blocked (conflicts).
     ///   Combine with --format json for structured output.
     ///
     /// Use --format json to receive structured output for success and
@@ -1433,12 +1433,14 @@ pub enum WorkspaceCommands {
     ///   epoch_after       epoch OID after the merge
     ///   sources[]         source workspaces merged (== workspaces)
     ///   destroyed[]       workspaces destroyed by --destroy
-    ///   siblings[]        per-sibling auto-rebase rows: {name, action
-    ///                     (replayed|conflicted|up_to_date|skipped_dirty|
-    ///                     skipped_in_progress|skipped_in_use|
+    ///   siblings[]        how the other workspaces stand against the new main;
+    ///                     none was changed: {name, action
+    ///                     (behind|conflicted|up_to_date|skipped_in_progress|
     ///                     skipped_quarantine|failed),
     ///                     replayed_commits, conflicted, conflict_files[],
     ///                     overlap_hint {count, sample_paths}, reason}
+    ///   sibling_conflicts[] names of all that conflict with main, also if an
+    ///                     earlier merge caused it
     ///   warnings[]        every NOTE/WARNING the text path prints
     ///   invariant         Prime-Invariant audit {siblings_checked, orphaned[]}
     ///   cwd_destroyed      true if the caller's cwd was inside a destroyed workspace
@@ -1526,7 +1528,7 @@ pub enum WorkspaceCommands {
         #[arg(long, conflicts_with = "dry_run", conflicts_with = "check")]
         plan: bool,
 
-        /// Pre-flight check: trial rebase to detect conflicts, then undo.
+        /// Pre-flight check: detect conflicts without changing anything.
         /// Exit 0 = safe to merge, non-zero = blocked.
         #[arg(long)]
         check: bool,
@@ -1586,33 +1588,28 @@ pub enum WorkspaceCommands {
         #[arg(short, long)]
         verbose: bool,
 
-        /// Bypass the stale rebase-conflict-counter safety check (bn-3h90).
+        /// Merge although text in a file looks like conflict markers (bn-3h90).
         ///
-        /// Use this if a workspace metadata counter is incorrectly reporting
-        /// unresolved rebase conflicts even though the worktree is clean.
-        /// Normally `maw ws merge` auto-reconciles the counter against the
-        /// worktree, but `--force` bypasses the check entirely.
+        /// Use this if a workspace is reported as conflicted because of text
+        /// that maw did not write, e.g. in a test fixture. It does not skip a
+        /// real conflict: neither one with main, nor markers that maw wrote.
+        /// Resolve these (maw ws sync <name>, maw ws resolve <name> --list).
         ///
         /// Also merges a workspace that puts old content back on the target
         /// although none of its commits changed that file (bn-1f3ga).
         #[arg(long)]
         force: bool,
 
-        /// Disable post-merge auto-rebase of sibling workspaces (bn-3vf5).
+        /// Do not check which other workspaces conflict with main now.
         ///
-        /// By default, after the merge advances the epoch, every other
-        /// workspace is automatically replayed onto the new epoch via the
-        /// existing rebase machinery. As of bn-103k, when a sibling is
-        /// provably clean (under-lock dirty re-check passed) the worktree
-        /// files are also synced to the rebased HEAD so `git status` stays
-        /// clean post-merge; dirty siblings still get refs-only treatment
-        /// and are reconciled the next time the owning agent runs a
-        /// workspace command. Pass `--no-auto-rebase` to skip that step
-        /// entirely; siblings remain stale and the user must run
-        /// `maw ws sync <ws>` per sibling to catch up.
+        /// By default, after the merge, the commits of every other workspace
+        /// are replayed onto the new main without changing the workspace, to
+        /// report which conflict. This skips that; `maw exec` in a workspace
+        /// still finds its conflict. (A merge used to rebase the other
+        /// workspaces, hence the name.)
         ///
-        /// Equivalent to `merge.auto_rebase_siblings = false` in
-        /// `.manifold/config.toml`, but scoped to one invocation.
+        /// Equivalent to `merge.auto_rebase_siblings = false` in maw's
+        /// config.toml, but scoped to one invocation.
         #[arg(long = "no-auto-rebase")]
         no_auto_rebase: bool,
     },
@@ -1630,8 +1627,11 @@ pub enum WorkspaceCommands {
     ///   - Localized conflict atoms (exact line ranges / AST regions)
     ///   - Suggested resolution strategies
     ///
-    /// Note: this command detects pre-merge conflicts between workspaces.
-    /// For working-copy conflicts after a merge (local-vs-merge), use:
+    /// Note: this command detects pre-merge conflicts: of a workspace with
+    /// main, and between workspaces. It changes nothing. To resolve one with
+    /// main, maw ws sync <workspace> writes conflict markers into the files.
+    /// For these, and for working-copy conflicts after a merge
+    /// (local-vs-merge), use:
     ///   maw ws resolve <workspace> --list
     ///
     /// Examples:
@@ -2636,21 +2636,6 @@ fn validate_workspace_name(name: &str) -> Result<()> {
     WorkspaceId::new(name)
         .map(|_| ())
         .map_err(|e| anyhow::anyhow!("{e}"))
-}
-
-/// Check all workspaces for staleness and return list of stale workspace names.
-/// A workspace is stale when its base epoch differs from the current epoch.
-fn check_stale_workspaces() -> Result<Vec<String>> {
-    let backend = get_backend()?;
-    let workspaces = backend.list().map_err(|e| anyhow::anyhow!("{e}"))?;
-
-    let stale: Vec<String> = workspaces
-        .iter()
-        .filter(|ws| ws.state.is_stale())
-        .map(|ws| ws.id.as_str().to_string())
-        .collect();
-
-    Ok(stale)
 }
 
 /// Format a Unix timestamp in milliseconds as ISO-8601 UTC, millisecond

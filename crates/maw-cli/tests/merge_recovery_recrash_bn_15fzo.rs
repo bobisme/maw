@@ -419,10 +419,10 @@ fn recovery_recrash_preserves_edits_made_after_first_crash() {
 
 /// bn-15ebo / bn-1bkr0: finishing a landed merge must not refuse on an invalid
 /// manifold config, but it must not silently apply default policy either. The
-/// sibling auto-rebase is skipped (and said so) instead of running with the
-/// default `auto_rebase_siblings = true` the user may have turned off.
+/// check of the other workspaces is skipped (and said so) instead of running
+/// with the default `auto_rebase_siblings = true` the user may have turned off.
 #[test]
-fn recover_with_invalid_manifold_config_skips_sibling_rebase_and_says_so() {
+fn recover_with_invalid_manifold_config_skips_sibling_check_and_says_so() {
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path();
     setup(root);
@@ -448,12 +448,12 @@ fn recover_with_invalid_manifold_config_skips_sibling_rebase_and_says_so() {
     assert!(out.status.success(), "recover must not refuse:\n{text}");
     assert!(!journal(root).exists(), "journal cleared:\n{text}");
     assert!(
-        text.contains("skipping sibling auto-rebase"),
-        "recover must say it skipped the sibling rebase:\n{text}"
+        text.contains("not checking which other workspaces conflict with main"),
+        "recover must say it skipped the sibling check:\n{text}"
     );
     assert_eq!(
         git_out(&s, &["rev-parse", "HEAD"]),
         s_head_before,
-        "sibling must not be rebased under an invalid config:\n{text}"
+        "recovery must not touch the sibling:\n{text}"
     );
 }

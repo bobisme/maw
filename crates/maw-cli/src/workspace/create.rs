@@ -147,8 +147,8 @@ fn create_with_output(
 
     // bn-1abp: an explicit --from/--change IS honored as the workspace base,
     // but maw's merge model is epoch-based: a workspace whose base differs
-    // from the current epoch is treated as stale, and the next `maw ws
-    // merge` (sibling auto-rebase) or `maw ws sync` will rebase it onto the
+    // from the current epoch is treated as stale, and its next merge, git
+    // command or `maw ws sync` will rebase it onto the
     // epoch. Say so LOUDLY at create time instead of letting the agent
     // discover it when files move underneath them.
     if emit_output
@@ -163,8 +163,8 @@ fn create_with_output(
             &current.as_str()[..12],
         );
         eprintln!(
-            "  maw workspaces are epoch-based: the workspace starts at {}, but later merges \
-             auto-rebase it onto the new epoch (skip per-merge with `maw ws merge --no-auto-rebase`).",
+            "  maw workspaces are epoch-based: the workspace starts at {}, but `maw ws sync {name}`, \
+             its next `maw exec {name} -- git ...` or its merge brings it onto the current epoch.",
             &epoch.as_str()[..12],
         );
     }

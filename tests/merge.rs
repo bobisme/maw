@@ -492,9 +492,10 @@ fn merge_dry_run_json_stdout_is_pure_json() {
 }
 
 /// Regression: stale workspaces must be refreshed before merge so they cannot
-/// accidentally rewrite newer epoch content.
+/// accidentally rewrite newer epoch content. The merge does that itself
+/// (bn-1gy5s; until then it refused).
 #[test]
-fn stale_workspace_merge_is_blocked_when_epoch_has_advanced() {
+fn stale_workspace_merge_keeps_newer_epoch_content() {
     let repo = TestRepo::new();
 
     // Create both workspaces before advancing epoch.
@@ -519,125 +520,97 @@ fn stale_workspace_merge_is_blocked_when_epoch_has_advanced() {
     repo.git_in_workspace("worker", &["add", "worker.txt"]);
     repo.git_in_workspace("worker", &["commit", "-m", "feat: worker output"]);
 
-    // Direct merge from stale workspace is rejected with actionable guidance.
-    let stale_merge = repo.maw_raw(&["ws", "merge", "worker", "--message", "test merge"]);
-    assert!(
-        !stale_merge.status.success(),
-        "stale merge should be blocked\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&stale_merge.stdout),
-        String::from_utf8_lossy(&stale_merge.stderr)
-    );
-    let stale_err = String::from_utf8_lossy(&stale_merge.stderr);
-    assert!(
-        stale_err.contains("is stale") && stale_err.contains("maw ws sync worker"),
-        "expected stale remediation guidance, got: {stale_err}"
-    );
+    repo.maw_ok(&["ws", "merge", "worker", "--message", "test merge"]);
 
-    // The epoch-advancer's files stay intact after refused stale merge.
-    assert_eq!(
-        repo.read_file("default", "vendor/pkg/.cargo-ok").as_deref(),
-        Some("ok\n"),
-        "vendor file added by epoch-advancer should survive stale-merge refusal"
-    );
-    assert_eq!(
-        repo.read_file("default", "src/lib.rs").as_deref(),
-        Some("fn lib() {}\n"),
-        "src/lib.rs added by epoch-advancer should survive stale-merge refusal"
-    );
-    assert_eq!(
-        repo.read_file("default", "worker.txt"),
-        None,
-        "stale workspace changes should not be merged when merge is blocked"
-    );
+    // The epoch-advancer's files stay intact next to the worker's.
+    for (file, content) in [
+        ("vendor/pkg/.cargo-ok", "ok\n"),
+        ("src/lib.rs", "fn lib() {}\n"),
+        ("worker.txt", "worker output\n"),
+    ] {
+        assert_eq!(
+            repo.read_file("default", file).as_deref(),
+            Some(content),
+            "{file} after merging a stale workspace"
+        );
+    }
 }
 
+/// Check, plan, dry run and merge agree on a stale workspace: clean, it is
+/// ready; in conflict with main, all four refuse it, name the path, and say how
+/// to resolve it (bn-1gy5s). Only the merge moves anything.
 #[test]
-fn stale_workspace_is_blocked_for_check_plan_dry_run_and_merge() {
-    let repo = TestRepo::new();
+fn check_plan_dry_run_and_merge_agree_on_a_stale_workspace() {
+    for conflict in [false, true] {
+        let repo = TestRepo::new();
+        repo.seed_files(&[("new.txt", "base\n")]);
+        repo.maw_ok(&["ws", "create", "base-advancer"]);
+        repo.maw_ok(&["ws", "create", "stale"]);
 
-    repo.maw_ok(&["ws", "create", "base-advancer"]);
-    repo.maw_ok(&["ws", "create", "stale"]);
+        repo.add_file("base-advancer", "new.txt", "new epoch\n");
+        repo.maw_ok(&[
+            "ws",
+            "merge",
+            "base-advancer",
+            "--destroy",
+            "--message",
+            "advance epoch",
+        ]);
 
-    repo.add_file("base-advancer", "new.txt", "new epoch\n");
-    repo.maw_ok(&[
-        "ws",
-        "merge",
-        "base-advancer",
-        "--destroy",
-        "--no-auto-rebase",
-        "--message",
-        "advance epoch",
-    ]);
+        let file = if conflict { "new.txt" } else { "work.txt" };
+        repo.add_file("stale", file, "stale work\n");
+        repo.git_in_workspace("stale", &["add", "-A"]);
+        repo.git_in_workspace("stale", &["commit", "-qm", "feat: stale work"]);
+        let before = (repo.workspace_head("stale"), repo.current_epoch());
 
-    repo.add_file("stale", "work.txt", "stale work\n");
-    repo.git_in_workspace("stale", &["add", "work.txt"]);
-    repo.git_in_workspace("stale", &["commit", "-m", "feat: stale work"]);
+        let run = |args: &[&str]| {
+            let out =
+                repo.maw_raw(&[&["ws", "merge", "stale", "--into", "default"], args].concat());
+            let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+            assert_eq!(
+                out.status.success(),
+                !conflict,
+                "{args:?}, conflict: {conflict}\nstdout: {}\nstderr: {stderr}",
+                String::from_utf8_lossy(&out.stdout),
+            );
+            if conflict {
+                assert!(
+                    stderr.contains("new.txt") && stderr.contains("maw ws sync stale"),
+                    "{args:?} must name the path and the way out: {stderr}"
+                );
+            }
+            out.stdout
+        };
 
-    let check = repo.maw_raw(&[
-        "ws", "merge", "stale", "--into", "default", "--check", "--format", "json",
-    ]);
-    assert!(
-        !check.status.success(),
-        "stale check should fail\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&check.stdout),
-        String::from_utf8_lossy(&check.stderr)
-    );
-    let check_json: serde_json::Value =
-        serde_json::from_slice(&check.stdout).expect("check output should be JSON");
-    assert_eq!(check_json["stale"].as_bool(), Some(true));
+        let check: serde_json::Value =
+            serde_json::from_slice(&run(&["--check", "--format", "json"])).expect("check JSON");
+        assert_eq!(check["ready"].as_bool(), Some(!conflict), "{check}");
+        let plan: serde_json::Value =
+            serde_json::from_slice(&run(&["--plan", "--format", "json"])).expect("plan JSON");
+        if conflict {
+            assert_eq!(check["conflicts"][0]["path"], "new.txt", "{check}");
+            assert_eq!(plan["ready"].as_bool(), Some(false), "{plan}");
+        }
+        run(&["--dry-run"]);
+        assert_eq!(
+            (repo.workspace_head("stale"), repo.current_epoch()),
+            before,
+            "a preflight moves nothing, conflict: {conflict}"
+        );
 
-    let plan = repo.maw_raw(&[
-        "ws", "merge", "stale", "--into", "default", "--plan", "--format", "json",
-    ]);
-    assert!(
-        !plan.status.success(),
-        "stale plan should fail\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&plan.stdout),
-        String::from_utf8_lossy(&plan.stderr)
-    );
-    let plan_json: serde_json::Value =
-        serde_json::from_slice(&plan.stdout).expect("plan output should be JSON");
-    assert_eq!(plan_json["ready"].as_bool(), Some(false));
-    assert_eq!(plan_json["stale"].as_bool(), Some(true));
-    assert!(
-        plan_json["conflicts"]
-            .as_array()
-            .is_some_and(std::vec::Vec::is_empty),
-        "stale plan JSON should not synthesize conflicts, got: {plan_json}"
-    );
-
-    let dry_run = repo.maw_raw(&["ws", "merge", "stale", "--into", "default", "--dry-run"]);
-    assert!(
-        !dry_run.status.success(),
-        "stale dry-run should fail\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&dry_run.stdout),
-        String::from_utf8_lossy(&dry_run.stderr)
-    );
-    assert!(
-        String::from_utf8_lossy(&dry_run.stderr).contains("is stale"),
-        "expected stale guidance in dry-run stderr"
-    );
-
-    let merge = repo.maw_raw(&[
-        "ws",
-        "merge",
-        "stale",
-        "--into",
-        "default",
-        "--message",
-        "attempt stale merge",
-    ]);
-    assert!(
-        !merge.status.success(),
-        "stale merge should fail\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&merge.stdout),
-        String::from_utf8_lossy(&merge.stderr)
-    );
-    let merge_err = String::from_utf8_lossy(&merge.stderr);
-    assert!(
-        merge_err.contains("is stale") && merge_err.contains("maw ws sync stale"),
-        "expected stale remediation in merge stderr, got: {merge_err}"
-    );
+        run(&["--message", "merge stale"]);
+        if conflict {
+            assert_eq!(
+                (repo.workspace_head("stale"), repo.current_epoch()),
+                before,
+                "a refused merge moves nothing"
+            );
+        }
+        assert_eq!(
+            repo.read_file("default", "new.txt").as_deref(),
+            Some("new epoch\n")
+        );
+    }
 }
 
 #[test]

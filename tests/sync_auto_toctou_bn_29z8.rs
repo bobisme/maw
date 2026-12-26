@@ -26,8 +26,8 @@ use manifold_common::TestRepo;
 // ---------------------------------------------------------------------------
 
 /// bn-29z8-A1: when auto-sync is triggered on a workspace whose HEAD has a
-/// diverged commit (not in the epoch's ancestry), the sync must be SKIPPED
-/// rather than silently orphaning the commit.
+/// diverged commit (not in the epoch's ancestry), the commit must be REPLAYED
+/// onto the epoch rather than silently orphaned.
 ///
 /// This is the exact scenario from the sigil incident (bn-3d4a):
 ///   1. Worker commits in workspace (HEAD → C1).
@@ -35,9 +35,10 @@ use manifold_common::TestRepo;
 ///   3. `maw exec ws -- git status` fires auto-sync.
 ///   4. OLD behavior: git checkout --detach epoch → C1 orphaned silently.
 ///   5. NEW behavior: auto-sync detects C1 is not an ancestor of epoch →
-///      skips sync, warns on stderr, C1 preserved.
+///      replays it onto the epoch and says so on stderr (bn-1gy5s; until then
+///      it skipped the sync and warned).
 #[test]
-fn auto_sync_skips_and_warns_when_head_has_unmerged_commits() {
+fn auto_sync_replays_unmerged_commits_and_says_so() {
     let repo = TestRepo::new();
 
     // Worker commits in the workspace.
@@ -48,8 +49,7 @@ fn auto_sync_skips_and_warns_when_head_has_unmerged_commits() {
     let commit_sha = repo.workspace_head("worker");
 
     // A peer merges, advancing the epoch PAST worker's base without including
-    // worker's commit. Use --no-auto-rebase to produce the exact TOCTOU shape:
-    // worker is stale AND has a diverged commit.
+    // worker's commit: worker is stale AND has a diverged commit.
     repo.maw_ok(&["ws", "create", "peer"]);
     repo.add_file("peer", "peer.txt", "peer work\n");
     repo.git_in_workspace("peer", &["add", "peer.txt"]);
@@ -74,31 +74,31 @@ fn auto_sync_skips_and_warns_when_head_has_unmerged_commits() {
         String::from_utf8_lossy(&out.stderr),
     );
 
-    // The precious commit must still be HEAD — not orphaned.
-    let head_after = repo.workspace_head("worker");
+    // The precious commit must be on top of the epoch — not orphaned.
+    let epoch = repo.current_epoch();
+    assert_ne!(repo.workspace_head("worker"), commit_sha);
     assert_eq!(
-        head_after, commit_sha,
-        "auto-sync must not orphan a committed SHA that isn't in the epoch's ancestry"
+        repo.git_in_workspace("worker", &["log", "--format=%s", &format!("{epoch}..HEAD")])
+            .trim(),
+        "feat: precious work",
+        "auto-sync must not orphan a commit that isn't in the epoch's ancestry"
     );
 
-    // The work file must still exist.
+    // Both sides' files must be there.
     assert_eq!(
         repo.read_file("worker", "work.txt").as_deref(),
         Some("precious work\n"),
-        "precious work must survive auto-sync skip"
+        "precious work must survive the auto-sync"
+    );
+    assert_eq!(
+        repo.read_file("worker", "peer.txt").as_deref(),
+        Some("peer work\n")
     );
 
-    // The skip warning should appear on stderr.
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        // Either the existing "Skipping auto-sync to preserve committed work"
-        // message fires (already handled by committed_ahead_of_epoch), OR the
-        // new ancestor-refusal message fires — both are acceptable. The key
-        // property is that HEAD didn't change.
-        stderr.contains("Skipping auto-sync")
-            || stderr.contains("Refusing to sync")
-            || stderr.contains("skipped"),
-        "expected a skip/refusal notice on stderr, got: {stderr}"
+        stderr.contains("replaying its 1 commit(s)") && stderr.contains("peer.txt"),
+        "expected a notice that names what changed, got: {stderr}"
     );
 }
 

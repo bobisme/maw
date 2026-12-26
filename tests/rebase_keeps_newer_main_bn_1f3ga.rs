@@ -1,8 +1,9 @@
 //! bn-1f3ga: a rebase must not put a file's old content over the epoch's newer
 //! one, and a workspace damaged that way must not reach main.
 //!
-//! Each case runs through the three ways a workspace is replayed: the
-//! auto-rebase of `maw ws merge`, `maw ws sync` and `maw ws advance`.
+//! Each case runs through the three ways a workspace is replayed: before its
+//! next git command (`maw exec`), `maw ws sync` and `maw ws advance`. The merge
+//! of a workspace that is behind replays it too; `land_side` covers that.
 
 mod manifold_common;
 
@@ -23,12 +24,12 @@ fn lines(edits: &[(usize, &str)]) -> String {
 
 #[derive(Clone, Copy, Debug)]
 enum Replay {
-    Auto,
+    Exec,
     Sync,
     Advance,
 }
 
-const REPLAYS: [Replay; 3] = [Replay::Auto, Replay::Sync, Replay::Advance];
+const REPLAYS: [Replay; 3] = [Replay::Exec, Replay::Sync, Replay::Advance];
 
 struct Fixture {
     repo: TestRepo,
@@ -69,23 +70,12 @@ impl Fixture {
 
     /// Main moves and `side` is replayed onto it.
     fn main_moves_and_replays(&self, how: Replay, edit: impl FnOnce(&TestRepo)) {
-        match how {
-            Replay::Auto => {
-                self.repo.maw_ok(&["ws", "sync", "mover"]);
-                edit(&self.repo);
-                self.commit("mover", "main moves");
-                self.repo
-                    .maw_ok(&["ws", "merge", "mover", "--message", "main moves"]);
-            }
-            Replay::Sync => {
-                self.main_moves(edit);
-                let _ = self.repo.maw_raw(&["ws", "sync", "side"]);
-            }
-            Replay::Advance => {
-                self.main_moves(edit);
-                let _ = self.repo.maw_raw(&["ws", "advance", "side"]);
-            }
-        }
+        self.main_moves(edit);
+        let _ = self.repo.maw_raw(match how {
+            Replay::Exec => &["exec", "side", "--", "git", "status"][..],
+            Replay::Sync => &["ws", "sync", "side"],
+            Replay::Advance => &["ws", "advance", "side"],
+        });
     }
 
     fn side_merges_main(&self) {
@@ -344,9 +334,13 @@ fn a_rename_that_cannot_take_mains_edit_is_a_conflict() {
             let refused = f
                 .repo
                 .maw_fails(&["ws", "merge", "side", "--message", "side"]);
+            // A git command does not replay a conflict (bn-1gy5s): no markers yet.
+            let why = match how {
+                Replay::Exec => "conflicts with main",
+                Replay::Sync | Replay::Advance => "unresolved",
+            };
             assert!(
-                refused.contains(if delete { "b.txt" } else { "x.txt" })
-                    && refused.contains("unresolved"),
+                refused.contains(if delete { "b.txt" } else { "x.txt" }) && refused.contains(why),
                 "{how:?} {delete}: {refused}"
             );
         }
@@ -384,7 +378,12 @@ fn a_new_file_at_the_old_name_does_not_stop_mains_edit() {
         f.main_moves_and_replays(how, |r| {
             r.modify_file("mover", "b.txt", &lines(&[(30, "main")]));
         });
-        assert_eq!(f.at_head("x.txt"), Some(lines(&[(30, "main")])), "{how:?}");
+        // b.txt conflicts, and a git command does not replay that.
+        let want = match how {
+            Replay::Exec => lines(&[]),
+            Replay::Sync | Replay::Advance => lines(&[(30, "main")]),
+        };
+        assert_eq!(f.at_head("x.txt"), Some(want), "{how:?}");
         let refused = f
             .repo
             .maw_fails(&["ws", "merge", "side", "--message", "side"]);

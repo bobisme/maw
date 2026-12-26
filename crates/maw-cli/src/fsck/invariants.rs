@@ -955,8 +955,7 @@ impl Invariant for EpochBranchAncestor {
     fn check(&self, ctx: &Ctx) -> Result<Vec<Violation>> {
         use crate::workspace::epoch_drift::{EpochDriftKind, classify_drift};
 
-        let backend = maw_core::backend::git::GitWorktreeBackend::new(ctx.root.clone());
-        match classify_drift(&ctx.root, &ctx.branch, &backend) {
+        match classify_drift(&ctx.root, &ctx.branch) {
             Ok(None) => Ok(vec![]), // epoch unset — covered elsewhere
             Ok(Some(report)) => {
                 if matches!(report.kind, EpochDriftKind::Diverged) {

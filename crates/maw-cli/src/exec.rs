@@ -25,9 +25,13 @@ impl std::error::Error for ExitCodeError {}
 /// like `br`, `bv`, `crit`, `cargo`, etc. inside a workspace without
 /// needing persistent `cd`.
 ///
-/// The workspace name is validated (no path traversal). Git commands auto-sync
-/// stale workspaces before execution; other commands run against the workspace
-/// as-is.
+/// The workspace name is validated (no path traversal). A git command first
+/// brings a workspace that is behind main up to date, if that is clean and
+/// nothing is uncommitted, and names the files that changed. Other commands
+/// run against the workspace as it is.
+///
+/// While the workspace conflicts with main, every command prints one line on
+/// stderr that starts with "CONFLICT:" and names the files and the way out.
 ///
 /// Examples:
 ///   maw exec alice -- cargo test
@@ -80,15 +84,13 @@ pub fn run(args: &ExecArgs) -> Result<()> {
         );
     }
 
-    // bn-1abp: if a `maw ws merge` auto-rebased this workspace since the
-    // last command ran here, surface the one-time notice (then consume it)
-    // so the agent knows files on disk may have changed underneath them.
-    if let Ok(root) = workspace::repo_root() {
-        workspace::print_auto_rebase_notice_if_any(&root, &args.workspace);
-    }
-
     if should_auto_sync(&args.cmd[0]) {
         workspace::auto_sync_if_stale(&args.workspace, &path)?;
+    }
+
+    // bn-1gy5s: said before every command until it is resolved.
+    if let Ok(root) = workspace::repo_root() {
+        workspace::sync::preview::warn_of_conflict(&root, &args.workspace, &path);
     }
 
     let mut cmd = Command::new(&args.cmd[0]);

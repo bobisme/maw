@@ -176,10 +176,11 @@ fn epoch_ref_desync_self_heals_when_head_descends_from_current_epoch() {
 // ---------------------------------------------------------------------------
 
 /// bn-1qtj scenario (b): genuine stale workspace — HEAD is based on old epoch
-/// and has one real workspace commit. The workspace must stay stale, ahead=1,
-/// and the auto-sync warning must fire (commit protection).
+/// and has one real workspace commit. It must not be taken for one whose epoch
+/// ref only lags (scenario (a)): no reader repairs the ref, and the next git
+/// command replays the commit instead of dropping it (bn-1gy5s).
 #[test]
-fn genuine_stale_with_workspace_commit_stays_stale_and_warns() {
+fn genuine_stale_with_workspace_commit_stays_stale_until_it_is_replayed() {
     let repo = TestRepo::new();
 
     // Create workspace and make a commit in it before advancing the epoch.
@@ -192,30 +193,10 @@ fn genuine_stale_with_workspace_commit_stays_stale_and_warns() {
     repo.add_file("default", "advance.txt", "content\n");
     repo.advance_epoch("chore: epoch advance");
 
-    // `maw exec carol -- git status` must warn and NOT auto-sync.
+    // Any other command leaves carol alone, with its old epoch ref.
     let carol_head_before = repo.workspace_head("carol");
-    let out = repo.maw_raw(&["exec", "carol", "--", "git", "status"]);
-    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
-    assert!(
-        out.status.success(),
-        "exec should succeed (just warn)\nstdout: {}\nstderr: {stderr}",
-        String::from_utf8_lossy(&out.stdout)
-    );
-
-    // Warning must fire.
-    assert!(
-        stderr.contains("stale") || stderr.contains("behind"),
-        "expected stale warning for genuine stale+ahead workspace, got: {stderr}"
-    );
-
-    // Workspace HEAD must NOT have been auto-synced.
-    assert_eq!(
-        repo.workspace_head("carol"),
-        carol_head_before,
-        "HEAD must not be moved when auto-sync is blocked by committed work"
-    );
-
-    // The epoch ref must still hold the old epoch (not repaired to current).
+    repo.maw_ok(&["exec", "carol", "--", "true"]);
+    assert_eq!(repo.workspace_head("carol"), carol_head_before);
     let current = repo.current_epoch();
     let epoch_ref_val =
         read_ref(&repo, "refs/manifold/epoch/ws/carol").expect("epoch ref should exist");
@@ -242,15 +223,35 @@ fn genuine_stale_with_workspace_commit_stays_stale_and_warns() {
         "carol must be stale in ws list: {:?}",
         carol_entry["state"]
     );
-    // Note: the backend reports commits_ahead=0 for stale workspaces (the
-    // behind count is what matters for stale detection; the committed-work
-    // guard uses committed_ahead_of_epoch() at sync-gate time, not here).
-    // The key invariant to verify is that the stale warning fired and
-    // auto-sync was blocked (asserted above via the HEAD-unchanged check).
+    assert_eq!(
+        carol_entry["commits_ahead"], 1,
+        "carol still has its commit to merge: {carol_entry}"
+    );
     let behind = carol_entry["behind_epochs"].as_u64().unwrap_or(0);
     assert!(
         behind >= 1,
         "carol must be behind by at least 1 epoch, got behind_epochs={behind}"
+    );
+
+    // A git command says that carol is behind, and replays the commit.
+    let out = repo.maw_raw(&["exec", "carol", "--", "git", "status"]);
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(
+        out.status.success() && stderr.contains("behind") && stderr.contains("advance.txt"),
+        "expected a notice that names what changed, got: {stderr}"
+    );
+    assert_eq!(
+        repo.git_in_workspace(
+            "carol",
+            &["log", "--format=%s", &format!("{current}..HEAD")]
+        )
+        .trim(),
+        "ws: carol work",
+        "the commit must be replayed onto the current epoch"
+    );
+    assert_eq!(
+        read_ref(&repo, "refs/manifold/epoch/ws/carol"),
+        Some(current)
     );
 }
 

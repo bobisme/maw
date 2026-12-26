@@ -169,23 +169,23 @@ fn run_seed(seed: u64, merges: &mut u64) -> (u64, Vec<String>) {
                 if rng.below(2) == 0 {
                     log.push(change(&mover, &mut rng, "main"));
                 }
-                // side is replayed by the merge, or by sync, or stays behind
-                // (only then does it have something of main to merge itself).
-                let (auto, sync) = match rng.below(4) {
-                    0 => (true, false),
+                // side is replayed before its next git command (or by sync, if
+                // that conflicts), or by sync, or stays behind (only then does
+                // it have something of main to merge itself).
+                let (exec, sync) = match rng.below(4) {
+                    0 => (true, true),
                     1 => (false, true),
                     _ => (false, false),
                 };
                 oracle.before(repo.root()).expect("heads");
-                let mut args = vec!["ws", "merge", "mover", "--message", "main moves"];
-                if !auto {
-                    args.push("--no-auto-rebase");
+                let _ = repo.maw_raw(&["ws", "merge", "mover", "--message", "main moves"]);
+                if exec {
+                    let _ = repo.maw_raw(&["exec", "side", "--", "git", "status"]);
                 }
-                let _ = repo.maw_raw(&args);
                 if sync {
                     let _ = repo.maw_raw(&["ws", "sync", "side"]);
                 }
-                log.push(format!("main moves (auto-rebase: {auto}, sync: {sync})"));
+                log.push(format!("main moves (exec: {exec}, sync: {sync})"));
                 let found = oracle.after(repo.root()).expect("judged");
                 if !found.is_empty() {
                     let mut out: Vec<String> = found.iter().map(ToString::to_string).collect();

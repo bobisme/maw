@@ -131,6 +131,20 @@ pub fn effective_recorded_conflict_count(root: &Path, ws_name: &str, ws_path: &P
     )
 }
 
+/// The paths behind [`effective_recorded_conflict_count`], at the same cost.
+pub fn recorded_conflict_paths(root: &Path, ws_name: &str, ws_path: &Path) -> Vec<PathBuf> {
+    compute(root, ws_name, ws_path, false).map_or_else(
+        |_| {
+            let mut paths = recorded_sidecar_paths(root, ws_name);
+            if super::advance_conflicts::read(ws_path).is_err() {
+                paths.push(PathBuf::from("."));
+            }
+            paths
+        },
+        |state| state.unresolved_paths(),
+    )
+}
+
 /// Read the recorded conflict paths from the structured sidecar, falling
 /// back to the legacy sidecar — the same priority the merge gate has always
 /// used (bn-m6ad/bn-3oau).

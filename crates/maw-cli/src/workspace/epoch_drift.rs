@@ -18,15 +18,16 @@
 //! - [`EpochDriftKind`] — a four-state classifier:
 //!   - [`EpochDriftKind::InSync`]: nothing to do.
 //!   - [`EpochDriftKind::FfAbsorbable`]: branch is strictly ahead of epoch
-//!     via fast-forward AND no in-flight workspace's touched paths overlap
-//!     the FF range — the next `maw ws merge` will auto-absorb it (see
+//!     via fast-forward AND the default workspace has no uncommitted edit
+//!     in the FF range — the next `maw ws merge` will auto-absorb it (see
 //!     [`super::ff_absorb`]), and even outside of merge the standalone
 //!     `maw epoch sync` (or [`auto_advance_if_safe`]) is provably correct.
 //!   - [`EpochDriftKind::FfBlocked`]: branch is strictly ahead via fast-
-//!     forward but at least one in-flight workspace has touched a path in
-//!     the FF range — auto-advance would change the diff3 base under their
-//!     feet, so the agent must coordinate (resolve / merge those
-//!     workspaces) before advancing.
+//!     forward but the default workspace has an uncommitted edit in the FF
+//!     range, which bringing its files to the branch would write over. It
+//!     must be committed or stashed before advancing. (What the other
+//!     workspaces edit does not matter: nothing is written to them,
+//!     bn-1gy5s.)
 //!   - [`EpochDriftKind::Diverged`]: epoch and branch have forked (neither
 //!     is an ancestor of the other) OR epoch is strictly ahead of branch
 //!     (e.g. a merge commit was reset). Manual recovery required.
@@ -43,8 +44,7 @@
 //! # Layout-agnostic note (T3.2 / bn-2sw3 coordination)
 //!
 //! This module reads refs via `maw_core::refs` (the abstract ref API) and
-//! delegates workspace-touched-path queries to existing collectors via the
-//! `WorkspaceBackend` trait. No hard-coded `ws/` or `.manifold/` path
+//! asks the `WorkspaceBackend` trait for workspaces. No hard-coded `ws/` or `.manifold/` path
 //! strings are used here. When T3.2 introduces the layout-flavor enum the
 //! callers it touches (currently `repo_root()` + `MawConfig::load`) absorb
 //! the change; this module remains layout-agnostic.
@@ -63,14 +63,13 @@ use maw_git::{GitOid as MawGitOid, GitRepo as _};
 pub enum EpochDriftKind {
     /// Epoch OID equals branch HEAD OID. Nothing to do.
     InSync,
-    /// Epoch is a strict ancestor of branch HEAD AND no in-flight workspace
-    /// touches any path in the FF range. The next `maw ws merge` would
+    /// Epoch is a strict ancestor of branch HEAD AND no uncommitted edit in
+    /// the default workspace is in the way. The next `maw ws merge` would
     /// auto-absorb this; a standalone `maw epoch sync` is also safe.
     FfAbsorbable,
-    /// Epoch is a strict ancestor of branch HEAD BUT at least one in-flight
-    /// workspace's touched paths intersect the FF range. Auto-advance is
-    /// unsafe — running `maw epoch sync` here would silently change the
-    /// diff3 base for those workspaces.
+    /// Epoch is a strict ancestor of branch HEAD BUT an uncommitted edit in
+    /// the default workspace intersects the FF range. Auto-advance would write
+    /// over it.
     FfBlocked,
     /// Epoch and branch HEAD have forked (neither is an ancestor of the
     /// other) OR epoch is strictly ahead of branch (e.g. branch was reset
@@ -137,9 +136,7 @@ impl EpochDriftReport {
         match self.kind {
             EpochDriftKind::InSync => None,
             EpochDriftKind::FfAbsorbable => Some("maw epoch sync"),
-            EpochDriftKind::FfBlocked => {
-                Some("maw ws merge <blocking-workspace> --into default --check")
-            }
+            EpochDriftKind::FfBlocked => Some("maw exec default -- git status"),
             EpochDriftKind::Diverged => Some("maw doctor"),
         }
     }
@@ -152,12 +149,8 @@ impl EpochDriftReport {
 /// Returns an error if either ref lookup or the ancestry walk fails. Returns
 /// `Ok(None)` (not an error) when the epoch ref is unset — that's a
 /// pre-`maw init` state and a separate doctor check covers it.
-pub fn classify_drift<B>(root: &Path, branch: &str, backend: &B) -> Result<Option<EpochDriftReport>>
-where
-    B: maw_core::backend::WorkspaceBackend,
-    B::Error: std::fmt::Display,
-{
-    Ok(classify_drift_with_oids(root, branch, backend)?.map(|c| c.report))
+pub fn classify_drift(root: &Path, branch: &str) -> Result<Option<EpochDriftReport>> {
+    Ok(classify_drift_with_oids(root, branch)?.map(|c| c.report))
 }
 
 /// A drift classification together with the exact full OIDs it judged.
@@ -171,15 +164,7 @@ struct ClassifiedDrift {
     branch_oid: maw_core::model::types::GitOid,
 }
 
-fn classify_drift_with_oids<B>(
-    root: &Path,
-    branch: &str,
-    backend: &B,
-) -> Result<Option<ClassifiedDrift>>
-where
-    B: maw_core::backend::WorkspaceBackend,
-    B::Error: std::fmt::Display,
-{
+fn classify_drift_with_oids(root: &Path, branch: &str) -> Result<Option<ClassifiedDrift>> {
     let Some(epoch_oid) = manifold_refs::read_epoch_current(root)
         .map_err(|e| anyhow!("failed to read epoch ref: {e}"))?
     else {
@@ -241,59 +226,30 @@ where
         )));
     }
 
-    // Pure FF: count commits + run the safety predicate over the current
-    // in-flight workspaces.
+    // Pure FF: count commits + run the safety predicate.
     let ff_count = repo
         .walk_commits(epoch_git, branch_git, false)
         .map_or(0, |walk| walk.len());
-    let ff_paths = super::ff_absorb::compute_ff_changed_paths(&repo, &epoch_git, &branch_git)?;
 
-    let workspaces_info = backend
-        .list()
-        .map_err(|e| anyhow!("failed to list workspaces: {e}"))?;
-
-    let mut ws_touched: Vec<super::ff_absorb::WorkspaceTouchedPaths> = Vec::new();
-    for info in workspaces_info {
-        // Skip the default workspace: by construction it tracks the
-        // configured branch directly, so any "touched" paths it shows up
-        // with are themselves the FF range. Including it would
-        // tautologically self-block (mirrors the target-workspace carve-
-        // out in `merge.rs::reconcile_epoch_with_branch`).
-        if info.id.as_str() == super::DEFAULT_WORKSPACE {
-            continue;
-        }
-        // collect_touched_workspace fails closed if a workspace's state
-        // is unreadable; treat that as "no opinion" and move on rather
-        // than blowing up doctor over a single bad sibling.
-        let Ok(touched) = super::touched::collect_touched_workspace(backend, &info.id) else {
-            continue;
-        };
-        ws_touched.push(super::ff_absorb::WorkspaceTouchedPaths {
-            name: touched.workspace,
-            paths: touched.touched_paths.into_iter().collect(),
-        });
-    }
-
-    let decision = super::ff_absorb::evaluate_ff_safety(&ff_paths, &ws_touched);
-    let report = match decision {
-        super::ff_absorb::FfAbsorbDecision::Safe => EpochDriftReport {
-            kind: EpochDriftKind::FfAbsorbable,
-            epoch_short,
-            branch_short,
-            branch: branch.to_owned(),
-            ff_commit_count: ff_count,
-            blocking_workspaces: Vec::new(),
-        },
-        super::ff_absorb::FfAbsorbDecision::Blocked {
-            affected_workspaces,
-        } => EpochDriftReport {
-            kind: EpochDriftKind::FfBlocked,
-            epoch_short,
-            branch_short,
-            branch: branch.to_owned(),
-            ff_commit_count: ff_count,
-            blocking_workspaces: affected_workspaces,
-        },
+    // Only uncommitted edits in the default workspace can be in the way: the
+    // other workspaces are not written to (bn-1gy5s).
+    let in_the_way =
+        super::ff_absorb::target_edits_in_the_way(root, super::DEFAULT_WORKSPACE, &branch_git)?;
+    let (kind, blocking_workspaces) = if in_the_way.is_empty() {
+        (EpochDriftKind::FfAbsorbable, Vec::new())
+    } else {
+        (
+            EpochDriftKind::FfBlocked,
+            vec![super::DEFAULT_WORKSPACE.to_owned()],
+        )
+    };
+    let report = EpochDriftReport {
+        kind,
+        epoch_short,
+        branch_short,
+        branch: branch.to_owned(),
+        ff_commit_count: ff_count,
+        blocking_workspaces,
     };
     Ok(Some(ClassifiedDrift::new(epoch_oid, branch_oid, report)))
 }
@@ -317,14 +273,10 @@ impl ClassifiedDrift {
 ///
 /// On a successful advance, writes the new OID to
 /// `refs/manifold/epoch/current` AND to the default workspace's per-
-/// workspace baseline (`refs/manifold/epoch/ws/<default>`). Sibling
-/// workspace baselines are NOT touched here — they're updated by the
-/// merge engine when it absorbs the FF (see
-/// `merge.rs::reconcile_epoch_with_branch`). Outside of merge, leaving
-/// sibling baselines at the old epoch is safe: subsequent merges will
-/// observe `is_stale = true` for those siblings and run the normal
-/// rebase path, which is the correct behavior (they need to know the
-/// epoch moved).
+/// workspace baseline (`refs/manifold/epoch/ws/<default>`). The other
+/// workspaces are not touched, here or in a merge (bn-1gy5s): they are
+/// behind then, and take the commits with their own next sync, git
+/// command or merge.
 ///
 /// # Concurrency (bn-32g8)
 ///
@@ -341,21 +293,15 @@ impl ClassifiedDrift {
 /// ([`crate::epoch_lock::EpochLockBusy`]), if classification or ref writes
 /// fail, or if the epoch moved after classification (CAS mismatch — nothing
 /// is written; re-run the repair).
-pub fn auto_advance_if_safe<B>(
+pub fn auto_advance_if_safe(
     root: &Path,
     branch: &str,
     default_workspace: &str,
-    backend: &B,
-) -> Result<AutoAdvanceOutcome>
-where
-    B: maw_core::backend::WorkspaceBackend,
-    B::Error: std::fmt::Display,
-{
+) -> Result<AutoAdvanceOutcome> {
     auto_advance_if_safe_with(
         root,
         branch,
         default_workspace,
-        backend,
         crate::epoch_lock::WaitPolicy::resolve(root, "doctor --repair")?,
     )
 }
@@ -367,17 +313,12 @@ where
 ///
 /// # Errors
 /// See [`auto_advance_if_safe`].
-pub fn auto_advance_if_safe_with<B>(
+pub fn auto_advance_if_safe_with(
     root: &Path,
     branch: &str,
     default_workspace: &str,
-    backend: &B,
     policy: crate::epoch_lock::WaitPolicy,
-) -> Result<AutoAdvanceOutcome>
-where
-    B: maw_core::backend::WorkspaceBackend,
-    B::Error: std::fmt::Display,
-{
+) -> Result<AutoAdvanceOutcome> {
     // bn-32g8: serialize against every other epoch mutator (ws merge's atomic
     // epoch+branch commit, epoch sync, ws advance, …). Classification MUST run
     // under the lock too, so the FF-absorb safety predicate judges the state we
@@ -396,7 +337,7 @@ where
         });
     }
 
-    let Some(classified) = classify_drift_with_oids(root, branch, backend)? else {
+    let Some(classified) = classify_drift_with_oids(root, branch)? else {
         return Ok(AutoAdvanceOutcome::NoOp {
             reason: AutoAdvanceSkip::EpochUnset,
         });
@@ -479,8 +420,7 @@ pub enum AutoAdvanceSkip {
     EpochUnset,
     /// Already in sync — nothing to do.
     InSync,
-    /// Pure FF but at least one workspace would have its diff3 base
-    /// silently changed.
+    /// Pure FF but it would write over an uncommitted edit.
     FfBlocked(EpochDriftReport),
     /// Epoch and branch have forked.
     Diverged(EpochDriftReport),
@@ -574,7 +514,7 @@ mod tests {
             mk(EpochDriftKind::FfBlocked)
                 .next_command()
                 .unwrap()
-                .starts_with("maw ws merge")
+                .starts_with("maw exec default")
         );
         assert_eq!(
             mk(EpochDriftKind::Diverged).next_command(),
@@ -645,7 +585,6 @@ mod integration_tests {
     //!    call (now `in_sync`).
 
     use super::*;
-    use maw_core::backend::git::GitWorktreeBackend;
     use std::fs;
     use std::path::Path;
 
@@ -694,9 +633,8 @@ mod integration_tests {
     fn in_sync_when_epoch_equals_branch() {
         let (dir, root, oid) = setup();
         let _ = dir;
-        let backend = GitWorktreeBackend::new(root.clone());
 
-        let report = classify_drift(&root, "main", &backend)
+        let report = classify_drift(&root, "main")
             .expect("classify")
             .expect("some report (epoch ref is set)");
         assert_eq!(report.kind, EpochDriftKind::InSync);
@@ -712,8 +650,7 @@ mod integration_tests {
         let _ = dir;
         let _new_tip = advance_branch(&root, 2, "ff");
 
-        let backend = GitWorktreeBackend::new(root.clone());
-        let report = classify_drift(&root, "main", &backend)
+        let report = classify_drift(&root, "main")
             .expect("classify")
             .expect("some report");
         assert_eq!(report.kind, EpochDriftKind::FfAbsorbable);
@@ -738,8 +675,7 @@ mod integration_tests {
         // Reset branch back to mid (branch is now an ancestor of epoch).
         let _ = maw_git::test_support::git_capture(&root, &["update-ref", "refs/heads/main", &mid]);
 
-        let backend = GitWorktreeBackend::new(root.clone());
-        let report = classify_drift(&root, "main", &backend)
+        let report = classify_drift(&root, "main")
             .expect("classify")
             .expect("some report");
         assert_eq!(
@@ -758,8 +694,7 @@ mod integration_tests {
         let _ = dir;
         let new_tip = advance_branch(&root, 3, "advance");
 
-        let backend = GitWorktreeBackend::new(root.clone());
-        let outcome = auto_advance_if_safe(&root, "main", "default", &backend)
+        let outcome = auto_advance_if_safe(&root, "main", "default")
             .expect("auto-advance call should succeed");
         match outcome {
             AutoAdvanceOutcome::Advanced {
@@ -792,7 +727,7 @@ mod integration_tests {
             "default workspace baseline must follow epoch (bn-3r8s)"
         );
         // A subsequent classify must now return InSync.
-        let post_report = classify_drift(&root, "main", &backend)
+        let post_report = classify_drift(&root, "main")
             .expect("classify post-advance")
             .expect("report");
         assert_eq!(post_report.kind, EpochDriftKind::InSync);
@@ -829,8 +764,7 @@ mod integration_tests {
             .expect("commit phase");
         journal.write_atomic(&path).expect("write journal");
 
-        let backend = GitWorktreeBackend::new(root.clone());
-        let outcome = auto_advance_if_safe(&root, "main", "default", &backend).expect("call");
+        let outcome = auto_advance_if_safe(&root, "main", "default").expect("call");
         assert!(
             matches!(
                 outcome,
@@ -846,7 +780,7 @@ mod integration_tests {
         assert_eq!(after.as_str(), epoch0, "the epoch must not move");
 
         fs::remove_file(&path).expect("remove journal");
-        let outcome = auto_advance_if_safe(&root, "main", "default", &backend).expect("call");
+        let outcome = auto_advance_if_safe(&root, "main", "default").expect("call");
         assert!(
             matches!(outcome, AutoAdvanceOutcome::Advanced { .. }),
             "{outcome:?}"
@@ -861,8 +795,7 @@ mod integration_tests {
     fn auto_advance_is_no_op_when_in_sync() {
         let (dir, root, oid) = setup();
         let _ = dir;
-        let backend = GitWorktreeBackend::new(root.clone());
-        let outcome = auto_advance_if_safe(&root, "main", "default", &backend)
+        let outcome = auto_advance_if_safe(&root, "main", "default")
             .expect("auto-advance call should succeed");
         assert!(
             matches!(
@@ -895,8 +828,7 @@ mod integration_tests {
         .expect("write epoch");
         let _ = maw_git::test_support::git_capture(&root, &["update-ref", "refs/heads/main", &mid]);
 
-        let backend = GitWorktreeBackend::new(root.clone());
-        let outcome = auto_advance_if_safe(&root, "main", "default", &backend)
+        let outcome = auto_advance_if_safe(&root, "main", "default")
             .expect("auto-advance call should succeed");
         assert!(
             matches!(
@@ -923,7 +855,6 @@ mod integration_tests {
         let (dir, root, epoch0) = setup();
         let _ = dir;
         let _tip = advance_branch(&root, 2, "busy");
-        let backend = GitWorktreeBackend::new(root.clone());
 
         let no_wait = crate::epoch_lock::WaitPolicy {
             wait: false,
@@ -932,7 +863,7 @@ mod integration_tests {
         let holder = crate::epoch_lock::EpochLock::acquire_with(&root, "test: ws merge", no_wait)
             .expect("test takes the epoch lock first");
 
-        let res = auto_advance_if_safe_with(&root, "main", "default", &backend, no_wait);
+        let res = auto_advance_if_safe_with(&root, "main", "default", no_wait);
         let err = res.expect_err("repair must not proceed while the epoch lock is held");
         assert!(
             err.downcast_ref::<crate::epoch_lock::EpochLockBusy>()
@@ -952,7 +883,7 @@ mod integration_tests {
             wait: true,
             timeout: std::time::Duration::from_secs(10),
         };
-        let outcome = auto_advance_if_safe_with(&root, "main", "default", &backend, short_wait)
+        let outcome = auto_advance_if_safe_with(&root, "main", "default", short_wait)
             .expect("repair after release");
         assert!(matches!(outcome, AutoAdvanceOutcome::Advanced { .. }));
     }
@@ -968,7 +899,6 @@ mod integration_tests {
         let (dir, root, _epoch0) = setup();
         let _ = dir;
         let classified_tip = advance_branch(&root, 2, "drift");
-        let backend = GitWorktreeBackend::new(root.clone());
 
         let root_cb = root.clone();
         let merged = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
@@ -990,7 +920,7 @@ mod integration_tests {
             wait: false,
             timeout: std::time::Duration::ZERO,
         };
-        let res = auto_advance_if_safe_with(&root, "main", "default", &backend, no_wait);
+        let res = auto_advance_if_safe_with(&root, "main", "default", no_wait);
         maw_core::failpoints::clear("FP_DOCTOR_ADVANCE_BEFORE_WRITE");
 
         let merged = merged.lock().expect("lock").clone();

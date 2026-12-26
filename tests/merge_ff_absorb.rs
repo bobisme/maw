@@ -4,11 +4,11 @@
 //! has been advanced past the epoch by direct commits (the typical "someone
 //! ran `git push` outside maw" scenario), and assert that:
 //!
-//! 1. The FF range is absorbed silently when no in-flight workspace touches
-//!    any path it modifies.
+//! 1. The FF range is absorbed silently, whatever the other workspaces have:
+//!    nothing is written to them (bn-1gy5s).
 //! 2. The merge is blocked with the legacy diverged error — augmented with
-//!    an "Affected workspace(s)" line — when an in-flight workspace touches
-//!    any of those paths.
+//!    an "Affected workspace(s)" line — when the target has uncommitted edits
+//!    in the range, and with a conflict report when a source conflicts with it.
 //! 3. Fork divergence (where the branch has commits unreachable from the
 //!    epoch) is *not* absorbed.
 
@@ -53,6 +53,11 @@ fn push_branch_ahead(repo: &TestRepo, file_path: &str, content: &str, message: &
     git_ok(&ws_default, &["reset", "--hard", &epoch_before]);
 
     new_oid
+}
+
+fn commit_all(repo: &TestRepo, ws: &str, message: &str) {
+    repo.git_in_workspace(ws, &["add", "-A"]);
+    repo.git_in_workspace(ws, &["commit", "-qm", message]);
 }
 
 /// Advance the branch with two commits that touch *different* paths than
@@ -119,6 +124,7 @@ fn ff_absorb_succeeds_when_no_workspace_touches_ff_paths() {
     // Create alice and have her edit code only.
     repo.maw_ok(&["ws", "create", "alice"]);
     repo.modify_file("alice", "src/lib.rs", "// lib\n// alice's tweak\n");
+    commit_all(&repo, "alice", "feat: tweak");
 
     // Direct commit on main touching docs only.
     push_branch_ahead(
@@ -164,16 +170,18 @@ fn ff_absorb_succeeds_when_no_workspace_touches_ff_paths() {
     );
 }
 
+/// A source that conflicts with the FF range is refused before anything moves,
+/// `--check` agrees, and the command they print resolves it.
 #[test]
-fn ff_absorb_blocks_when_workspace_touches_ff_path() {
+fn a_source_that_conflicts_with_the_ff_range_is_refused() {
     let repo = TestRepo::new();
     repo.seed_files(&[("src/lib.rs", "// lib\n")]);
 
-    // Alice edits the same file the branch will advance.
+    // Alice edits the same line the branch will advance.
     repo.maw_ok(&["ws", "create", "alice"]);
     repo.modify_file("alice", "src/lib.rs", "// lib\n// alice\n");
+    commit_all(&repo, "alice", "feat: alice");
 
-    // Direct commit on main touches src/lib.rs — overlaps with alice.
     push_branch_ahead(
         &repo,
         "src/lib.rs",
@@ -181,22 +189,27 @@ fn ff_absorb_blocks_when_workspace_touches_ff_path() {
         "feat: upstream edit",
     );
 
-    let stderr = repo.maw_fails(&[
-        "ws",
-        "merge",
-        "alice",
-        "--destroy",
-        "--message",
-        "merge alice",
-    ]);
+    let before = (repo.workspace_head("alice"), repo.current_epoch());
+    for last in [&["--check"][..], &["--destroy", "--message", "merge alice"]] {
+        let stderr = repo.maw_fails(&[&["ws", "merge", "alice"], last].concat());
+        for part in ["alice", "src/lib.rs", "maw epoch sync && maw ws sync alice"] {
+            assert!(stderr.contains(part), "{last:?} must say {part}: {stderr}");
+        }
+        assert_eq!(
+            (repo.workspace_head("alice"), repo.current_epoch()),
+            before,
+            "{last:?} must not move anything"
+        );
+    }
 
-    assert!(
-        stderr.contains("diverged from the current epoch"),
-        "should keep legacy diverged error.\nstderr: {stderr}"
-    );
-    assert!(
-        stderr.contains("Affected workspace(s):") && stderr.contains("alice"),
-        "diverged error should list the affected workspace.\nstderr: {stderr}"
+    repo.maw_ok(&["epoch", "sync"]);
+    repo.maw_ok(&["ws", "sync", "alice"]);
+    repo.maw_ok(&["ws", "resolve", "alice", "--keep", "both"]);
+    repo.maw_ok(&["ws", "merge", "alice", "--message", "merge alice"]);
+    // What main committed: `push_branch_ahead` left default's files behind.
+    assert_eq!(
+        repo.git(&["show", "refs/heads/main:src/lib.rs"]),
+        "// lib\n// upstream\n// alice\n"
     );
 }
 
@@ -281,6 +294,7 @@ fn ff_absorb_handles_multiple_commits_in_range() {
 
     repo.maw_ok(&["ws", "create", "alice"]);
     repo.modify_file("alice", "src/lib.rs", "// lib\n// alice\n");
+    commit_all(&repo, "alice", "feat: alice");
 
     // Two commits in the FF range, both on docs only.
     push_two_commits_ahead(
@@ -395,6 +409,7 @@ fn ff_absorb_succeeds_when_only_target_committed_directly() {
 
     repo.maw_ok(&["ws", "create", "alice"]);
     repo.modify_file("alice", "src/lib.rs", "// lib\n// alice's tweak\n");
+    commit_all(&repo, "alice", "feat: tweak");
 
     push_branch_ahead_keeping_default(
         &repo,
@@ -424,15 +439,18 @@ fn ff_absorb_succeeds_when_only_target_committed_directly() {
     );
 }
 
+/// The target already has the absorbed commit checked out and an uncommitted
+/// edit on top of it: the absorb writes nothing there, and the merge keeps the
+/// edit. (An edit the absorb would write over blocks it, see
+/// `absorbing_never_writes_over_uncommitted_files_of_the_target`.)
 #[test]
-fn ff_absorb_blocks_when_target_has_dirty_edits_to_ff_path() {
-    // Target's UNCOMMITTED edits to an FF-range path would be clobbered by
-    // the post-absorb worktree checkout — predicate must still block.
+fn ff_absorb_keeps_dirty_edits_on_top_of_the_ff_commit() {
     let repo = TestRepo::new();
     repo.seed_files(&[("docs/README.md", "# README\n")]);
 
     repo.maw_ok(&["ws", "create", "alice"]);
     repo.add_file("alice", "alice.txt", "alice\n");
+    commit_all(&repo, "alice", "feat: alice");
 
     push_branch_ahead_keeping_default(
         &repo,
@@ -440,41 +458,26 @@ fn ff_absorb_blocks_when_target_has_dirty_edits_to_ff_path() {
         "# README\n\nupdated\n",
         "docs: update",
     );
+    let edited = "# README\n\nupdated\n\nlocal scratch\n";
+    repo.modify_file("default", "docs/README.md", edited);
 
-    // Now make a DIRTY edit to docs/README.md in default, on top of the
-    // committed FF tip. The FF range touches docs/README.md too (that's how
-    // it got there), so the predicate must catch this and refuse to absorb.
-    let ws_default = repo.default_workspace();
-    std::fs::write(
-        ws_default.join("docs/README.md"),
-        "# README\n\nupdated\n\nlocal scratch\n",
-    )
-    .expect("write dirty edit");
-
-    let stderr = repo.maw_fails(&[
-        "ws",
-        "merge",
-        "alice",
-        "--destroy",
-        "--message",
-        "merge alice",
-    ]);
-
-    assert!(
-        stderr.contains("diverged from the current epoch"),
-        "dirty-on-FF path should fall back to legacy diverged error.\nstderr: {stderr}"
+    repo.maw_ok(&["ws", "merge", "alice", "--destroy", "--message", "alice"]);
+    assert_eq!(
+        repo.read_file("default", "docs/README.md").as_deref(),
+        Some(edited)
     );
-    assert!(
-        stderr.contains("Affected workspace(s):") && stderr.contains("default"),
-        "should list default as the blocking workspace.\nstderr: {stderr}"
+    assert_eq!(
+        repo.git(&["show", "refs/heads/main:docs/README.md"]),
+        "# README\n\nupdated\n",
+        "the uncommitted edit must not land"
     );
+    assert_eq!(repo.git(&["show", "refs/heads/main:alice.txt"]), "alice\n");
 }
 
 /// bn-1huu / bn-3eew: `maw ws merge --check` must surface out-of-maw commits
 /// on trunk (the epoch ref lagging the branch tip) instead of a silent "[OK]
-/// Ready to merge". When the drift is a safe fast-forward that no in-flight
-/// workspace's touched paths overlap (`ff-absorbable`), the real merge
-/// already auto-absorbs it (bn-11ip) — so `--check` must say so
+/// Ready to merge". When the drift is a safe fast-forward (`ff-absorbable`),
+/// the real merge already auto-absorbs it (bn-11ip) — so `--check` must say so
 /// *informationally*, with no scolding and no `maw epoch sync` command,
 /// instead of the old blanket warning.
 #[test]
@@ -484,6 +487,7 @@ fn check_surfaces_ff_absorbable_trunk_drift_informationally() {
 
     repo.maw_ok(&["ws", "create", "alice"]);
     repo.modify_file("alice", "src/lib.rs", "// lib\n// alice\n");
+    commit_all(&repo, "alice", "feat: alice");
 
     // Baseline: epoch == branch tip → ready, no divergence note.
     let clean = repo.maw_ok(&["ws", "merge", "alice", "--into", "default", "--check"]);
@@ -544,27 +548,25 @@ fn check_surfaces_ff_absorbable_trunk_drift_informationally() {
     );
 }
 
-/// bn-3eew: when the FF range on trunk overlaps a path an in-flight
-/// workspace has touched (`ff-blocked`), `--check` must keep a real warning
-/// — auto-advancing the epoch here would silently move the diff3 base under
-/// that workspace — and point at `maw epoch sync` / `maw doctor --repair`.
+/// bn-3eew: when the FF range on trunk overlaps an uncommitted edit in the
+/// target (`ff-blocked`), `--check` must keep a real warning — bringing the
+/// target's files to the commits would write over the edit — and say what to do.
 #[test]
 fn check_surfaces_ff_blocked_trunk_drift_as_a_warning() {
     let repo = TestRepo::new();
     repo.seed_files(&[("src/lib.rs", "// lib\n")]);
 
-    // Alice edits the same file the branch will advance out-of-maw.
     repo.maw_ok(&["ws", "create", "alice"]);
-    repo.modify_file("alice", "src/lib.rs", "// lib\n// alice\n");
+    repo.add_file("alice", "src/alice.rs", "// alice\n");
+    commit_all(&repo, "alice", "feat: alice");
 
-    // Direct commit on main touches src/lib.rs — overlaps with alice, so the
-    // FF range can't be safely auto-advanced while alice is in flight.
     push_branch_ahead(
         &repo,
         "src/lib.rs",
         "// lib\n// upstream\n",
         "feat: upstream edit",
     );
+    repo.modify_file("default", "src/lib.rs", "// lib\n// uncommitted\n");
 
     let text = repo.maw_ok(&["ws", "merge", "alice", "--into", "default", "--check"]);
     assert!(
@@ -572,12 +574,12 @@ fn check_surfaces_ff_blocked_trunk_drift_as_a_warning() {
         "ff-blocked check should warn, not just note:\n{text}"
     );
     assert!(
-        text.contains("in-flight workspace touches the same paths"),
-        "should name why auto-advance is unsafe:\n{text}"
+        text.contains("uncommitted changes in the target workspace are in the way"),
+        "should name why the commits cannot be absorbed:\n{text}"
     );
     assert!(
-        text.contains("maw epoch sync") || text.contains("maw doctor --repair"),
-        "should point at a reconcile command:\n{text}"
+        text.contains("commit or stash them"),
+        "should say how to reconcile:\n{text}"
     );
     assert!(
         !text.contains("will be absorbed automatically"),
@@ -636,13 +638,14 @@ fn assert_sibling_work_preserved(
 }
 
 /// Regression test for bn-rah2: merging workspace A with --destroy when the
-/// branch has direct commits ahead of epoch must REPLAY sibling workspace B's
-/// committed work onto the absorbed epoch — never raw-reset its HEAD. Before
-/// the fix, the FF-absorb wrote the branch OID straight to every sibling's
-/// HEAD file, orphaning their committed work and leaving it as untracked
-/// worktree cruft (`maw ws sync` then hard-failed with "uncommitted changes").
+/// branch has direct commits ahead of epoch must never raw-reset the HEAD of
+/// sibling workspace B, which has committed work. Before the fix, the FF-absorb
+/// wrote the branch OID straight to every sibling's HEAD file, orphaning their
+/// committed work and leaving it as untracked worktree cruft (`maw ws sync`
+/// then hard-failed with "uncommitted changes"). Since bn-1gy5s it does not
+/// write to them at all, and bob's own sync replays his work.
 #[test]
-fn ff_absorb_replays_committed_ahead_sibling() {
+fn ff_absorb_leaves_committed_ahead_sibling_and_its_sync_replays() {
     let repo = TestRepo::new();
     repo.seed_files(&[("src/lib.rs", "// lib\n"), ("docs/README.md", "# README\n")]);
 
@@ -652,16 +655,11 @@ fn ff_absorb_replays_committed_ahead_sibling() {
     repo.maw_ok(&["ws", "create", "bob"]);
 
     repo.add_file("alice", "src/alice.rs", "// alice\n");
-    repo.git_in_workspace("alice", &["add", "-A"]);
-    repo.git_in_workspace("alice", &["commit", "-m", "feat: alice's work"]);
+    commit_all(&repo, "alice", "feat: alice's work");
 
     repo.add_file("bob", "src/bob.rs", "// bob\n");
-    repo.git_in_workspace("bob", &["add", "-A"]);
-    repo.git_in_workspace("bob", &["commit", "-m", "feat: bob's work"]);
-    let bob_head_before = repo
-        .git_in_workspace("bob", &["rev-parse", "HEAD"])
-        .trim()
-        .to_owned();
+    commit_all(&repo, "bob", "feat: bob's work");
+    let bob_head_before = repo.workspace_head("bob");
 
     // Push the branch ahead with a docs-only commit (disjoint from both
     // workspaces): the FF-absorb scenario.
@@ -671,12 +669,6 @@ fn ff_absorb_replays_committed_ahead_sibling() {
         "# README\n\nupdated by direct commit\n",
         "docs: direct commit outside maw",
     );
-
-    let bob_clean_before = repo
-        .git_in_workspace("bob", &["status", "--short"])
-        .trim()
-        .is_empty();
-    assert!(bob_clean_before, "bob should be clean before merge");
 
     // Merge alice with --destroy. The FF absorb runs first, then the merge.
     let out = repo.maw_raw(&[
@@ -693,75 +685,45 @@ fn ff_absorb_replays_committed_ahead_sibling() {
         out.status.success(),
         "merge should succeed.\nstdout: {stdout}\nstderr: {stderr}"
     );
-
-    // The absorb emits a per-sibling NOTE naming bob's replay (loudness).
     assert!(
-        stderr.contains("bob: replayed"),
-        "absorb output should name bob's replay.\nstderr: {stderr}"
+        stdout.contains("bob \u{2014} behind, takes main's changes cleanly (1 commit(s))"),
+        "the merge should say how bob stands.\nstdout: {stdout}"
     );
 
     // bn-2rnq: the Prime-Invariant auditor proves bob's committed work survived
-    // the absorb+replay — one sibling verified, no violation.
+    // — one sibling verified, no violation.
     assert!(
         stderr.contains("INVARIANT: verified 1 sibling workspace(s)"),
-        "auditor should print the one-line proof for the replayed sibling.\nstderr: {stderr}"
+        "auditor should print the one-line proof for the sibling.\nstderr: {stderr}"
     );
-    assert!(
-        !stderr.contains("INVARIANT VIOLATION"),
-        "a faithful replay must NOT trip the auditor.\nstderr: {stderr}"
-    );
+    assert!(!stderr.contains("INVARIANT VIOLATION"), "{stderr}");
 
-    let bob_head_after = repo
-        .git_in_workspace("bob", &["rev-parse", "HEAD"])
-        .trim()
-        .to_owned();
-    let base_epoch = repo.epoch0().to_owned();
-
-    // bob was REBASED: HEAD moved to a new commit (not the orphaned original,
-    // not the base epoch, not the absorbed branch tip).
-    assert_ne!(
-        bob_head_after, base_epoch,
-        "bob's HEAD must not sit at epoch₀ — that would orphan his work"
+    assert_eq!(
+        repo.workspace_head("bob"),
+        bob_head_before,
+        "the merge must not move bob"
     );
-    assert_ne!(
-        bob_head_after, bob_head_before,
-        "bob's HEAD should have advanced to a rebased commit onto the absorbed epoch"
-    );
+    assert_sibling_work_preserved(&repo, "bob", true, &[("src/bob.rs", "// bob\n")]);
 
-    // Prime Invariant: bob's work survives as COMMITTED content, clean tree.
+    // The very next protocol step (`maw ws sync bob`) must replay his commit,
+    // NOT fail with the pre-fix "has uncommitted changes that would be lost by
+    // sync".
+    repo.maw_ok(&["ws", "sync", "bob"]);
     assert_sibling_work_preserved(
         &repo,
         "bob",
-        bob_clean_before,
-        &[("src/bob.rs", "// bob\n")],
-    );
-
-    // And bob now sits on top of the integrated epoch (alice's work is visible
-    // in his HEAD tree — proof he was rebased forward, not merely left alone).
-    assert_eq!(
-        repo.git_in_workspace("bob", &["show", "HEAD:src/alice.rs"]),
-        "// alice\n",
-        "bob should be rebased onto the epoch that already integrated alice's work"
-    );
-
-    // The very next protocol step (`maw ws sync bob`) must report up to date,
-    // NOT the pre-fix "has uncommitted changes that would be lost by sync".
-    let sync = repo.maw_raw(&["ws", "sync", "bob"]);
-    let sync_out = format!(
-        "{}{}",
-        String::from_utf8_lossy(&sync.stdout),
-        String::from_utf8_lossy(&sync.stderr)
-    );
-    assert!(
-        sync.status.success() && sync_out.contains("up to date"),
-        "`maw ws sync bob` should report up to date after an adjacent absorb.\n{sync_out}"
+        true,
+        &[
+            ("src/bob.rs", "// bob\n"),
+            ("src/alice.rs", "// alice\n"),
+            ("docs/README.md", "# README\n\nupdated by direct commit\n"),
+        ],
     );
 }
 
 /// A sibling that is DIRTY-only (uncommitted edit on a path disjoint from the
-/// FF range, HEAD still at its base epoch) must still absorb cleanly: the FF
-/// materializes the absorbed paths and preserves the uncommitted edit. This
-/// is the control the committed-ahead replay must not regress.
+/// FF range, HEAD still at its base epoch) neither blocks the absorb nor loses
+/// the edit.
 #[test]
 fn ff_absorb_preserves_dirty_only_sibling_edits() {
     let repo = TestRepo::new();
@@ -818,12 +780,11 @@ fn ff_absorb_preserves_dirty_only_sibling_edits() {
     );
 }
 
-/// A sibling that is BOTH committed-ahead AND dirty cannot be replayed (rebase
-/// refuses a dirty worktree). The absorb must block the whole merge with the
-/// epoch-sync guidance — and leave the sibling's HEAD and the epoch untouched
-/// (no half-moved state).
+/// A sibling that is BOTH committed-ahead AND dirty, even in the FF range, does
+/// not block the absorb: nothing is written to it, so nothing of it can be lost
+/// (bn-1gy5s; it used to block the whole merge).
 #[test]
-fn ff_absorb_blocks_on_committed_ahead_dirty_sibling() {
+fn ff_absorb_leaves_committed_ahead_dirty_sibling_alone() {
     let repo = TestRepo::new();
     repo.seed_files(&[("src/lib.rs", "// lib\n"), ("docs/README.md", "# README\n")]);
 
@@ -831,20 +792,23 @@ fn ff_absorb_blocks_on_committed_ahead_dirty_sibling() {
     repo.maw_ok(&["ws", "create", "bob"]);
 
     repo.add_file("alice", "src/alice.rs", "// alice\n");
-    repo.git_in_workspace("alice", &["add", "-A"]);
-    repo.git_in_workspace("alice", &["commit", "-m", "feat: alice's work"]);
+    commit_all(&repo, "alice", "feat: alice's work");
 
-    // bob: committed work AND an additional uncommitted edit (both disjoint
-    // from the FF docs path).
+    // bob: committed work AND uncommitted edits, one of them where the direct
+    // commit changes something.
     repo.add_file("bob", "src/bob.rs", "// bob\n");
-    repo.git_in_workspace("bob", &["add", "-A"]);
-    repo.git_in_workspace("bob", &["commit", "-m", "feat: bob's work"]);
+    commit_all(&repo, "bob", "feat: bob's work");
     repo.add_file("bob", "src/bob_scratch.rs", "// bob scratch WIP\n");
-    let bob_head_before = repo
-        .git_in_workspace("bob", &["rev-parse", "HEAD"])
-        .trim()
-        .to_owned();
-    let epoch_before = repo.current_epoch();
+    repo.modify_file("bob", "docs/README.md", "# bob's draft\n");
+    let bob = |repo: &TestRepo| {
+        (
+            repo.workspace_head("bob"),
+            repo.git_in_workspace("bob", &["status", "--short"]),
+            repo.read_file("bob", "src/bob_scratch.rs"),
+            repo.read_file("bob", "docs/README.md"),
+        )
+    };
+    let bob_before = bob(&repo);
 
     push_branch_ahead(
         &repo,
@@ -852,8 +816,7 @@ fn ff_absorb_blocks_on_committed_ahead_dirty_sibling() {
         "# README\n\nupdated by direct commit\n",
         "docs: direct commit outside maw",
     );
-
-    let out = repo.maw_raw(&[
+    repo.maw_ok(&[
         "ws",
         "merge",
         "alice",
@@ -861,31 +824,10 @@ fn ff_absorb_blocks_on_committed_ahead_dirty_sibling() {
         "--message",
         "feat: merge alice",
     ]);
-    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
-    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
-    let combined = format!("{stdout}{stderr}");
-    assert!(
-        !out.status.success(),
-        "merge must be blocked by a committed-ahead + dirty sibling.\n{combined}"
-    );
-    assert!(
-        combined.contains("diverged") && combined.contains("bob"),
-        "block message should surface divergence and name bob.\n{combined}"
-    );
-
-    // No half-moved state: bob's HEAD and the epoch are untouched.
-    let bob_head_after = repo
-        .git_in_workspace("bob", &["rev-parse", "HEAD"])
-        .trim()
-        .to_owned();
+    assert_eq!(bob(&repo), bob_before);
     assert_eq!(
-        bob_head_after, bob_head_before,
-        "a blocked absorb must not move bob's HEAD"
-    );
-    assert_eq!(
-        repo.current_epoch(),
-        epoch_before,
-        "a blocked absorb must not advance the epoch"
+        repo.read_file("default", "docs/README.md").as_deref(),
+        Some("# README\n\nupdated by direct commit\n")
     );
 }
 
@@ -895,7 +837,7 @@ fn ff_absorb_blocks_on_committed_ahead_dirty_sibling() {
 
 /// Deliberately reintroduce the bn-rah2 data-loss bug via the test-only fault
 /// hook (`MAW_INVARIANT_FAULT=ff-absorb-skip-replay`, which raw-resets a
-/// committed-ahead sibling's HEAD to the absorbed tip instead of replaying it)
+/// committed-ahead sibling's HEAD to the absorbed tip)
 /// and prove the runtime auditor catches it: loud violation block, a pinned
 /// recovery ref, a nonzero exit, and the orphaned commit is recoverable.
 #[test]
@@ -903,13 +845,7 @@ fn invariant_auditor_catches_orphaned_sibling_on_ff_absorb() {
     let repo = TestRepo::new();
     repo.seed_files(&[("src/lib.rs", "// lib\n"), ("docs/README.md", "# README\n")]);
 
-    repo.maw_ok(&["ws", "create", "alice"]);
     repo.maw_ok(&["ws", "create", "bob"]);
-
-    // alice contributes UNCOMMITTED work — she is a dirty-only sibling in the
-    // absorb (fast-forward path, untouched by the fault) and a real merge source
-    // (so the merge is non-trivial and reaches the success-path audit).
-    repo.add_file("alice", "src/alice.rs", "// alice\n");
 
     // bob has COMMITTED work ahead of the epoch — the fault will orphan it.
     repo.add_file("bob", "src/bob.rs", "// bob\n");
@@ -927,7 +863,12 @@ fn invariant_auditor_catches_orphaned_sibling_on_ff_absorb() {
         "docs: direct commit outside maw",
     );
 
-    // Merge alice with the fault injected — the absorb skips bob's replay,
+    // alice, created from the new tip, is a real merge source without commits
+    // that the fault could orphan.
+    repo.maw_ok(&["ws", "create", "alice"]);
+    repo.add_file("alice", "src/alice.rs", "// alice\n");
+
+    // Merge alice with the fault injected — the absorb moves bob's HEAD,
     // orphaning his commit exactly as the shipped bn-rah2 regression did.
     let out = repo.maw_raw_env(
         &[
@@ -1032,7 +973,7 @@ fn invariant_auditor_catches_orphaned_source_on_ff_absorb() {
 }
 
 /// With `invariant.audit = false` the auditor is fully inert: no proof line, and
-/// (critically) no behavior change — a normal absorb+replay still succeeds. This
+/// (critically) no behavior change — a normal absorb still succeeds. This
 /// is the escape hatch for perf-sensitive giant repos.
 #[test]
 fn invariant_auditor_disabled_by_config_is_silent() {
@@ -1093,7 +1034,7 @@ fn invariant_auditor_disabled_by_config_is_silent() {
         parsed.get("invariant").is_none(),
         "disabled audit field must be omitted: {parsed}"
     );
-    // Behavior unchanged: bob's committed work is still preserved by the replay.
+    // Behavior unchanged: bob's committed work is still preserved.
     assert_eq!(
         repo.git_in_workspace("bob", &["show", "HEAD:src/bob.rs"]),
         "// bob\n",

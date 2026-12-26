@@ -654,14 +654,14 @@ fn sync_rebase_preserves_multiple_commits_after_multiple_epoch_advances() {
 #[test]
 fn auto_sync_does_not_drop_commits_on_stale_workspace() {
     // bn-18dj regression: maw exec triggers auto-sync. When a workspace is
-    // stale with local commits, auto-sync must skip (not fast-forward).
+    // stale with local commits, auto-sync must replay them (bn-1gy5s), not
+    // fast-forward over them.
     let repo = TestRepo::new();
 
     repo.maw_ok(&["ws", "create", "feature"]);
     repo.add_file("feature", "work.txt", "auto-sync test\n");
     repo.git_in_workspace("feature", &["add", "work.txt"]);
     repo.git_in_workspace("feature", &["commit", "-m", "feat: work"]);
-    let original_head = repo.workspace_head("feature");
 
     // Advance epoch.
     repo.maw_ok(&["ws", "create", "advancer"]);
@@ -679,20 +679,25 @@ fn auto_sync_does_not_drop_commits_on_stale_workspace() {
     ]);
 
     // maw exec triggers auto-sync internally.
-    repo.maw_raw(&["exec", "feature", "--", "git", "status"]);
+    repo.maw_ok(&["exec", "feature", "--", "git", "status"]);
 
-    // HEAD must not have changed — auto-sync should have skipped.
-    let head_after = repo.workspace_head("feature");
+    // The commit must be on top of the new epoch.
+    let epoch = repo.current_epoch();
     assert_eq!(
-        head_after, original_head,
-        "auto-sync must not change HEAD when workspace has local commits"
+        repo.git_in_workspace(
+            "feature",
+            &["log", "--format=%s", &format!("{epoch}..HEAD")]
+        )
+        .trim(),
+        "feat: work",
+        "auto-sync must keep the workspace's commits"
     );
 
     // File must still exist.
     assert_eq!(
         repo.read_file("feature", "work.txt").as_deref(),
         Some("auto-sync test\n"),
-        "local file must survive auto-sync skip"
+        "local file must survive auto-sync"
     );
 }
 
@@ -939,11 +944,79 @@ fn sync_refuses_cross_target_update_for_unbound_workspace() {
     );
 }
 
+/// bn-1gy5s: the same with commits of its own, which are replayed, for every
+/// command that would do that.
+#[test]
+fn no_command_replays_an_unbound_workspace_onto_an_active_change() {
+    let commands: [&[&str]; 6] = [
+        &["ws", "sync", "hotfix"],
+        &["ws", "sync", "hotfix", "--format", "json"],
+        &["ws", "sync", "--all"],
+        &["ws", "advance", "hotfix"],
+        &["exec", "hotfix", "--", "git", "status"],
+        &["ws", "merge", "hotfix", "--message", "hotfix"],
+    ];
+    for committed in [true, false] {
+        for command in commands {
+            let repo = TestRepo::new();
+            repo.seed_files(&[("README.md", "# app\n")]);
+            repo.maw_ok(&[
+                "changes",
+                "create",
+                "Flow",
+                "--from",
+                "main",
+                "--id",
+                "ch-x",
+                "--workspace",
+                "ch-x",
+            ]);
+            repo.maw_ok(&["ws", "create", "--change", "ch-x", "worker"]);
+            repo.add_file("worker", "src/feature.rs", "pub fn feature() {}\n");
+            repo.git_in_workspace("worker", &["add", "-A"]);
+            repo.git_in_workspace("worker", &["commit", "-m", "feat: worker change"]);
+            repo.maw_ok(&[
+                "ws",
+                "merge",
+                "worker",
+                "--into",
+                "change:ch-x",
+                "--destroy",
+                "--message",
+                "merge worker",
+            ]);
+            let change_head = repo.git(&["rev-parse", "refs/heads/feat/ch-x-flow"]);
+            repo.git(&[
+                "update-ref",
+                "refs/manifold/epoch/current",
+                change_head.trim(),
+            ]);
+            repo.maw_ok(&["ws", "create", "--persistent", "--from", "main", "hotfix"]);
+            if committed {
+                repo.add_file("hotfix", "hotfix.txt", "fix\n");
+                repo.git_in_workspace("hotfix", &["add", "-A"]);
+                repo.git_in_workspace("hotfix", &["commit", "-m", "fix"]);
+            }
+            let state = |repo: &TestRepo| {
+                (
+                    repo.workspace_head("hotfix"),
+                    repo.git(&["rev-parse", "refs/manifold/epoch/ws/hotfix"]),
+                    repo.git(&["rev-parse", "refs/heads/main"]),
+                )
+            };
+            let before = state(&repo);
+            let _ = repo.maw_raw(command);
+            assert_eq!(state(&repo), before, "{command:?}, committed: {committed}");
+            assert!(!repo.file_exists("hotfix", "src/feature.rs"), "{command:?}");
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // bn-1abp: stale-epoch warning prints at most once per maw invocation
 // ---------------------------------------------------------------------------
 
-/// A stale workspace with committed work triggers the "behind the current
+/// A stale workspace with uncommitted work triggers the "behind the current
 /// epoch ... Skipping auto-sync" warning. It must appear EXACTLY once per
 /// maw invocation — including while running the remediation the warning
 /// itself recommends (`git add` / `git commit`).
@@ -955,6 +1028,7 @@ fn stale_warning_prints_at_most_once_per_invocation() {
     repo.add_file("feature", "work.txt", "committed work\n");
     repo.git_in_workspace("feature", &["add", "-A"]);
     repo.git_in_workspace("feature", &["commit", "-m", "feature: work"]);
+    repo.add_file("feature", "more.txt", "uncommitted work\n");
 
     // Advance the epoch so 'feature' is stale with commits ahead.
     repo.add_file("default", "advance.txt", "epoch advance\n");
@@ -985,22 +1059,23 @@ fn stale_warning_prints_at_most_once_per_invocation() {
         let warning_count = stderr
             .matches("WARNING: Workspace 'feature' is behind the current epoch")
             .count();
-        assert!(
-            warning_count <= 1,
-            "stale warning must print at most once per invocation, got {warning_count} in:\n{stderr}"
+        assert_eq!(
+            warning_count, 1,
+            "stale warning must print once per invocation, got {warning_count} in:\n{stderr}"
         );
     }
 
-    // And the warning still fires (it is useful once): a fresh invocation
-    // on the still-stale workspace warns exactly once.
+    // Once everything is committed, the next one syncs and has nothing to warn
+    // of (bn-1gy5s).
     let out = repo.maw_raw_exact(&["exec", "feature", "--", "git", "status", "--short"]);
     let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr.contains("WARNING") && stderr.contains("advance.txt"),
+        "the commits should have been replayed:\n{stderr}"
+    );
     assert_eq!(
-        stderr
-            .matches("WARNING: Workspace 'feature' is behind the current epoch")
-            .count(),
-        1,
-        "warning should still fire once per fresh invocation:\n{stderr}"
+        repo.read_file("feature", "more.txt").as_deref(),
+        Some("uncommitted work\n")
     );
 }
 

@@ -2084,22 +2084,22 @@ fn bn_heb8_old_sidecar_without_rename_hint_parses() {
 // workspace: every sync fails, merge blocks on staleness forever).
 //
 // These tests use the LIVE shape that originally escaped detection: two
-// sibling workspaces; merging one triggers the AUTO-REBASE of the other
-// (no --no-auto-rebase, no explicit `ws sync --rebase`).
+// sibling workspaces; merging one makes the other conflict. The merge has to
+// say so, and the other one's own sync to record it (bn-1gy5s).
 //
 // Direction 1: sibling commits FILE `deep`; merged ws commits deep/a/leaf.txt.
 // Direction 2: sibling commits clash/sub.txt; merged ws commits FILE `clash`.
 // Clean cases: `deep.txt` vs `deep/`, `deep` vs `deeper` — no spurious conflict.
 // ---------------------------------------------------------------------------
 
-/// Direction 1, live auto-rebase shape: sibling `feat` holds FILE `deep`;
-/// merging `dirws` (which adds `deep/a/leaf.txt`) auto-rebases `feat`.
+/// Direction 1, live shape: sibling `feat` holds FILE `deep`; merging `dirws`
+/// adds `deep/a/leaf.txt`, then `feat` is synced.
 ///
-/// Required end state: the auto-rebase SUCCEEDS with a structured
+/// Required end state: the sync SUCCEEDS with a structured
 /// `modify_delete` conflict at `deep`; resolve --list shows it; the merge gate
 /// blocks until resolved.
 #[test]
-fn auto_rebase_df_clash_direction1_surfaces_structured_conflict() {
+fn sync_df_clash_direction1_surfaces_structured_conflict() {
     let repo = TestRepo::new();
     repo.seed_files(&[("base.txt", "base\n")]);
 
@@ -2111,7 +2111,6 @@ fn auto_rebase_df_clash_direction1_surfaces_structured_conflict() {
     repo.add_file("dirws", "deep/a/leaf.txt", "leaf content\n");
     commit_all(&repo, "dirws", "dirws: deep/a/leaf.txt");
 
-    // Merge dirws WITHOUT --no-auto-rebase: feat gets auto-rebased.
     let merge_out = repo.maw_raw(&[
         "ws",
         "merge",
@@ -2130,19 +2129,26 @@ fn auto_rebase_df_clash_direction1_surfaces_structured_conflict() {
         "merge of dirws must succeed:\n{merge_text}"
     );
 
-    // The auto-rebase must NOT hit the backstop ("D/F clash in rebase output
+    assert!(
+        merge_text.contains("feat — CONFLICT: 1 file(s) conflict with main")
+            && merge_text.contains("deep"),
+        "the merge must name the conflict of feat:\n{merge_text}"
+    );
+    let merge_text = merge_text + &repo.maw_ok(&["ws", "sync", "feat"]);
+
+    // The replay must NOT hit the backstop ("D/F clash in rebase output
     // tree ... this is a bug") — that error means the structured-conflict
     // path failed and the workspace is wedged.
     assert!(
         !merge_text.contains("D/F clash in rebase output tree"),
-        "bn-2dy1: auto-rebase hit the layer-B backstop instead of producing a \
+        "bn-2dy1: the replay hit the layer-B backstop instead of producing a \
          structured conflict:\n{merge_text}"
     );
 
     // Structured sidecar must record the conflict at `deep`.
     let sidecar = repo
         .read_conflict_tree_sidecar("feat")
-        .expect("bn-2dy1 direction 1: conflict-tree.json must exist after the auto-rebase");
+        .expect("bn-2dy1 direction 1: conflict-tree.json must exist after the sync");
     let entry = find_conflict_entry(&sidecar, "deep").unwrap_or_else(|| {
         panic!(
             "bn-2dy1 direction 1: sidecar must list 'deep'; got:\n{}",
@@ -2189,7 +2195,7 @@ fn auto_rebase_df_clash_direction1_surfaces_structured_conflict() {
 /// Direction 1 resolution, `--keep epoch`: the stub is deleted and the
 /// epoch's directory subtree is restored from the epoch commit.
 #[test]
-fn auto_rebase_df_clash_direction1_keep_epoch_restores_directory() {
+fn sync_df_clash_direction1_keep_epoch_restores_directory() {
     let repo = TestRepo::new();
     repo.seed_files(&[("base.txt", "base\n")]);
 
@@ -2208,6 +2214,7 @@ fn auto_rebase_df_clash_direction1_keep_epoch_restores_directory() {
         "--message",
         "merge dirws",
     ]);
+    repo.maw_ok(&["ws", "sync", "feat"]);
 
     repo.maw_ok(&["ws", "resolve", "feat", "--keep", "epoch"]);
 
@@ -2250,7 +2257,7 @@ fn auto_rebase_df_clash_direction1_keep_epoch_restores_directory() {
 /// Direction 1 resolution, `--keep <ws>`: the workspace's FILE content is
 /// written at the collision root and the merge replaces the directory.
 #[test]
-fn auto_rebase_df_clash_direction1_keep_ws_file_wins() {
+fn sync_df_clash_direction1_keep_ws_file_wins() {
     let repo = TestRepo::new();
     repo.seed_files(&[("base.txt", "base\n")]);
 
@@ -2269,6 +2276,7 @@ fn auto_rebase_df_clash_direction1_keep_ws_file_wins() {
         "--message",
         "merge dirws",
     ]);
+    repo.maw_ok(&["ws", "sync", "feat"]);
 
     repo.maw_ok(&["ws", "resolve", "feat", "--keep", "feat"]);
 
@@ -2309,13 +2317,13 @@ fn auto_rebase_df_clash_direction1_keep_ws_file_wins() {
     );
 }
 
-/// Direction 2, live auto-rebase shape: sibling `feat` holds `clash/sub.txt`;
-/// merging `filews` (which adds FILE `clash`) auto-rebases `feat`.
+/// Direction 2, live shape: sibling `feat` holds `clash/sub.txt`; merging
+/// `filews` adds FILE `clash`, then `feat` is synced.
 ///
 /// The conflict is keyed at the WS child path (`clash/sub.txt`) with
 /// `df_hint` = `clash`.
 #[test]
-fn auto_rebase_df_clash_direction2_surfaces_structured_conflict() {
+fn sync_df_clash_direction2_surfaces_structured_conflict() {
     let repo = TestRepo::new();
     repo.seed_files(&[("base.txt", "base\n")]);
 
@@ -2345,13 +2353,19 @@ fn auto_rebase_df_clash_direction2_surfaces_structured_conflict() {
         "merge of filews must succeed:\n{merge_text}"
     );
     assert!(
+        merge_text.contains("feat — CONFLICT: 1 file(s) conflict with main")
+            && merge_text.contains("clash/sub.txt"),
+        "the merge must name the conflict of feat:\n{merge_text}"
+    );
+    let merge_text = merge_text + &repo.maw_ok(&["ws", "sync", "feat"]);
+    assert!(
         !merge_text.contains("D/F clash in rebase output tree"),
-        "bn-2dy1: auto-rebase hit the layer-B backstop:\n{merge_text}"
+        "bn-2dy1: the replay hit the layer-B backstop:\n{merge_text}"
     );
 
     let sidecar = repo
         .read_conflict_tree_sidecar("feat")
-        .expect("bn-2dy1 direction 2: conflict-tree.json must exist after the auto-rebase");
+        .expect("bn-2dy1 direction 2: conflict-tree.json must exist after the sync");
     let entry = find_conflict_entry(&sidecar, "clash/sub.txt").unwrap_or_else(|| {
         panic!(
             "bn-2dy1 direction 2: sidecar must list 'clash/sub.txt'; got:\n{}",
@@ -2389,7 +2403,7 @@ fn auto_rebase_df_clash_direction2_surfaces_structured_conflict() {
 /// Direction 2 resolution, `--keep epoch`: the ws child stub is deleted and
 /// the epoch's FILE at the collision root is restored.
 #[test]
-fn auto_rebase_df_clash_direction2_keep_epoch_restores_file() {
+fn sync_df_clash_direction2_keep_epoch_restores_file() {
     let repo = TestRepo::new();
     repo.seed_files(&[("base.txt", "base\n")]);
 
@@ -2408,6 +2422,7 @@ fn auto_rebase_df_clash_direction2_keep_epoch_restores_file() {
         "--message",
         "merge filews",
     ]);
+    repo.maw_ok(&["ws", "sync", "feat"]);
 
     repo.maw_ok(&["ws", "resolve", "feat", "--keep", "epoch"]);
 
@@ -2433,7 +2448,7 @@ fn auto_rebase_df_clash_direction2_keep_epoch_restores_file() {
 /// Direction 2 resolution, `--keep <ws>`: the ws child content is written and
 /// the epoch's FILE stays out; merging replaces the file with the directory.
 #[test]
-fn auto_rebase_df_clash_direction2_keep_ws_dir_wins() {
+fn sync_df_clash_direction2_keep_ws_dir_wins() {
     let repo = TestRepo::new();
     repo.seed_files(&[("base.txt", "base\n")]);
 
@@ -2452,6 +2467,7 @@ fn auto_rebase_df_clash_direction2_keep_ws_dir_wins() {
         "--message",
         "merge filews",
     ]);
+    repo.maw_ok(&["ws", "sync", "feat"]);
 
     repo.maw_ok(&["ws", "resolve", "feat", "--keep", "feat"]);
 

@@ -1,7 +1,7 @@
-//! Regression for the post-tag auto-rebase materialization verifier.
+//! Regression for the materialization verifier after a rebase.
 //!
-//! The verifier can snapshot and rewrite a sibling worktree. It must remain
-//! inside that sibling's rebase-lock critical section. Otherwise another maw
+//! The verifier can snapshot and rewrite the worktree. It must remain inside
+//! the workspace's rebase-lock critical section. Otherwise another maw
 //! process can acquire the lock after the rebase, change the workspace, and
 //! have those legitimate changes mistaken for materialization corruption.
 
@@ -89,7 +89,7 @@ fn setup_repo() -> (tempfile::TempDir, PathBuf) {
 }
 
 #[test]
-fn auto_rebase_holds_workspace_lock_through_materialization_verify() {
+fn rebase_holds_workspace_lock_through_materialization_verify() {
     let (_temp, root) = setup_repo();
 
     maw_ok(&root, &["ws", "create", "merger", "--from", "main"]);
@@ -112,8 +112,9 @@ fn auto_rebase_holds_workspace_lock_through_materialization_verify() {
     let sibling_path = workspace_path(&root, "sibling");
     let sibling_head_before = git(&sibling_path, &["rev-parse", "HEAD"]);
 
-    let mut merge = Command::new(MAW)
-        .args([
+    maw_ok(
+        &root,
+        &[
             "ws",
             "merge",
             "merger",
@@ -121,26 +122,29 @@ fn auto_rebase_holds_workspace_lock_through_materialization_verify() {
             "default",
             "--message",
             "feat: advance epoch",
-        ])
+        ],
+    );
+    let mut sync = Command::new(MAW)
+        .args(["ws", "sync", "sibling"])
         .current_dir(&root)
         .env(
             "MAW_FP",
-            format!("FP_AUTO_REBASE_BEFORE_VERIFY=sleep:{VERIFY_HOLD_MS}"),
+            format!("FP_REBASE_BEFORE_VERIFY=sleep:{VERIFY_HOLD_MS}"),
         )
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("spawn merge");
+        .expect("spawn sync");
 
     // HEAD changes before the verifier starts. Once it moves, the failpoint
     // keeps the process inside the verifier boundary long enough to inspect
     // the cross-process flock deterministically.
     let deadline = Instant::now() + Duration::from_secs(10);
     while git(&sibling_path, &["rev-parse", "HEAD"]) == sibling_head_before {
-        if let Some(status) = merge.try_wait().expect("poll merge") {
-            let output = merge.wait_with_output().expect("collect failed merge");
+        if let Some(status) = sync.try_wait().expect("poll sync") {
+            let output = sync.wait_with_output().expect("collect failed sync");
             panic!(
-                "merge exited before auto-rebase verification: {status}\nstdout: {}\nstderr: {}",
+                "sync exited before verification: {status}\nstdout: {}\nstderr: {}",
                 String::from_utf8_lossy(&output.stdout),
                 String::from_utf8_lossy(&output.stderr),
             );
@@ -164,10 +168,10 @@ fn auto_rebase_holds_workspace_lock_through_materialization_verify() {
         fs4::fs_std::FileExt::unlock(&contender).expect("release unexpected lock acquisition");
     }
 
-    let output = merge.wait_with_output().expect("wait for merge");
+    let output = sync.wait_with_output().expect("wait for sync");
     assert!(
         output.status.success(),
-        "merge failed\nstdout: {}\nstderr: {}",
+        "sync failed\nstdout: {}\nstderr: {}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr),
     );

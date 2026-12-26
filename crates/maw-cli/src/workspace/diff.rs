@@ -461,12 +461,8 @@ where
     let missing = !ws.path.exists();
     // bn-16x2: recorded-conflict sidecar signal (matches `merge --check`),
     // not a tracked-content marker scan. bn-8zqz: verified against reality;
-    // stale metadata is auto-cleared.
-    let rebase_conflicts = if missing {
-        0
-    } else {
-        super::conflict_state::effective_recorded_conflict_count(root, ws_id.as_str(), &ws.path)
-    };
+    // stale metadata is auto-cleared. bn-1gy5s: or a replay, if it is behind.
+    let standing = super::sync::preview::standing_for_display(root, ws_id.as_str(), &ws.path);
     let has_uncommitted = if missing {
         false
     } else {
@@ -478,9 +474,9 @@ where
     let meta = metadata::read(root, ws.id.as_str()).unwrap_or_default();
     let signals = LifecycleSignals {
         missing,
-        rebase_conflicts,
+        rebase_conflicts: standing.conflict_count(),
         is_stale: ws.state.is_stale(),
-        commits_ahead: ws.commits_ahead,
+        commits_ahead: standing.to_merge(&ws),
         has_uncommitted,
         was_integrated: false,
         has_pinned_snapshot: false,
@@ -490,7 +486,7 @@ where
         WorkspaceState::Stale { behind_epochs } => Some(behind_epochs),
         _ => None,
     };
-    let fix_command = state.fix_command(ws.id.as_str(), meta.mode.is_persistent());
+    let fix_command = standing.fix_command(state, ws.id.as_str(), meta.mode.is_persistent());
     Some(DiffLifecycleInfo {
         state,
         behind_epochs: behind,

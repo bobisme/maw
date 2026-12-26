@@ -1,9 +1,10 @@
-//! bn-302v: FF-absorb sibling advance ordering and concurrency.
+//! bn-302v: what moves a workspace onto a new epoch, in which order, and what
+//! can get in between.
 //!
-//! When `maw ws merge` absorbs a direct trunk commit (FF-absorb), every clean
-//! sibling whose HEAD is at its base epoch is fast-forwarded: the absorbed
-//! paths are materialized, HEAD moves to the new epoch, and the sibling's
-//! per-workspace epoch ref (the snapshot diff base) follows.
+//! FF-absorb used to move every clean sibling, and got two things wrong. Since
+//! bn-1gy5s neither an absorb nor a merge writes to a sibling; a workspace moves
+//! with its own sync, git command or merge (`move_to_replay`). The same two
+//! defects would lose work there:
 //!
 //! * Defect A: the epoch ref used to be written FIRST. A crash, or an early
 //!   warn-and-return in the materialize step, left the ref claiming the new
@@ -86,10 +87,10 @@ fn epoch_ref(root: &Path, ws: &str) -> String {
     )
 }
 
-/// Repo with f1/f2 at base epoch E0, workspaces `sib` (clean, never touched
-/// by its agent before the absorb) and `src` (one commit adding `src.txt`),
-/// plus a direct trunk commit that changes `f2.txt` so the next merge of
-/// `src` FF-absorbs it. Returns (`sib` HEAD at E0, trunk tip).
+/// Repo with f1/f2 at base epoch E0, workspaces `sib` (one commit adding
+/// `sib.txt`) and `src` (one commit adding `src.txt`), plus a direct trunk
+/// commit that changes `f2.txt` so the next merge of `src` FF-absorbs it.
+/// Returns (`sib` HEAD, epoch E0).
 fn setup(root: &Path) -> (String, String) {
     git_quiet(root, &["init", "-b", "main"]);
     git_quiet(root, &["config", "user.email", "test@example.com"]);
@@ -107,13 +108,17 @@ fn setup(root: &Path) -> (String, String) {
 
     maw(root, &["ws", "create", "sib", "--from", "main"]);
     maw(root, &["ws", "create", "src", "--from", "main"]);
-    let sib_head = git(&ws_path(root, "sib"), &["rev-parse", "HEAD"]);
+    let base = git(root, &["rev-parse", "main"]);
+    let sib = ws_path(root, "sib");
+    std::fs::write(sib.join("sib.txt"), "sib\n").expect("write sib");
+    git_quiet(&sib, &["add", "-A"]);
+    git_quiet(&sib, &["commit", "-m", "sib work 0"]);
+    let sib_head = git(&sib, &["rev-parse", "HEAD"]);
 
     // Direct trunk commit, NOT epoch-synced: the FF-absorb range.
     std::fs::write(root.join("f2.txt"), "f2-trunk\n").expect("write trunk f2");
     git_quiet(root, &["add", "-A"]);
     git_quiet(root, &["commit", "-m", "trunk: f2"]);
-    let trunk = git(root, &["rev-parse", "HEAD"]);
 
     let src = ws_path(root, "src");
     std::fs::write(src.join("src.txt"), "src work\n").expect("write src");
@@ -122,7 +127,7 @@ fn setup(root: &Path) -> (String, String) {
         root,
         &["exec", "src", "--", "git", "commit", "-m", "src work"],
     );
-    (sib_head, trunk)
+    (sib_head, base)
 }
 
 fn merge_src(root: &Path, fp: Option<&str>) -> Output {
@@ -180,9 +185,10 @@ fn agent_work_then_merge_sib_keeps_trunk(root: &Path) {
         "merging the sibling silently reverted the absorbed trunk commit:\n{text}"
     );
     assert_eq!(git(root, &["show", "main:f4.txt"]), "sib work");
+    assert_eq!(git(root, &["show", "main:sib.txt"]), "sib");
 }
 
-/// Invariant after ANY FF-absorb outcome for a sibling: its epoch ref is an
+/// Invariant after ANY outcome for a workspace: its epoch ref is an
 /// ancestor of (or equal to) its HEAD — never ahead of it.
 fn assert_epoch_ref_not_ahead(root: &Path, ws: &str) {
     let base = epoch_ref(root, ws);
@@ -200,138 +206,234 @@ fn assert_epoch_ref_not_ahead(root: &Path, ws: &str) {
     );
 }
 
-/// Defect A, warn path: the materialize step fails (e.g. the sibling repo
-/// cannot be opened). The sibling must stay STALE (epoch ref at its old
-/// base), never "ref advanced, files old". The sibling carries a disjoint
-/// uncommitted edit so the post-merge auto-rebase skips it and cannot mask
-/// the FF-absorb outcome.
+/// Defect A, the merge: whatever happens while it looks at the siblings, none
+/// of them moves, and the merge itself landed.
 #[cfg(feature = "failpoints")]
 #[test]
-fn materialize_failure_leaves_sibling_stale_and_next_merge_keeps_trunk() {
-    let td = tempfile::tempdir().expect("tempdir");
-    let root = td.path();
-    let (sib_head, trunk) = setup(root);
-    std::fs::write(ws_path(root, "sib").join("f1.txt"), "f1-agent\n").expect("edit f1");
+fn a_failing_or_crashing_sibling_preview_leaves_it_alone_and_next_merge_keeps_trunk() {
+    for (action, survives) in [("error:injected", true), ("abort", false)] {
+        let td = tempfile::tempdir().expect("tempdir");
+        let root = td.path();
+        let (sib_head, base) = setup(root);
+        let sib = ws_path(root, "sib");
+        std::fs::write(sib.join("f1.txt"), "f1-agent\n").expect("edit f1");
 
-    let out = merge_src(
+        let out = merge_src(root, Some(&format!("FP_PREVIEW_BEFORE_REPLAY={action}")));
+        let text = combined(&out);
+        assert_eq!(out.status.success(), survives, "{action}:\n{text}");
+        if survives {
+            assert!(text.contains("sib \u{2014} failed: "), "{text}");
+            assert_eq!(git(root, &["show", "main:src.txt"]), "src work");
+        }
+        assert_eq!(git(root, &["show", "main:f2.txt"]), "f2-trunk", "{action}");
+
+        assert_eq!(git(&sib, &["rev-parse", "HEAD"]), sib_head, "{action}");
+        assert_eq!(epoch_ref(root, "sib"), base, "{action}");
+        assert_eq!(
+            std::fs::read_to_string(sib.join("f1.txt")).expect("read f1"),
+            "f1-agent\n",
+            "{action}"
+        );
+        agent_work_then_merge_sib_keeps_trunk(root);
+        assert_eq!(git(root, &["show", "main:f1.txt"]), "f1-agent", "{action}");
+    }
+}
+
+/// Defect A, crash: the process dies before, between and after the steps that
+/// move a workspace, in its own sync and in its own merge. Whatever the agent
+/// then commits, the next merge must not undo the trunk commit.
+#[cfg(feature = "failpoints")]
+#[test]
+fn a_crash_while_a_workspace_moves_never_makes_its_merge_undo_trunk() {
+    for site in [
+        "FP_REBASE_BEFORE_SETHEAD",
+        "FP_REBASE_AFTER_CHECKOUT",
+        "FP_REBASE_BEFORE_VERIFY",
+    ] {
+        for op in [
+            &["ws", "sync", "sib"][..],
+            &["exec", "sib", "--", "git", "status"],
+            &[
+                "ws",
+                "merge",
+                "sib",
+                "--into",
+                "default",
+                "--message",
+                "merge sib",
+            ],
+        ] {
+            let td = tempfile::tempdir().expect("tempdir");
+            let root = td.path();
+            let (sib_head, base) = setup(root);
+            maw(root, &["epoch", "sync"]);
+
+            let crashed = maw_raw(root, op, Some(&format!("{site}=abort")));
+            assert!(
+                !crashed.status.success(),
+                "{site} {op:?}: the injected abort must kill maw"
+            );
+            assert_epoch_ref_not_ahead(root, "sib");
+            let sib = ws_path(root, "sib");
+            let head = git(&sib, &["rev-parse", "HEAD"]);
+            if site == "FP_REBASE_BEFORE_VERIFY" {
+                assert_ne!(head, sib_head, "{site} {op:?}: fully moved");
+                assert_eq!(git(&sib, &["status", "--porcelain"]), "");
+            } else {
+                assert_eq!(head, sib_head, "{site} {op:?}");
+                assert_eq!(epoch_ref(root, "sib"), base, "{site} {op:?}");
+            }
+            assert!(
+                git(root, &["ls-tree", "--name-only", "main", "sib.txt"]).is_empty(),
+                "{site} {op:?}: nothing was merged"
+            );
+            agent_work_then_merge_sib_keeps_trunk(root);
+        }
+    }
+}
+
+/// The same for a sync that writes conflict markers: whenever it dies, they are
+/// recorded (`exec` says so, `--force` does not merge them), they never nest,
+/// and resolving them gets both sides to main. Killed between the files and
+/// HEAD, that takes a resolution by hand and a commit: HEAD does not have the
+/// markers, so `--keep` refuses.
+#[cfg(feature = "failpoints")]
+#[test]
+fn a_crash_while_markers_are_written_never_leaves_them_unrecorded() {
+    for site in ["FP_REBASE_BEFORE_SETHEAD", "FP_REBASE_AFTER_CHECKOUT"] {
+        let td = tempfile::tempdir().expect("tempdir");
+        let root = td.path();
+        setup(root);
+        let sib = ws_path(root, "sib");
+        std::fs::write(sib.join("f2.txt"), "f2-sib\n").expect("write sib f2");
+        git_quiet(&sib, &["commit", "-qam", "sib: f2"]);
+        maw(root, &["epoch", "sync"]);
+
+        let crashed = maw_raw(root, &["ws", "sync", "sib"], Some(&format!("{site}=abort")));
+        assert!(!crashed.status.success(), "{site}");
+        let said = maw(root, &["exec", "sib", "--", "true"]);
+        assert!(
+            said.contains("CONFLICT: 1 file(s)") && said.contains("f2.txt"),
+            "{site}: {said}"
+        );
+        let forced = maw_raw(
+            root,
+            &[
+                "ws",
+                "merge",
+                "sib",
+                "--into",
+                "default",
+                "--force",
+                "--message",
+                "m",
+            ],
+            None,
+        );
+        assert!(!forced.status.success(), "{site}: {}", combined(&forced));
+
+        // Do what maw says until it has nothing to say.
+        for _ in 0..4 {
+            let said = maw(root, &["exec", "sib", "--", "true"]);
+            if said.contains("Resolve: maw ws resolve sib --list") {
+                let text = std::fs::read_to_string(sib.join("f2.txt")).expect("read f2");
+                assert_eq!(text.matches("<<<<<<<").count(), 1, "{site}: {text}");
+                let keep = maw_raw(root, &["ws", "resolve", "sib", "--keep", "both"], None);
+                if !keep.status.success() {
+                    std::fs::write(sib.join("f2.txt"), "f2-trunk\nf2-sib\n").expect("resolve");
+                    maw(
+                        root,
+                        &["exec", "sib", "--", "git", "commit", "-qam", "resolved"],
+                    );
+                }
+            } else if said.contains("Resolve: maw ws sync sib") {
+                maw(root, &["ws", "sync", "sib"]);
+            }
+        }
+        let said = maw(root, &["exec", "sib", "--", "true"]);
+        assert!(!said.contains("CONFLICT:"), "{site}: {said}");
+        agent_work_then_merge_sib_keeps_trunk_line(root, site);
+    }
+}
+
+#[cfg(feature = "failpoints")]
+fn agent_work_then_merge_sib_keeps_trunk_line(root: &Path, site: &str) {
+    maw(
         root,
-        Some("FP_FF_ABSORB_BEFORE_SIBLING_MATERIALIZE=error:injected"),
+        &[
+            "ws",
+            "merge",
+            "sib",
+            "--into",
+            "default",
+            "--message",
+            "merge sib",
+        ],
     );
+    let merged = git(root, &["show", "main:f2.txt"]);
     assert!(
-        out.status.success(),
-        "merge src failed:\n{}",
-        combined(&out)
+        merged.contains("f2-trunk") && merged.contains("f2-sib") && !merged.contains("<<<<"),
+        "{site}: {merged}"
     );
-    assert!(
-        git(root, &["merge-base", "--is-ancestor", &trunk, "main"]).is_empty(),
-        "trunk commit must be in main"
-    );
-
-    let sib = ws_path(root, "sib");
-    assert_eq!(git(&sib, &["rev-parse", "HEAD"]), sib_head);
-    assert_eq!(
-        epoch_ref(root, "sib"),
-        sib_head,
-        "a failed materialize must leave the sibling epoch ref at its old base"
-    );
-    assert_epoch_ref_not_ahead(root, "sib");
-    assert_eq!(
-        std::fs::read_to_string(ws_path(root, "sib").join("f1.txt")).expect("read f1"),
-        "f1-agent\n"
-    );
-    agent_work_then_merge_sib_keeps_trunk(root);
-    assert_eq!(git(root, &["show", "main:f1.txt"]), "f1-agent");
 }
 
-/// Defect A, crash: the merge process dies inside the sibling loop before
-/// the materialize step. Same requirement as the warn path.
+/// Defect B: an agent edits a path main changed AFTER the replay was judged
+/// clean (the failpoint writes the file, standing in for the agent). The check
+/// under the workspace's lock must see it and leave the workspace where it is
+/// instead of overwriting the edit with the trunk blob.
 #[cfg(feature = "failpoints")]
 #[test]
-fn crash_before_materialize_leaves_sibling_stale_and_next_merge_keeps_trunk() {
-    let td = tempfile::tempdir().expect("tempdir");
-    let root = td.path();
-    let (sib_head, _trunk) = setup(root);
+fn agent_edit_after_the_judgement_is_never_overwritten() {
+    for op in [
+        &["ws", "sync", "sib"][..],
+        &["exec", "sib", "--", "git", "status"],
+        &[
+            "ws",
+            "merge",
+            "sib",
+            "--into",
+            "default",
+            "--message",
+            "merge sib",
+        ],
+    ] {
+        let td = tempfile::tempdir().expect("tempdir");
+        let root = td.path();
+        let (sib_head, base) = setup(root);
+        let sib = ws_path(root, "sib");
+        let victim = sib.join("f2.txt");
+        maw(root, &["epoch", "sync"]);
 
-    let out = merge_src(root, Some("FP_FF_ABSORB_BEFORE_SIBLING_MATERIALIZE=abort"));
-    assert!(
-        !out.status.success(),
-        "the injected abort must kill the merge"
-    );
-
-    assert_eq!(git(&ws_path(root, "sib"), &["rev-parse", "HEAD"]), sib_head);
-    assert_epoch_ref_not_ahead(root, "sib");
-    agent_work_then_merge_sib_keeps_trunk(root);
+        let spec = format!("FP_REBASE_BEFORE_SETHEAD=corrupt:{}", victim.display());
+        let out = maw_raw(root, op, Some(&spec));
+        let text = combined(&out);
+        // `exec` runs the user's command whatever the sync did.
+        assert_eq!(out.status.success(), op[0] == "exec", "{op:?}:\n{text}");
+        assert!(
+            text.contains("uncommitted changes") && text.contains("f2.txt"),
+            "{op:?}: the edit must be named:\n{text}"
+        );
+        assert_eq!(
+            std::fs::read(&victim).expect("read sib f2"),
+            maw_core::failpoints::CORRUPT_BYTES,
+            "{op:?}: the agent's edit was overwritten:\n{text}"
+        );
+        assert_eq!(git(&sib, &["rev-parse", "HEAD"]), sib_head, "{op:?}");
+        assert_eq!(epoch_ref(root, "sib"), base, "{op:?}");
+    }
 }
 
-/// Defect A, crash after the HEAD move but before the epoch-ref write (the
-/// new order's last window). HEAD is ahead of the ref, which is the safe
-/// direction: the sibling reads as stale and syncs cleanly.
-#[cfg(feature = "failpoints")]
+/// Defect B: another maw process holds a workspace's rebase lock (e.g. a `maw
+/// ws sync` or an auto-sync). A merge of another workspace neither needs it nor
+/// touches the workspace. The workspace's own merge has to move it: it refuses
+/// before anything moved, the absorb included.
 #[test]
-fn crash_between_head_move_and_epoch_ref_is_recoverable() {
-    let td = tempfile::tempdir().expect("tempdir");
-    let root = td.path();
-    let (_sib_head, _trunk) = setup(root);
-
-    let out = merge_src(root, Some("FP_FF_ABSORB_BEFORE_SIBLING_EPOCH_REF=abort"));
-    assert!(
-        !out.status.success(),
-        "the injected abort must kill the merge"
-    );
-    assert_epoch_ref_not_ahead(root, "sib");
-    let status = git(&ws_path(root, "sib"), &["status", "--porcelain"]);
-    assert!(status.is_empty(), "sibling must be clean, got:\n{status}");
-    agent_work_then_merge_sib_keeps_trunk(root);
-}
-
-/// Defect B: an agent edits an absorbed path AFTER classification (the
-/// failpoint writes the file, standing in for the agent). The re-check under
-/// the sibling lock must see it and leave the sibling stale instead of
-/// overwriting the edit with the trunk blob.
-#[cfg(feature = "failpoints")]
-#[test]
-fn agent_edit_after_classification_is_never_overwritten() {
-    let td = tempfile::tempdir().expect("tempdir");
-    let root = td.path();
-    let (sib_head, _trunk) = setup(root);
-    let sib = ws_path(root, "sib");
-    let victim = sib.join("f2.txt");
-
-    let spec = format!(
-        "FP_FF_ABSORB_BEFORE_SIBLING_LOCK=corrupt:{}",
-        victim.display()
-    );
-    let out = merge_src(root, Some(&spec));
-    let text = combined(&out);
-    assert!(out.status.success(), "merge src failed:\n{text}");
-
-    assert_eq!(
-        std::fs::read(&victim).expect("read sib f2"),
-        maw_core::failpoints::CORRUPT_BYTES,
-        "the agent's post-classification edit was overwritten by FF-absorb:\n{text}"
-    );
-    assert_eq!(
-        git(&sib, &["rev-parse", "HEAD"]),
-        sib_head,
-        "HEAD must not move"
-    );
-    assert_eq!(epoch_ref(root, "sib"), sib_head, "epoch ref must not move");
-    assert!(
-        text.contains("sib") && text.contains("left stale"),
-        "the skip must be reported:\n{text}"
-    );
-}
-
-/// Defect B: another maw process holds the sibling's rebase lock (e.g. a
-/// `maw ws sync` or an auto-sync). FF-absorb must skip that sibling (leave
-/// it stale) rather than move its HEAD underneath the other process.
-#[test]
-fn held_sibling_rebase_lock_skips_ff_advance() {
+fn held_rebase_lock_stops_only_the_workspaces_own_merge() {
     use fs4::fs_std::FileExt;
 
     let td = tempfile::tempdir().expect("tempdir");
     let root = td.path();
-    let (sib_head, _trunk) = setup(root);
+    let (sib_head, base) = setup(root);
     let sib = ws_path(root, "sib");
 
     let lock_dir = root.join(".maw/manifold/locks/rebase");
@@ -344,24 +446,44 @@ fn held_sibling_rebase_lock_skips_ff_advance() {
         .expect("open lock");
     lock.try_lock_exclusive().expect("take sib rebase lock");
 
+    let refused = maw_raw(
+        root,
+        &[
+            "ws",
+            "merge",
+            "sib",
+            "--into",
+            "default",
+            "--message",
+            "merge sib",
+        ],
+        None,
+    );
+    let text = combined(&refused);
+    assert!(!refused.status.success(), "{text}");
+    assert!(
+        text.contains("Another rebase is in progress for workspace 'sib'"),
+        "{text}"
+    );
+    assert_eq!(
+        git(root, &["rev-parse", "refs/manifold/epoch/current"]),
+        base,
+        "a refused merge absorbs nothing:\n{text}"
+    );
+
     let out = merge_src(root, None);
     let text = combined(&out);
     assert!(out.status.success(), "merge src failed:\n{text}");
     assert_eq!(
         git(&sib, &["rev-parse", "HEAD"]),
         sib_head,
-        "FF-absorb moved HEAD of a sibling whose rebase lock is held:\n{text}"
+        "moved HEAD of a sibling whose rebase lock is held:\n{text}"
     );
-    assert_eq!(epoch_ref(root, "sib"), sib_head);
-    assert_epoch_ref_not_ahead(root, "sib");
+    assert_eq!(epoch_ref(root, "sib"), base);
     assert_eq!(
         std::fs::read_to_string(sib.join("f2.txt")).expect("read f2"),
         "f2-base\n",
-        "FF-absorb wrote files into a locked sibling"
-    );
-    assert!(
-        text.contains("sib") && text.contains("in use"),
-        "the skip must be reported:\n{text}"
+        "the merge wrote files into a locked sibling"
     );
 
     drop(lock);

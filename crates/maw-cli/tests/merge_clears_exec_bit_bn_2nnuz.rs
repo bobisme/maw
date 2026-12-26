@@ -266,7 +266,7 @@ fn users_own_uncommitted_mode_change_still_wins() {
 }
 
 #[test]
-fn sibling_fast_forwarded_by_merge_clears_exec_bit() {
+fn sibling_fast_forwarded_by_exec_clears_exec_bit() {
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path();
     init_repo(root);
@@ -276,12 +276,17 @@ fn sibling_fast_forwarded_by_merge_clears_exec_bit() {
     let b = ws_path(root, "b");
     assert!(is_exec(&b.join("mode_only.sh")));
 
-    let text = merge_a(root, None);
+    let mut text = merge_a(root, None);
+    assert!(
+        is_exec(&b.join("mode_only.sh")),
+        "not the merge's to change"
+    );
+    text.push_str(&maw(root, &["exec", "b", "--", "git", "status"]));
     let main = git(root, &["rev-parse", "main"]);
     assert_eq!(
         git(&b, &["rev-parse", "HEAD"]),
         main,
-        "the clean sibling must be fast-forwarded by the merge:\n{text}"
+        "the clean sibling must be fast-forwarded by its next git command:\n{text}"
     );
     assert_exec_cleared(root, &b, &text);
     assert_eq!(
@@ -325,11 +330,11 @@ fn ws_sync_fast_forward_clears_exec_bit() {
 }
 
 #[test]
-fn sibling_with_own_commits_rebased_by_merge_clears_exec_bit() {
+fn sibling_with_own_commits_rebased_by_sync_clears_exec_bit() {
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path();
     init_repo(root);
-    // Sibling `b` has its own commit: the merge auto-rebases it.
+    // Sibling `b` has its own commit: the sync rebases it.
     maw(root, &["ws", "create", "b", "--from", "main"]);
     let b = ws_path(root, "b");
     ws_a_clears_exec(root);

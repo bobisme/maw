@@ -184,20 +184,18 @@ proptest! {
         repo.maw_ok(&["ws", "create", "feature"]);
         make_local_commits(&repo, "feature", local_commits, "c");
 
-        let head_before = repo.workspace_head("feature");
-
         for i in 0..epoch_advances {
             advance_epoch(&repo, "c", i);
         }
 
-        // maw exec should trigger internal auto-sync. It must not clobber HEAD.
-        let _ = repo.maw_raw(&["exec", "feature", "--", "git", "status"]);
+        // maw exec should trigger internal auto-sync. It replays every commit
+        // (bn-1gy5s).
+        repo.maw_ok(&["exec", "feature", "--", "git", "status"]);
 
-        let head_after = repo.workspace_head("feature");
         prop_assert_eq!(
-            head_before,
-            head_after,
-            "auto-sync via exec must not change HEAD when workspace has local commits"
+            commits_ahead(&repo, "feature", &repo.current_epoch()),
+            local_commits,
+            "auto-sync via exec must keep all commits of the workspace"
         );
 
         for i in 0..local_commits {

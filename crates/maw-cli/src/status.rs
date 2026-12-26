@@ -15,6 +15,7 @@ use crate::doctor;
 use crate::format::OutputFormat;
 use crate::push::{SyncStatus, main_sync_status_inner};
 use crate::workspace::lifecycle::{LifecycleSignals, LifecycleState};
+use crate::workspace::sync::preview::{Standing, standing_for_display};
 use crate::workspace::{self, MawConfig, get_backend};
 use maw_core::backend::WorkspaceBackend;
 use maw_core::model::layout::LayoutFlavor;
@@ -752,7 +753,7 @@ fn collect_status() -> Result<StatusSummary> {
     // info we already collected. Each entry carries its own
     // `fix_command` — the load-bearing piece of the bn-221b fix.
     let stale_workspaces = collect_stale_workspaces(&root, &backend_workspaces, default_ws_name);
-    let integrate_ready = collect_integrate_ready(&backend_workspaces, default_ws_name);
+    let integrate_ready = collect_integrate_ready(&root, &backend_workspaces, default_ws_name);
 
     // Get active changes from metadata store
     let changes = ChangesStore::open(&root)
@@ -797,8 +798,8 @@ fn collect_status() -> Result<StatusSummary> {
             .iter()
             .find(|ws| ws.id.as_str() == name)
             .map(|ws| {
-                let signals = collect_lifecycle_signals(&root, ws);
-                LifecycleState::classify(signals)
+                let standing = standing_for_display(&root, name, &ws.path);
+                LifecycleState::classify(collect_lifecycle_signals(&root, ws, &standing))
             })
     });
 
@@ -856,26 +857,29 @@ fn collect_stale_workspaces(
 }
 
 /// bn-221b: collect workspaces with committed work that can be merged
-/// into the integration target right now. Stale workspaces are
-/// excluded — they appear in `stale_workspaces` with a sync fix
-/// instead.
+/// into the integration target right now. Those that are behind count too
+/// (the merge brings them up to date, bn-1gy5s), unless they conflict.
 fn collect_integrate_ready(
+    root: &Path,
     backend_workspaces: &[maw_core::model::types::WorkspaceInfo],
     default_ws_name: &str,
 ) -> Vec<IntegrateReady> {
     backend_workspaces
         .iter()
         .filter(|ws| ws.id.as_str() != default_ws_name)
-        .filter(|ws| ws.commits_ahead > 0)
-        .filter(|ws| !ws.state.is_stale())
-        .map(|ws| {
+        .filter_map(|ws| {
+            let standing = standing_for_display(root, ws.id.as_str(), &ws.path);
+            let commits_ahead = standing.to_merge(ws);
+            if commits_ahead == 0 || standing.conflict.is_some() {
+                return None;
+            }
             let name = ws.id.as_str().to_string();
             let fix_command = format!("maw ws merge {name} --into {default_ws_name} --check");
-            IntegrateReady {
+            Some(IntegrateReady {
                 name,
-                commits_ahead: ws.commits_ahead,
+                commits_ahead,
                 fix_command,
-            }
+            })
         })
         .collect()
 }
@@ -888,13 +892,14 @@ fn build_workspace_status_item(
 ) -> WorkspaceStatusItem {
     let name = ws.id.as_str().to_string();
     let meta = workspace::metadata::read(root, ws.id.as_str()).unwrap_or_default();
-    let signals = collect_lifecycle_signals(root, ws);
+    let standing = standing_for_display(root, &name, &ws.path);
+    let signals = collect_lifecycle_signals(root, ws, &standing);
     let state = LifecycleState::classify(signals);
     let behind = match ws.state {
         WorkspaceState::Stale { behind_epochs } => Some(behind_epochs),
         _ => None,
     };
-    let fix_command = state.fix_command(&name, meta.mode.is_persistent());
+    let fix_command = standing.fix_command(state, &name, meta.mode.is_persistent());
     let epoch = if ws.epoch.as_str().len() >= 12 {
         Some(ws.epoch.as_str()[..12].to_string())
     } else {
@@ -906,7 +911,7 @@ fn build_workspace_status_item(
         lifecycle_state: Some(state),
         epoch,
         behind_epochs: behind,
-        commits_ahead: Some(ws.commits_ahead),
+        commits_ahead: Some(standing.to_merge(ws)),
         fix_command,
     }
 }
@@ -919,18 +924,9 @@ fn build_workspace_status_item(
 fn collect_lifecycle_signals(
     root: &Path,
     ws: &maw_core::model::types::WorkspaceInfo,
+    standing: &Standing,
 ) -> LifecycleSignals {
     let missing = !ws.path.exists();
-    // bn-16x2: derive conflicted-ness from the recorded rebase-conflict
-    // sidecar (matching `maw ws merge --check`), not a tracked-content
-    // marker scan that false-positives on legit `<<<<<<<` literals.
-    // bn-8zqz: the sidecar is verified against reality; stale metadata
-    // (manual resolution committed) is auto-cleared.
-    let rebase_conflicts = if missing {
-        0
-    } else {
-        workspace::conflict_state::effective_recorded_conflict_count(root, ws.id.as_str(), &ws.path)
-    };
     let has_uncommitted = if missing {
         false
     } else {
@@ -948,9 +944,13 @@ fn collect_lifecycle_signals(
         workspace::destroy_preview::workspace_has_pinned_snapshot(root, ws.id.as_str());
     LifecycleSignals {
         missing,
-        rebase_conflicts,
+        // bn-16x2: conflicted-ness comes from the recorded conflicts, verified
+        // against reality (bn-8zqz), or from a replay if the workspace is
+        // behind (bn-1gy5s). It matches `maw ws merge --check`; a scan of
+        // tracked files would take legit `<<<<<<<` literals for a conflict.
+        rebase_conflicts: standing.conflict_count(),
         is_stale: ws.state.is_stale(),
-        commits_ahead: ws.commits_ahead,
+        commits_ahead: standing.to_merge(ws),
         has_uncommitted,
         was_integrated: false,
         has_pinned_snapshot,

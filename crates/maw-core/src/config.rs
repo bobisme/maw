@@ -149,14 +149,13 @@ pub struct MergeConfig {
     #[serde(default = "default_auto_absorb_ff")]
     pub auto_absorb_ff: bool,
 
-    /// When `true` (default), after `maw ws merge` advances the epoch the
-    /// merge automatically rebases non-target sibling workspaces onto the
-    /// new epoch. As of bn-103k, clean siblings also get a worktree sync
-    /// (so `git status` stays clean post-merge); dirty siblings get
-    /// refs-only treatment.
+    /// When `true` (default), after `maw ws merge` advances the epoch, the
+    /// commits of every other workspace are replayed onto it without changing
+    /// the workspace, to report which conflict with main now (bn-1gy5s; a
+    /// merge used to rebase them, hence the name).
     ///
-    /// Set to `false` (or pass `--no-auto-rebase`) to leave siblings stale;
-    /// users must then run `maw ws sync <ws>` per sibling to catch up.
+    /// Set to `false` (or pass `--no-auto-rebase`) to skip that; `maw exec` in
+    /// a workspace still finds its conflict.
     #[serde(default = "default_auto_rebase_siblings")]
     pub auto_rebase_siblings: bool,
 

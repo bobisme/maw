@@ -60,7 +60,7 @@ maw ws status
 maw ws merge alice bob --destroy
 ```
 
-**Key concept:** Each workspace is an isolated git worktree. You own your workspace - no other agent will modify it. This prevents conflicts during concurrent work.
+**Key concept:** Each workspace is an isolated git worktree. You own your workspace - no other agent will modify it, and neither will a merge of somebody else's workspace. This prevents conflicts during concurrent work.
 
 ---
 
@@ -130,18 +130,28 @@ maw exec <your-name> -- git commit -m "feat: description of changes"
 maw ws sync
 ```
 
-**Important**: When the epoch advances (another workspace is merged), your workspace becomes "stale". Run `maw ws sync` to update it to the latest epoch. For persistent workspaces, use `maw ws advance <name>` instead.
+**Important**: When the epoch advances (another workspace is merged), your workspace becomes "stale": it is behind main. That is normal, and nothing in it changes. It takes main's changes in one of three ways:
+
+- `maw ws sync <name>`, whenever you want them. For persistent workspaces, `maw ws advance <name>` also takes uncommitted changes along.
+- The next `maw exec <name> -- git ...`, if your commits replay cleanly and nothing is uncommitted. It names the files that changed: re-read them before editing.
+- Merging it. The merge replays its commits onto main first, and refuses with nothing changed if that conflicts or if there are uncommitted changes.
 
 ### Handling Conflicts
 
-Conflicts are detected during `maw ws merge`. If conflicts occur:
+If your commits conflict with main, the merge that caused it says so, and every `maw exec <name> -- ...` prints one line until the conflict is resolved:
+
+```
+CONFLICT: 1 file(s) conflict with main since 2 merges ago: src/lib.rs. See: maw ws conflicts <name>. Resolve: maw ws sync <name>
+```
 
 ```bash
-# Check for conflicts before merging
+# See what conflicts, without changing anything
+maw ws conflicts <name>
 maw ws merge <name> --check
 
-# If conflicts exist, resolve them in the workspace then retry
-maw ws conflicts <name>
+# Write the conflict markers into the files, then resolve them
+maw ws sync <name>
+maw ws resolve <name> --list
 ```
 
 ---
@@ -282,11 +292,13 @@ Maw follows the **jj-style conflict model**: operations succeed even when they p
 
 Concretely:
 
-- **`maw ws sync`** replays workspace commits onto the new epoch by default (opt out with `--no-rebase`, which refuses instead of replaying). When a cherry-pick conflicts, the rebase does *not* abort — it labels the conflict markers with meaningful side names (`<<<<<<< epoch (current)` / `>>>>>>> <ws-name> (workspace changes)`), commits the marker-laden file, records structured conflict metadata in `.manifold/artifacts/ws/<name>/rebase-conflicts.json`, and continues to the next commit. The workspace ends in a "conflicted but synced" state, visible in `maw ws status` and `maw ws list`.
+- **A merge never writes to a workspace that is not part of it** (bn-1gy5s). maw replays the other workspaces' commits onto the new epoch in the object store only (`sync/preview.rs`), records what conflicts in `artifacts/ws/<name>/replay.json` (a cache: valid only for the HEAD, base and epoch it names), and reports it until it is resolved. The replay always starts from the workspace's own commits, so conflicts do not nest, and one that main took back is gone. The same holds for direct commits that a merge absorbs.
+
+- **`maw ws sync`** replays workspace commits onto the new epoch by default (opt out with `--no-rebase`, which refuses instead of replaying). It does not replay a workspace whose conflict markers are still open. When a cherry-pick conflicts, the rebase does *not* abort — it labels the conflict markers with meaningful side names (`<<<<<<< epoch (current)` / `>>>>>>> <ws-name> (workspace changes)`), commits the marker-laden file, records structured conflict metadata in `.manifold/artifacts/ws/<name>/rebase-conflicts.json`, and continues to the next commit. The workspace ends in a "conflicted but synced" state, visible in `maw ws status` and `maw ws list`.
 
 - **`maw ws merge`** similarly allows you to merge workspaces even when the merge engine reports logical conflicts — the conflicts surface as structured output (`has_conflicts: true`, per-conflict records with terseid IDs).
 
-- **The only hard gate**: `maw ws merge` refuses to merge a *source* workspace whose HEAD still contains unresolved textual conflict markers from a prior rebase (see `find_conflicted_files` in `resolve.rs`, used by `merge.rs`). This prevents marker bytes from leaking into `default`. Pass `--force` to bypass when the detected markers are legitimate content (test fixtures, documentation).
+- **The only hard gate**: `maw ws merge` refuses to merge a *source* workspace that conflicts with main, or that has unresolved conflict markers from a prior rebase (see `judge_sources` in `merge.rs`). This prevents marker bytes from leaking into `default`. `--force` does not bypass it; it only helps when text that maw did not write looks like markers (test fixtures, documentation). All sources are judged before the first one is moved, so a refused merge changes nothing.
 
 - **Resolution**: `maw ws resolve <name> --list` shows conflicts; `--keep epoch` / `--keep <ws-name>` / `--keep both` materialize a resolution. After resolving, commit and run `maw ws sync` to clear the conflict metadata.
 

@@ -11,7 +11,7 @@
 //! 3. Get the current epoch from `refs/manifold/epoch/current`.
 //! 4. If already up-to-date, exit early.
 //! 5. Detect committed-ahead work: count commits in `base_epoch..HEAD`.
-//!    - If N > 0: route through `rebase_workspace_run` (the guarded sync replay
+//!    - If N > 0: route through `rebase_workspace` (the guarded sync replay
 //!      path, which refuses a dirty workspace and names the files). This is
 //!      the same path `maw ws sync` uses and is guarded by the bn-20sa
 //!      never-abandon guard + oplog.
@@ -36,7 +36,7 @@ use maw_core::refs as manifold_refs;
 
 use super::advance_conflicts::{self, AdvanceConflictEntry, AdvanceConflictRecord};
 use super::sync::rebase::{
-    RebaseConflict, RebaseConflicts, rebase_workspace_for_advance, write_rebase_conflicts,
+    RebaseConflict, RebaseConflicts, rebase_workspace, write_rebase_conflicts,
 };
 use super::working_copy::{
     SnapshotRef, SnapshotReplayResult, WorkingCopyConflict, checkout_in_place,
@@ -89,7 +89,7 @@ pub struct AdvanceResult {
 ///
 /// bn-8flz: the orphan bug was that committed-ahead commits were silently
 /// overwritten by `checkout_to(new_epoch)`. Fixed by detecting committed work
-/// and routing through `rebase_workspace_run` (the guarded sync path).
+/// and routing through `rebase_workspace` (the guarded sync path).
 #[allow(clippy::too_many_lines)]
 pub fn advance(name: &str, format: OutputFormat) -> Result<()> {
     if name == DEFAULT_WORKSPACE {
@@ -217,7 +217,7 @@ pub fn advance(name: &str, format: OutputFormat) -> Result<()> {
     // bn-8flz: detect committed-ahead work BEFORE any HEAD movement.
     //
     // If the workspace has commits beyond its base epoch, route through
-    // `rebase_workspace_run` — the same guarded path used by `maw ws sync`.
+    // `rebase_workspace` — the same guarded path used by `maw ws sync`.
     // This path: (a) replays committed commits onto new_epoch, (b) refuses if
     // there are uncommitted changes on top, (c) writes
     // oplog + epoch ref, (d) applies the bn-20sa never-abandon guard.
@@ -230,11 +230,11 @@ pub fn advance(name: &str, format: OutputFormat) -> Result<()> {
         super::sync::checks::committed_ahead_of_epoch(&ws_path, &base_epoch_typed)
             .unwrap_or(u32::MAX); // treat "can't determine" as "has work" → rebase path
 
+    super::sync::refuse_cross_target(&root, name, &old_epoch, &new_epoch)?;
+
     // A conflict without markers, or an advance that did not finish, must be
     // settled first on this path too (bn-ss681): committing the file is not a
-    // decision, and once replayed it looks like ordinary work. Committed
-    // conflict markers do not stop a rebase: they are carried along, and
-    // reported below.
+    // decision, and once replayed it looks like ordinary work.
     if committed_ahead > 0
         && let Some(record) = advance_conflicts::read(&ws_path)
             .map_err(|e| anyhow::anyhow!("Cannot read the conflict state of '{name}': {e:#}"))?
@@ -246,8 +246,22 @@ pub fn advance(name: &str, format: OutputFormat) -> Result<()> {
         );
     }
 
+    // A conflict from an earlier operation must be settled first: a replay on
+    // top would nest markers, and would replace the snapshot and the record
+    // that the unresolved files depend on.
+    let state = super::conflict_state::effective_conflict_state(&root, name, &ws_path)
+        .map_err(|e| anyhow::anyhow!("Cannot read the conflict state of '{name}': {e:#}"))?;
+    if state.is_conflicted() {
+        bail!(
+            "Workspace '{name}' has {} unresolved conflict(s); nothing was changed.\n  \
+             Resolve them first: maw ws resolve {name} --list\n  \
+             Then retry: maw ws advance {name}",
+            state.conflict_count()
+        );
+    }
+
     if committed_ahead > 0 {
-        // Committed-ahead path: route through rebase_workspace_run.
+        // Committed-ahead path: route through rebase_workspace.
         // This replays committed commits ONTO new_epoch using the structured
         // merge engine. It refuses a dirty workspace before changing anything.
         if !matches!(format, OutputFormat::Json) {
@@ -257,7 +271,7 @@ pub fn advance(name: &str, format: OutputFormat) -> Result<()> {
         }
 
         let kept_before = super::kept::current(&ws_path)?;
-        let outcome = rebase_workspace_for_advance(
+        let outcome = rebase_workspace(
             &root,
             name,
             &old_epoch,
@@ -265,6 +279,7 @@ pub fn advance(name: &str, format: OutputFormat) -> Result<()> {
             &ws_path,
             committed_ahead,
             !matches!(format, OutputFormat::Json),
+            "advance",
         )
         // One message, not a context chain: the cause names the dirty files
         // and how to fix them, and only the outermost context is printed.
@@ -272,7 +287,7 @@ pub fn advance(name: &str, format: OutputFormat) -> Result<()> {
             anyhow::anyhow!("Failed to rebase workspace '{name}' onto new epoch: {e:#}")
         })?;
 
-        // Epoch ref is updated by rebase_workspace_run. The rebase records its
+        // Epoch ref is updated by rebase_workspace. The rebase records its
         // conflicts and carries on; report them (bn-1c98f).
         let report = super::invariant_audit::finish(&root, &invariant_pre, &[name], "ws advance")?;
         let mut conflicts = unresolved_conflicts(&root, name, &ws_path)?;
@@ -334,19 +349,6 @@ pub fn advance(name: &str, format: OutputFormat) -> Result<()> {
     // This is safe: with 0 committed-ahead, moving HEAD to new_epoch cannot
     // orphan anything.
 
-    // A conflict from an earlier operation must be settled first: a replay on
-    // top would nest markers, and would replace the snapshot and the record
-    // that the unresolved files depend on.
-    let state = super::conflict_state::effective_conflict_state(&root, name, &ws_path)
-        .map_err(|e| anyhow::anyhow!("Cannot read the conflict state of '{name}': {e:#}"))?;
-    if state.is_conflicted() {
-        bail!(
-            "Workspace '{name}' has {} unresolved conflict(s); nothing was changed.\n  \
-             Resolve them first: maw ws resolve {name} --list\n  \
-             Then retry: maw ws advance {name}",
-            state.conflict_count()
-        );
-    }
     super::resolve_structured::clear_conflict_sidecars(&root, name)?;
 
     // Step 1: Snapshot uncommitted changes (stash create + pinned ref), and

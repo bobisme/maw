@@ -25,7 +25,7 @@ It gives each agent an isolated workspace, tracks agent lifecycle in Manifold me
 Git worktrees are a strong primitive; `maw` adds the missing orchestration layer:
 
 - **Workspace lifecycle**: create/list/status/merge/destroy/restore/undo with consistent semantics.
-- **Staleness and sync model**: clear stale detection and workspace sync behavior tuned for multi-agent runs.
+- **Staleness and sync model**: a merge never touches the workspaces that are not part of it. Each takes main's changes when its agent wants them, and is told on every command if it conflicts with main.
 - **Structured merge diagnostics**: conflict reporting and machine-readable merge/status output.
 - **Policy and guardrails**: safer defaults around merge/destroy/push/release workflows.
 - **Automation hooks**: `maw exec`, AGENTS scaffolding, and workflow commands designed for agent toolchains.
@@ -56,7 +56,7 @@ The practical effect: merge cost and conflict analysis scale with touched paths/
 The merge algebra and protocol aren't just specified -- they're machine-checked:
 
 - **Kani bounded proofs** (`src/merge/kani_proofs.rs`): 13 harnesses verify `classify_shared_path` correctness -- every pair of file operations produces the right merge action. An additional 11 harnesses verify `resolve_entries` algebra properties (commutativity, associativity, idempotence) behind the `kani-slow` feature gate.
-- **Stateright model checking** (`crates/maw-assurance/tests/formal_model.rs`): a content-tracking model of the multi-process protocol — `ws merge` (FF-absorb, PREPARE → BUILD → VALIDATE → COMMIT → CLEANUP, sibling auto-rebase), `ws sync`, `ws destroy`, auto-sync, `doctor --repair`, concurrent agent edits/commits, crashes and the epoch/workspace locks — is explored exhaustively for no-lost-work, no-silent-revert, workspace coherence, commit atomicity, journal coherence, epoch monotonicity and deadlock freedom. Every property has a mutation test proving it catches its bug class (`just formal-fast`; deep configs via `just formal-check`).
+- **Stateright model checking** (`crates/maw-assurance/tests/formal_model.rs`): a content-tracking model of the multi-process protocol — `ws merge` (FF-absorb, update of the sources, PREPARE → BUILD → VALIDATE → COMMIT → CLEANUP), `ws sync`, `ws destroy`, auto-sync, `doctor --repair`, concurrent agent edits/commits, crashes and the epoch/workspace locks — is explored exhaustively for no-lost-work, no-silent-revert, workspace coherence, other workspaces left alone, commit atomicity, journal coherence, epoch monotonicity and deadlock freedom. Every property has a mutation test proving it catches its bug class (`just formal-fast`; deep configs via `just formal-check`).
 - **Deterministic simulation testing**: seeded DST harness replays multi-agent merge traces with invariant oracles checking guarantees G1-G6 (epoch monotonicity, rewrite no-loss, no phantom files, destructive gate, merge atomicity, recovery completeness) on every step.
 
 ### Running deterministic simulation
@@ -133,7 +133,7 @@ maw push
 3. Agents edit files only inside their workspace paths.
 4. Agents run tools via `maw exec <name> -- <cmd>`.
 5. Lead monitors progress with `maw ws status` / `maw status`.
-6. Lead merges completed workspaces with `maw ws merge ... --destroy`.
+6. Lead merges completed workspaces with `maw ws merge ... --destroy`. The other workspaces stay as they are; the output names those that conflict with main now.
 7. Lead pushes with `maw push` (or `maw push --advance` when needed).
 8. Lead tags release with `maw release vX.Y.Z`.
 

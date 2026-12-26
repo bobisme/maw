@@ -4,7 +4,7 @@
 //! workspace with an advisory OS file lock (see
 //! `crates/maw-cli/src/workspace/sync/lock.rs`: `WorkspaceRebaseLock::try_acquire`,
 //! fs4 `try_lock_exclusive`, lockfile `<root>/.manifold/locks/rebase/<ws>.lock`).
-//! On contention `rebase_workspace_run` bails with
+//! On contention `lock_workspace` bails with
 //! "Another rebase is in progress for workspace '<ws>'".
 //!
 //! Neither the bn-2byw production-code DST tier nor the SG1 in-proc soak is
@@ -20,7 +20,7 @@
 //! window. Instead we *widen the lock-hold window* with a failpoint:
 //!
 //!  - Process 1 runs with `MAW_FP="FP_REBASE_BEFORE_SETHEAD=sleep:<HOLD_MS>"`.
-//!    `FP_REBASE_BEFORE_SETHEAD` fires inside `rebase_workspace_run` AFTER the
+//!    `FP_REBASE_BEFORE_SETHEAD` fires inside `move_to_replay` AFTER the
 //!    rebase lock is acquired (and after the worktree/walk work) but BEFORE
 //!    `set_head`, so process 1 holds the flock for ~`HOLD_MS` ms.
 //!  - We give process 1 a head start, then launch process 2 with no failpoint.

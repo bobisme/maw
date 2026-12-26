@@ -19,7 +19,7 @@
 //! `P_TARGET_CHECKED_OUT`) checks:
 //!
 //! * CAS landed → converge FORWARD: finish CLEANUP exactly as the merge
-//!   would have (merge op records, sibling auto-rebase, target checkout,
+//!   would have (merge op records, records for the other workspaces, target checkout,
 //!   `--destroy`), then clear the journal. Refs are never re-applied or
 //!   rolled back. The target checkout replays dirty target edits exactly as
 //!   the live merge does (the replay depends only on the anchor, the merged
@@ -377,25 +377,25 @@ fn finalize(
         }
     }
 
-    // Sibling auto-rebase (idempotent: siblings already on the merged
-    // commit report up to date; sources are skipped as in-progress).
+    // How the other workspaces stand against the merged commit (idempotent:
+    // it writes to none of them; sources are skipped as in-progress).
     let backend = get_backend()?;
     if obs.updates_epoch {
         // bn-15ebo: recovery must not refuse on an invalid config, but it
-        // must not silently apply default policy either. Skip the sibling
-        // rebase (a later `maw ws sync` catches siblings up) and say so.
-        let auto_rebase = match crate::workspace::load_manifold_config(root) {
+        // must not silently apply default policy either. Skip this (`maw exec`
+        // finds a conflict by itself) and say so.
+        let preview = match crate::workspace::load_manifold_config(root) {
             Ok(cfg) => cfg.merge.auto_rebase_siblings,
             Err(e) => {
                 eprintln!(
-                    "  WARNING: invalid maw config ({e:#}); skipping sibling auto-rebase. \
-                     Fix the config, then run: maw ws sync --all"
+                    "  WARNING: invalid maw config ({e:#}); not checking which other workspaces \
+                     conflict with main now. Fix the config, then run: maw ws status"
                 );
                 false
             }
         };
-        if auto_rebase {
-            let reports = crate::workspace::sync::auto_rebase::auto_rebase_siblings(
+        if preview {
+            let reports = crate::workspace::sync::preview::preview_siblings(
                 root,
                 &backend,
                 &target_ws,
@@ -405,11 +405,11 @@ fn finalize(
             for report in reports.iter().filter(|r| {
                 !matches!(
                     r.result,
-                    crate::workspace::sync::auto_rebase::SiblingResult::SkippedInProgress
+                    crate::workspace::sync::preview::SiblingResult::SkippedInProgress
                 )
             }) {
                 notes.push(format!(
-                    "sibling {} — {}",
+                    "{} — {}",
                     report.name,
                     report.result.describe(&report.name)
                 ));

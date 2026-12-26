@@ -33,7 +33,7 @@ fn parse_json(stdout: &str) -> serde_json::Value {
 }
 
 // ---------------------------------------------------------------------------
-// (a) Full-shape merge JSON: replayed + skipped_dirty + conflicted siblings.
+// (a) Full-shape merge JSON: behind + dirty + conflicted siblings.
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -51,7 +51,7 @@ fn merge_json_carries_full_per_sibling_and_top_level_shape() {
         "merger: edit",
     );
 
-    // Sibling: committed-ahead, non-overlapping → replayed clean.
+    // Sibling: committed-ahead, non-overlapping → behind, replays cleanly.
     repo.maw_ok(&["ws", "create", "sib-clean"]);
     make_commit(&repo, "sib-clean", "clean.txt", "clean\n", "sib-clean: add");
 
@@ -65,7 +65,8 @@ fn merge_json_carries_full_per_sibling_and_top_level_shape() {
         "sib-conflict: edit",
     );
 
-    // Sibling: dirty (uncommitted) → skipped_dirty.
+    // Sibling: dirty (uncommitted) → behind too; its files do not matter to a
+    // merge that does not write to it (bn-1gy5s).
     repo.maw_ok(&["ws", "create", "sib-dirty"]);
     repo.add_file("sib-dirty", "dirty.txt", "uncommitted\n");
 
@@ -117,7 +118,7 @@ fn merge_json_carries_full_per_sibling_and_top_level_shape() {
     };
 
     let clean = by_name("sib-clean");
-    assert_eq!(clean["action"], "replayed");
+    assert_eq!(clean["action"], "behind");
     assert_eq!(clean["conflicted"], false);
     assert!(clean["replayed_commits"].as_u64().unwrap() >= 1);
 
@@ -136,8 +137,13 @@ fn merge_json_carries_full_per_sibling_and_top_level_shape() {
     assert_eq!(conflict["overlap_hint"]["count"].as_u64().unwrap(), 1);
 
     let dirty = by_name("sib-dirty");
-    assert_eq!(dirty["action"], "skipped_dirty");
+    assert_eq!(dirty["action"], "behind");
     assert_eq!(dirty["conflicted"], false);
+    assert_eq!(dirty["replayed_commits"], 0);
+    assert_eq!(
+        repo.read_file("sib-dirty", "dirty.txt").as_deref(),
+        Some("uncommitted\n")
+    );
 
     // warnings[] must surface the conflicted-sibling NOTE the text path prints.
     let warnings = v["warnings"]
@@ -152,6 +158,29 @@ fn merge_json_carries_full_per_sibling_and_top_level_shape() {
 
     // sibling_conflicts (pre-existing bn-mq6j field) still present + correct.
     assert_eq!(v["sibling_conflicts"][0], "sib-conflict");
+}
+
+/// A merge refused because its source conflicts with main says so in JSON too
+/// (bn-1gy5s).
+#[test]
+fn merge_json_of_a_source_that_conflicts_with_main() {
+    let repo = TestRepo::new();
+    repo.seed_files(&[("shared.txt", "base\n")]);
+    for ws in ["one", "two"] {
+        repo.maw_ok(&["ws", "create", ws]);
+        make_commit(&repo, ws, "shared.txt", &format!("{ws}\n"), "edit");
+    }
+    repo.maw_ok(&["ws", "merge", "one", "--message", "one"]);
+
+    let args = ["ws", "merge", "two", "--message", "two", "--format", "json"];
+    let out = repo.maw_raw(&args);
+    assert!(!out.status.success());
+    let v = parse_json(&String::from_utf8_lossy(&out.stdout));
+    assert_eq!(v["status"], "conflict", "{v}");
+    assert_eq!(v["conflict_count"], 1, "{v}");
+    assert_eq!(v["conflicts"][0]["type"], "with_main", "{v}");
+    assert_eq!(v["conflicts"][0]["path"], "shared.txt", "{v}");
+    assert_eq!(v["to_fix"], "maw ws sync two", "{v}");
 }
 
 // ---------------------------------------------------------------------------

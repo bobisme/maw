@@ -4,18 +4,19 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
-use maw_core::merge::ff_plan::{
-    AbsorbVerdict, SiblingDecision, SiblingHead, SiblingProbe, absorb_verdict, classify_sibling,
-};
 use maw_git::GitRepo as _;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
+use super::sync::preview::{SiblingReport, SiblingResult};
+use super::sync::rebase::Replay;
 use super::working_copy::DiskSide;
 use crate::changes::store::ChangesStore;
 use crate::format::OutputFormat;
-use maw::merge::build_phase::{BuildPhaseOutput, RewindWarning, run_build_phase};
-use maw::merge::collect::collect_snapshots;
+use maw::merge::build_phase::{
+    BuildPhaseOutput, RewindWarning, run_build_phase, run_build_phase_replayed,
+};
+use maw::merge::collect::{ReplayedSources, collect_snapshots, collect_snapshots_replayed};
 use maw::merge::commit::{
     CommitRecovery, CommitResult, recover_partial_commit_with_branch_base,
     run_commit_phase_with_branch_base,
@@ -117,6 +118,8 @@ pub struct ConflictJson {
     pub id: Option<String>,
 
     /// Conflict type tag: "content", "`add_add`", "`modify_delete`", or "`missing_base`".
+    /// "`with_main`": a source conflicts with main (bn-1gy5s); then `sides` and
+    /// `atoms` are empty, see `maw ws conflicts <workspace> --format json`.
     #[serde(rename = "type")]
     pub conflict_type: String,
 
@@ -125,7 +128,8 @@ pub struct ConflictJson {
 
     /// Conflict reason variant name (`snake_case`).
     ///
-    /// One of: "content", "`add_add`", "`modify_delete`", "`missing_base`", "`missing_content`".
+    /// One of: "content", "`add_add`", "`modify_delete`", "`missing_base`", "`missing_content`",
+    /// "`with_main`".
     pub reason: String,
 
     /// Human-readable description of why this conflict occurred.
@@ -197,9 +201,9 @@ pub struct MergeSuccessOutput {
     pub next: String,
     /// Structured guidance for agents (warnings, follow-up actions).
     pub advice: Vec<MergeAdvice>,
-    /// bn-mq6j: names of sibling workspaces that ended this merge's
-    /// auto-rebase pass in a conflicted state. Empty when auto-rebase was
-    /// disabled, found no siblings to rebase, or none of them conflicted.
+    /// bn-mq6j: names of the other workspaces that conflict with main after
+    /// this merge, whether it caused the conflict or an earlier one did. Empty
+    /// when none does, or with `--no-auto-rebase`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sibling_conflicts: Vec<String>,
     /// bn-2rnq: Prime-Invariant audit result — `{ siblings_checked, orphaned }`.
@@ -221,9 +225,10 @@ pub struct MergeSuccessOutput {
     /// `--destroy` was not passed or nothing was destroyed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub destroyed: Vec<String>,
-    /// bn-20fp: full per-sibling auto-rebase outcomes — the rich rows an
-    /// orchestrator loses when it greps the text output for `[OK]`. Empty when
-    /// auto-rebase was disabled or found no siblings.
+    /// bn-20fp: how each of the other workspaces stands against main now — the
+    /// rich rows an orchestrator loses when it greps the text output for
+    /// `[OK]`. The merge wrote to none of them (bn-1gy5s). Empty when there is
+    /// none, or with `--no-auto-rebase`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub siblings: Vec<SiblingMergeJson>,
     /// bn-20fp: every WARNING/NOTE the text path prints (dirty-trunk
@@ -270,31 +275,32 @@ impl From<&maw::merge::build_phase::DriverRewrite> for DriverRewriteJson {
     }
 }
 
-/// bn-20fp: one sibling's full auto-rebase outcome in `maw ws merge --format
-/// json`. Nests the bn-2cvx `overlap_hint`.
+/// bn-20fp: how one other workspace stands after a merge, in `maw ws merge
+/// --format json`. Nests the bn-2cvx `overlap_hint`.
 #[derive(Debug, Clone, Serialize)]
 pub struct SiblingMergeJson {
-    /// Sibling workspace name.
+    /// Workspace name.
     pub name: String,
-    /// Outcome tag. One of: `replayed`, `conflicted`, `up_to_date`,
-    /// `skipped_dirty`, `skipped_in_progress`, `skipped_in_use`,
-    /// `skipped_quarantine`, `failed`.
+    /// One of: `behind` (it takes main's changes cleanly with its next sync,
+    /// git command or merge), `conflicted`, `up_to_date`,
+    /// `skipped_in_progress`, `skipped_quarantine`, `failed`.
     pub action: &'static str,
-    /// Number of commits replayed onto the new epoch (0 for skips / up-to-date).
+    /// Number of its commits that were replayed onto the new epoch to find out
+    /// (0 for skips / up-to-date). The workspace itself was not moved.
     pub replayed_commits: usize,
-    /// `true` when the replay left conflict-as-data markers in the sibling.
+    /// `true` when the workspace conflicts with main.
     pub conflicted: bool,
-    /// Paths carrying unresolved conflict markers after the replay (best-effort;
-    /// empty unless `conflicted`). Field-name-consistent intent with sync's
-    /// `conflicted_paths` (see the module note on the naming divergence).
+    /// The conflicting paths (empty unless `conflicted`). Field-name-consistent
+    /// intent with sync's `conflicted_paths` (see the module note on the naming
+    /// divergence).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub conflict_files: Vec<String>,
-    /// bn-2cvx semantic-risk hint: `{count, sample_paths}` when the replay rode
-    /// over paths the sibling itself also touches. Absent when there is no
-    /// overlap or the sibling was not replayed.
+    /// bn-2cvx semantic-risk hint: `{count, sample_paths}` when main changed
+    /// paths the workspace itself also touches. Absent when there is no
+    /// overlap.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub overlap_hint: Option<super::sync::auto_rebase::OverlapHint>,
-    /// Short diagnostic for `failed` / refs-only outcomes.
+    pub overlap_hint: Option<super::sync::preview::OverlapHint>,
+    /// Short diagnostic for `failed`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
@@ -1250,7 +1256,44 @@ fn print_conflict_report_with_resolve(
     println!("  maw merge events --since-last-attempt      # event log tail");
     println!("  maw ws conflicts {ws_args_for_recall} --format json   # re-derive via engine");
     println!();
+    print_conflict_sides(conflicts_with_ids);
 
+    // Build the resolve command template
+    let ws_args = ws_names.join(" ");
+    let default_ws = ws_names.first().map_or("WORKSPACE", |s| s.as_str());
+    let resolve_args_owned: Vec<String> = if prebuilt_resolve_args.is_some() {
+        Vec::new()
+    } else {
+        conflicts_with_ids
+            .iter()
+            .map(|c| format!("--resolve {}={default_ws}", c.id))
+            .collect()
+    };
+    let resolve_args = prebuilt_resolve_args.unwrap_or(resolve_args_owned.as_slice());
+    println!("To resolve, re-run with --resolve:");
+    println!(
+        "  maw ws merge {} --into {} {} --message {}",
+        ws_args,
+        into,
+        resolve_args.join(" "),
+        conflict_retry_message(into)
+    );
+    println!();
+    let default_ws = ws_names.first().map_or("WORKSPACE", |s| s.as_str());
+    println!("Or resolve all at once:");
+    println!(
+        "  maw ws merge {ws_args} --into {into} --resolve-all={default_ws} --message {}",
+        conflict_retry_message(into)
+    );
+    println!();
+    println!("Options:  ID=WORKSPACE | ID=content:PATH");
+    println!();
+    println!("To inspect full content:  maw ws conflicts {ws_args} --format json");
+    println!("Or edit files in a workspace, commit, and re-merge.");
+}
+
+/// Print each conflict with its ID, sides and atoms.
+fn print_conflict_sides(conflicts_with_ids: &[ConflictWithId]) {
     for c in conflicts_with_ids {
         let reason = format!("{}", c.record.reason);
         let ws_list: Vec<String> = c
@@ -1298,39 +1341,6 @@ fn print_conflict_report_with_resolve(
         }
         println!();
     }
-
-    // Build the resolve command template
-    let ws_args = ws_names.join(" ");
-    let default_ws = ws_names.first().map_or("WORKSPACE", |s| s.as_str());
-    let resolve_args_owned: Vec<String> = if prebuilt_resolve_args.is_some() {
-        Vec::new()
-    } else {
-        conflicts_with_ids
-            .iter()
-            .map(|c| format!("--resolve {}={default_ws}", c.id))
-            .collect()
-    };
-    let resolve_args = prebuilt_resolve_args.unwrap_or(resolve_args_owned.as_slice());
-    println!("To resolve, re-run with --resolve:");
-    println!(
-        "  maw ws merge {} --into {} {} --message {}",
-        ws_args,
-        into,
-        resolve_args.join(" "),
-        conflict_retry_message(into)
-    );
-    println!();
-    let default_ws = ws_names.first().map_or("WORKSPACE", |s| s.as_str());
-    println!("Or resolve all at once:");
-    println!(
-        "  maw ws merge {ws_args} --into {into} --resolve-all={default_ws} --message {}",
-        conflict_retry_message(into)
-    );
-    println!();
-    println!("Options:  ID=WORKSPACE | ID=content:PATH");
-    println!();
-    println!("To inspect full content:  maw ws conflicts {ws_args} --format json");
-    println!("Or edit files in a workspace, commit, and re-merge.");
 }
 
 fn conflict_retry_message(into_target: &str) -> String {
@@ -1371,6 +1381,8 @@ pub struct CheckResult {
     pub ready: bool,
     /// Structured conflict records. One entry per conflicting path.
     pub conflicts: Vec<ConflictInfo>,
+    /// Always `false`, kept for consumers: a workspace that is behind is judged
+    /// as the merge brings it up to date, and is no reason to block (bn-1gy5s).
     pub stale: bool,
     pub workspace: CheckWorkspaceInfo,
     pub description: String,
@@ -1399,6 +1411,9 @@ pub struct CheckResult {
     /// `maw epoch sync` / `maw doctor --repair`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drift_classification: Option<String>,
+    /// One line for each source that is behind main, and by how much.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub behind: Vec<String>,
 }
 
 /// Workspace info included in check result.
@@ -1441,23 +1456,10 @@ fn trunk_commits_ahead_of_epoch(root: &Path, branch_tip: &maw_core::model::types
 }
 
 pub fn json_not_ready_result(workspaces: &[String], reason: impl Into<String>) -> CheckResult {
-    let reason = reason.into();
-    let stale = reason.contains(" is stale (behind current epoch)")
-        || reason.contains("Stale workspaces cannot be merged/planned");
     CheckResult {
         ready: false,
-        conflicts: if stale {
-            Vec::new()
-        } else {
-            vec![ConflictInfo {
-                path: String::new(),
-                reason,
-                sides: Vec::new(),
-                line_start: None,
-                line_end: None,
-            }]
-        },
-        stale,
+        conflicts: vec![refusal_info(reason.into())],
+        stale: false,
         workspace: CheckWorkspaceInfo {
             name: workspaces.first().cloned().unwrap_or_default(),
             change_id: String::new(),
@@ -1466,35 +1468,19 @@ pub fn json_not_ready_result(workspaces: &[String], reason: impl Into<String>) -
         trunk_ahead: 0,
         dirty_trunk_files: Vec::new(),
         drift_classification: None,
+        behind: Vec::new(),
     }
 }
 
-fn stale_merge_sources(workspaces: &[String]) -> Result<Vec<String>> {
-    let stale_all = super::check_stale_workspaces()?;
-    let stale_set: BTreeSet<String> = stale_all.into_iter().collect();
-    let stale = workspaces
-        .iter()
-        .filter(|ws| stale_set.contains((*ws).as_str()))
-        .cloned()
-        .collect::<Vec<_>>();
-    Ok(stale)
-}
-
-fn stale_merge_block_message(stale_sources: &[String]) -> String {
-    if stale_sources.len() == 1 {
-        let ws = &stale_sources[0];
-        return format!(
-            "Workspace '{ws}' is stale (behind current epoch).\n  \
-             To fix: maw ws sync {ws}\n  \
-             Persistent workspace alternative: maw ws advance {ws}"
-        );
+/// A refusal that is not about one path.
+const fn refusal_info(reason: String) -> ConflictInfo {
+    ConflictInfo {
+        path: String::new(),
+        reason,
+        sides: Vec::new(),
+        line_start: None,
+        line_end: None,
     }
-
-    let list = stale_sources.join(", ");
-    format!(
-        "Stale workspaces cannot be merged/planned: {list}.\n  \
-         To fix: run `maw ws sync <workspace>` for each stale workspace (or `maw ws advance <workspace>` for persistent workspaces), then retry."
-    )
 }
 
 /// The config the VALIDATE phase uses. Refuses commands from a file that can be
@@ -1546,7 +1532,6 @@ pub fn check_merge(
     // recall via `maw merge last-conflict` instead of re-running the check.
     if !result.ready
         && !result.conflicts.is_empty()
-        && !result.stale
         && let Ok(root) = repo_root()
     {
         let manifold_dir =
@@ -1614,13 +1599,6 @@ pub fn check_merge(
 }
 
 fn check_not_ready_reason(result: &CheckResult) -> String {
-    if result.stale {
-        let ws = &result.workspace.name;
-        return format!(
-            "workspace '{ws}' is stale; run `maw ws sync {ws}` (or `maw ws advance {ws}` if persistent) and retry"
-        );
-    }
-
     if let Some(conflict) = result.conflicts.first() {
         if conflict.path.is_empty() {
             return conflict.reason.clone();
@@ -1687,7 +1665,7 @@ fn check_merge_result_for_target(
 
     let root = repo_root()?;
     let maw_config = MawConfig::load(&root)?;
-    load_validation_config(&root)?;
+    let manifold_config = load_validation_config(&root)?;
     let default_ws = maw_config.default_workspace();
     let backend = get_backend()?;
     let branch_ref = format!("refs/heads/{target_branch}");
@@ -1741,10 +1719,6 @@ fn check_merge_result_for_target(
         )?;
     }
 
-    // Check staleness
-    let stale_sources = stale_merge_sources(workspaces)?;
-    let is_stale = !stale_sources.is_empty();
-
     let primary_ws = &workspaces[0];
     let ws_info = CheckWorkspaceInfo {
         name: primary_ws.clone(),
@@ -1766,7 +1740,7 @@ fn check_merge_result_for_target(
     // failure (or a check that doesn't touch the epoch) leaves this `None`,
     // and the text renderer falls back to the original neutral wording.
     let drift_classification = if target_updates_epoch {
-        super::epoch_drift::classify_drift(&root, target_branch, &backend)
+        super::epoch_drift::classify_drift(&root, target_branch)
             .ok()
             .flatten()
             .map(|report| report.kind.slug().replace('_', "-"))
@@ -1784,46 +1758,54 @@ fn check_merge_result_for_target(
         .map(|p| list_dirty_trunk_tracked_files(&p))
         .unwrap_or_default();
 
-    if is_stale {
-        return Ok(CheckResult {
-            ready: false,
-            conflicts: Vec::new(),
-            stale: true,
-            workspace: ws_info,
-            description: String::new(),
-            trunk_ahead,
-            dirty_trunk_files,
-            drift_classification,
-        });
-    }
+    let not_ready = CheckResult {
+        ready: false,
+        conflicts: Vec::new(),
+        stale: false,
+        workspace: ws_info,
+        description: String::new(),
+        trunk_ahead,
+        dirty_trunk_files,
+        drift_classification,
+        behind: Vec::new(),
+    };
 
-    // bn-qw4i: apply the same source-conflict precondition the real merge
-    // applies. Without this, `--check` would report "Ready to merge" for a
-    // workspace whose HEAD still carries unresolved structured conflicts,
-    // and the actual merge would then refuse. `--check` must be a faithful
-    // dry-run: same gates, same diagnostics. Mirror the `--force` bypass
-    // semantics exactly (sidecar gate bypassable; HEAD-tree tripwire is
-    // not).
-    if let Err(err) =
-        assert_sources_clean_for_merge(&root, workspaces, &workspace_dirs, force, target_workspace)
-    {
-        return Ok(CheckResult {
-            ready: false,
-            conflicts: vec![ConflictInfo {
-                path: String::new(),
-                reason: err.to_string(),
-                sides: Vec::new(),
-                line_start: None,
-                line_end: None,
-            }],
-            stale: false,
-            workspace: ws_info,
-            description: String::new(),
-            trunk_ahead,
-            dirty_trunk_files,
-            drift_classification,
-        });
-    }
+    // bn-qw4i: judge the sources as the real merge does. Without this,
+    // `--check` would report "Ready to merge" for a workspace whose HEAD
+    // still carries unresolved structured conflicts, and the actual merge
+    // would then refuse. `--check` must be a faithful dry-run: same gates,
+    // same diagnostics, same `--force` semantics. Nothing is moved.
+    let build_on = epoch_to_build_on(
+        &root,
+        &branch_before_oid,
+        target_updates_epoch,
+        manifold_config.merge.auto_absorb_ff,
+    )?;
+    let behind = match judge_sources(
+        &root,
+        &workspace_dirs,
+        &build_on,
+        false,
+        force,
+        target_workspace,
+    ) {
+        Ok(behind) => behind,
+        Err(err) => {
+            let conflicts = err.downcast_ref::<ConflictsWithMain>().map_or_else(
+                || vec![refusal_info(format!("{err:#}"))],
+                ConflictsWithMain::to_infos,
+            );
+            return Ok(CheckResult {
+                conflicts,
+                ..not_ready
+            });
+        }
+    };
+    let replayed = replayed_sources(&behind)?;
+    let not_ready = CheckResult {
+        behind: behind.iter().map(BehindSource::note).collect(),
+        ..not_ready
+    };
 
     // Try a BUILD phase to detect conflicts (don't COMMIT)
     let manifold_dir =
@@ -1848,28 +1830,21 @@ fn check_merge_result_for_target(
                 .tempdir_in(&manifold_dir)
                 .context("Failed to create temp dir for build check")?;
             let build_dir = temp_build_dir.path().to_path_buf();
-            let frozen = run_prepare_phase(&root, &build_dir, &sources, &workspace_dirs)
+            run_prepare_phase(&root, &build_dir, &sources, &workspace_dirs)
                 .context("prepare phase failed for build check")?;
 
-            let merge_base_epoch = if target_updates_epoch {
-                frozen.epoch
+            let merge_base_oid = if target_updates_epoch {
+                &build_on
             } else {
-                EpochId::new(branch_before_oid.as_str()).map_err(|e| {
-                    anyhow::anyhow!(
-                        "invalid target branch base OID '{}': {e}",
-                        branch_before_oid.as_str()
-                    )
-                })?
+                &branch_before_oid
             };
-            record_merge_target_context(
-                &build_dir,
-                target_branch,
-                (!target_updates_epoch).then_some(&merge_base_epoch),
-                None,
-            )
-            .context("failed to persist merge target context for check")?;
+            let merge_base_epoch = EpochId::new(merge_base_oid.as_str()).map_err(|e| {
+                anyhow::anyhow!("invalid merge base OID '{}': {e}", merge_base_oid.as_str())
+            })?;
+            record_merge_target_context(&build_dir, target_branch, Some(&merge_base_epoch), None)
+                .context("failed to persist merge target context for check")?;
 
-            let build_result = run_build_phase(&root, &build_dir, &backend);
+            let build_result = run_build_phase_replayed(&root, &build_dir, &backend, &replayed);
             drop(temp_build_dir);
 
             match build_result {
@@ -1900,60 +1875,25 @@ fn check_merge_result_for_target(
                                     .map(|_| ())
                                 });
                         if let Err(error) = policy_result {
-                            conflicts.push(ConflictInfo {
-                                path: String::new(),
-                                reason: format!("append-only check failed: {error}"),
-                                sides: Vec::new(),
-                                line_start: None,
-                                line_end: None,
-                            });
+                            conflicts
+                                .push(refusal_info(format!("append-only check failed: {error}")));
                         }
                     }
-                    let ready = conflicts.is_empty();
                     Ok(CheckResult {
-                        ready,
+                        ready: conflicts.is_empty(),
                         conflicts,
-                        stale: false,
-                        workspace: ws_info,
-                        description: String::new(),
-                        trunk_ahead,
-                        dirty_trunk_files,
-                        drift_classification,
+                        ..not_ready
                     })
                 }
                 Err(e) => Ok(CheckResult {
-                    ready: false,
-                    conflicts: vec![ConflictInfo {
-                        path: String::new(),
-                        reason: format!("build failed: {e}"),
-                        sides: Vec::new(),
-                        line_start: None,
-                        line_end: None,
-                    }],
-                    stale: false,
-                    workspace: ws_info,
-                    description: String::new(),
-                    trunk_ahead,
-                    dirty_trunk_files,
-                    drift_classification,
+                    conflicts: vec![refusal_info(format!("build failed: {e}"))],
+                    ..not_ready
                 }),
             }
         }
         Err(e) => Ok(CheckResult {
-            ready: false,
-            conflicts: vec![ConflictInfo {
-                path: String::new(),
-                reason: format!("prepare failed: {e}"),
-                sides: Vec::new(),
-                line_start: None,
-                line_end: None,
-            }],
-            stale: false,
-            workspace: ws_info,
-            description: String::new(),
-            trunk_ahead,
-            dirty_trunk_files,
-            drift_classification,
+            conflicts: vec![refusal_info(format!("prepare failed: {e}"))],
+            ..not_ready
         }),
     }
 }
@@ -1974,6 +1914,9 @@ fn output_check_result(result: &CheckResult, format: OutputFormat) -> Result<()>
                 println!("  Workspace: {}", result.workspace.name);
                 if !result.description.is_empty() {
                     println!("  Description: {}", result.description);
+                }
+                for note in &result.behind {
+                    println!("  NOTE: {note}");
                 }
                 if result.trunk_ahead > 0 {
                     // bn-1huu / bn-3eew: the epoch lags the branch tip by
@@ -1996,11 +1939,9 @@ fn output_check_result(result: &CheckResult, format: OutputFormat) -> Result<()>
                         }
                         Some("ff-blocked") => {
                             println!(
-                                "  WARNING: trunk is {n} commit{plural} ahead of the epoch, but an in-flight workspace touches the same paths — the epoch can't auto-advance safely."
+                                "  WARNING: trunk is {n} commit{plural} ahead of the epoch, but uncommitted changes in the target workspace are in the way — the merge cannot absorb them."
                             );
-                            println!(
-                                "  To reconcile: resolve or merge the blocking workspace(s) first, then retry. Or force it: maw epoch sync / maw doctor --repair"
-                            );
+                            println!("  To reconcile: commit or stash them, then retry.");
                         }
                         _ => {
                             // `diverged`, or classification unavailable
@@ -2016,14 +1957,6 @@ fn output_check_result(result: &CheckResult, format: OutputFormat) -> Result<()>
                         }
                     }
                 }
-            } else if result.stale {
-                println!(
-                    "[BLOCKED] Workspace is behind the current epoch — another merge advanced repository state since this workspace was created."
-                );
-                println!(
-                    "  Run `maw ws sync {}` to rebase onto the latest epoch, then retry the merge.",
-                    result.workspace.name
-                );
             } else if result.conflicts.is_empty() {
                 println!("[BLOCKED] Merge check failed");
             } else {
@@ -2100,11 +2033,6 @@ pub fn plan_merge(
         super::refuse_quarantine_operand(ws, "maw ws merge")?;
     }
 
-    let stale_sources = stale_merge_sources(workspaces)?;
-    if !stale_sources.is_empty() {
-        bail!("{}", stale_merge_block_message(&stale_sources));
-    }
-
     let root = repo_root()?;
     let maw_config = MawConfig::load(&root)?;
     let default_ws = maw_config.default_workspace();
@@ -2144,35 +2072,46 @@ pub fn plan_merge(
         )?;
     }
 
+    let build_on = epoch_to_build_on(
+        &root,
+        &branch_before_oid,
+        target_updates_epoch,
+        manifold_config.merge.auto_absorb_ff,
+    )?;
+    let behind = judge_sources(
+        &root,
+        &workspace_dirs,
+        &build_on,
+        false,
+        false,
+        target_workspace,
+    )?;
+    let replayed = replayed_sources(&behind)?;
+
     // PREPARE → COLLECT → PARTITION → BUILD
     let frozen = run_prepare_phase(&root, &manifold_dir, &sources, &workspace_dirs)
         .map_err(|e| anyhow::anyhow!("PREPARE failed: {e}"))?;
-    let patch_sets = collect_snapshots(&root, &backend, &sources)
+    let patch_sets = collect_snapshots_replayed(&root, &backend, &sources, &replayed)
         .map_err(|e| anyhow::anyhow!("COLLECT failed: {e}"))?;
     let partition = partition_by_path(&patch_sets);
     let (touched_paths, overlaps) = paths_from_partition(&partition);
 
-    let merge_base_epoch = if target_updates_epoch {
-        frozen.epoch.clone()
+    let merge_base_oid = if target_updates_epoch {
+        &build_on
     } else {
-        EpochId::new(branch_before_oid.as_str()).map_err(|e| {
-            anyhow::anyhow!(
-                "invalid target branch base OID '{}': {e}",
-                branch_before_oid.as_str()
-            )
-        })?
+        &branch_before_oid
     };
-    if let Err(e) = record_merge_target_context(
-        &manifold_dir,
-        target_branch,
-        (!target_updates_epoch).then_some(&merge_base_epoch),
-        None,
-    ) {
+    let merge_base_epoch = EpochId::new(merge_base_oid.as_str()).map_err(|e| {
+        anyhow::anyhow!("invalid merge base OID '{}': {e}", merge_base_oid.as_str())
+    })?;
+    if let Err(e) =
+        record_merge_target_context(&manifold_dir, target_branch, Some(&merge_base_epoch), None)
+    {
         let _ = cleanup_plan_merge_state(&manifold_dir);
         bail!("failed to persist merge target context for plan: {e}");
     }
 
-    let build_output = match run_build_phase(&root, &manifold_dir, &backend) {
+    let build_output = match run_build_phase_replayed(&root, &manifold_dir, &backend, &replayed) {
         Ok(out) => out,
         Err(e) => {
             let _ = cleanup_plan_merge_state(&manifold_dir);
@@ -2621,6 +2560,30 @@ pub fn show_conflicts(workspaces: &[String], format: OutputFormat) -> Result<()>
         super::kept::print_section(ws_path, ws_id.as_str(), format == OutputFormat::Json);
     }
 
+    // bn-1gy5s: workspaces that are behind are compared as a merge would bring
+    // them up to date. One that conflicts with main stays as it is, so that
+    // the engine reports that conflict with both sides.
+    let mut behind: Vec<BehindSource> = Vec::new();
+    let mut with_main: Vec<ConflictsWithMain> = Vec::new();
+    if let Some(epoch) = maw_core::refs::read_epoch_current(&root)? {
+        for (ws_id, ws_path) in &workspace_dirs {
+            let has_markers =
+                super::conflict_state::effective_conflict_state(&root, ws_id.as_str(), ws_path)
+                    .is_ok_and(|state| state.is_conflicted());
+            if has_markers {
+                continue; // reported below
+            }
+            match replay_if_behind(&root, ws_id, ws_path, &epoch, false) {
+                Ok(source) => behind.extend(source),
+                Err(e) => match e.downcast::<ConflictsWithMain>() {
+                    Ok(conflict) => with_main.push(conflict),
+                    Err(e) => eprintln!("WARNING: {e:#}"),
+                },
+            }
+        }
+    }
+    let replayed = replayed_sources(&behind)?;
+
     // PREPARE
     let prepare_result = run_prepare_phase(&root, &check_dir, &sources, &workspace_dirs);
     drop(temp_check_dir);
@@ -2653,7 +2616,7 @@ pub fn show_conflicts(workspaces: &[String], format: OutputFormat) -> Result<()>
                 .context("Failed to create temp dir for build phase")?;
             let build_dir = temp_build_dir.path().to_path_buf();
             let _ = run_prepare_phase(&root, &build_dir, &sources, &workspace_dirs);
-            let result = run_build_phase(&root, &build_dir, &backend);
+            let result = run_build_phase_replayed(&root, &build_dir, &backend, &replayed);
             drop(temp_build_dir);
             match result {
                 Ok(out) => out,
@@ -2721,6 +2684,16 @@ pub fn show_conflicts(workspaces: &[String], format: OutputFormat) -> Result<()>
         if !unresolved.is_empty() {
             workspaces_with_markers.push((ws_name.clone(), unresolved));
         }
+    }
+
+    if !with_main.is_empty() {
+        return report_conflicts_with_main(
+            workspaces,
+            &with_main,
+            &workspaces_with_markers,
+            &build_output,
+            format,
+        );
     }
 
     if !has_conflicts && workspaces_with_markers.is_empty() {
@@ -2866,6 +2839,70 @@ pub fn show_conflicts(workspaces: &[String], format: OutputFormat) -> Result<()>
     }
 
     Ok(())
+}
+
+/// `maw ws conflicts` for workspaces that conflict with main (bn-1gy5s): the
+/// paths, both sides, and the way out. That is a sync and not `--resolve`,
+/// which needs a merge that has begun.
+fn report_conflicts_with_main(
+    workspaces: &[String],
+    with_main: &[ConflictsWithMain],
+    with_markers: &[(String, Vec<PathBuf>)],
+    build_output: &BuildPhaseOutput,
+    format: OutputFormat,
+) -> Result<()> {
+    let conflicts = assign_conflict_ids(&build_output.conflicts);
+    let mut to_fix: Vec<String> = with_main.iter().map(ConflictsWithMain::to_fix).collect();
+    to_fix.extend(
+        with_markers
+            .iter()
+            .map(|(ws, _)| format!("maw ws resolve {ws} --list")),
+    );
+    let mut paths: BTreeSet<String> = with_main
+        .iter()
+        .flat_map(|c| c.conflict.paths.iter().cloned())
+        .collect();
+    paths.extend(
+        with_markers
+            .iter()
+            .flat_map(|(_, paths)| paths.iter().map(|p| p.display().to_string())),
+    );
+    let summary = with_main
+        .iter()
+        .map(|c| format!("{}: {}", c.ws, c.conflict.summary()))
+        .collect::<Vec<_>>()
+        .join("; ");
+    if format == OutputFormat::Json {
+        let out =
+            ConflictsOutput {
+                status: "conflict_state".to_string(),
+                workspaces: workspaces.to_vec(),
+                has_conflicts: true,
+                conflict_count: paths.len(),
+                conflicts: with_main
+                    .iter()
+                    .flat_map(ConflictsWithMain::entries)
+                    .chain(conflicts.iter().map(|c| {
+                        conflict_record_to_json_with_id(&c.record, Some(&c.id), &c.atom_ids)
+                    }))
+                    .collect(),
+                message: format!("Conflicts with main block a merge: {summary}"),
+                to_fix: Some(to_fix.join(" && ")),
+            };
+        println!("{}", serde_json::to_string_pretty(&out)?);
+    } else {
+        println!("Conflicts with main:");
+        for c in with_main {
+            println!("  {}: {}", c.ws, c.conflict.summary());
+        }
+        println!();
+        print_conflict_sides(&conflicts);
+        println!("Nothing was changed. To resolve:");
+        for command in &to_fix {
+            println!("  {command}");
+        }
+    }
+    bail!("conflicts with main: {summary}");
 }
 
 // ---------------------------------------------------------------------------
@@ -3092,16 +3129,15 @@ pub struct MergeOptions<'a> {
     pub resolve_all: Option<String>,
     /// Show verbose output (full recovery surface details on destroy).
     pub verbose: bool,
-    /// Bypass the conflict-marker worktree scan (bn-3h90, bn-2r57).
-    ///
-    /// Normally `maw ws merge` refuses to proceed if a source workspace
-    /// has conflict markers in its worktree (detected by
-    /// `find_conflicted_files`). `--force` lets the user override when
-    /// markers are false positives (e.g., a test fixture with `<<<<<<<`).
+    /// Merge although a recorded conflict still seems open, if the files have
+    /// no marker that maw wrote (bn-3h90, bn-2r57), e.g. a test fixture with
+    /// `<<<<<<<`. A real conflict is never bypassed (bn-1gy5s).
     pub force: bool,
-    /// Per-invocation override for `merge.auto_rebase_siblings` (bn-3vf5).
+    /// Per-invocation override for `merge.auto_rebase_siblings` (bn-3vf5):
+    /// whether to replay the other workspaces' commits after the merge, to
+    /// tell which conflict with main now. None of them is moved.
     ///
-    /// `Some(true)` forces auto-rebase on regardless of config.
+    /// `Some(true)` forces it on regardless of config.
     /// `Some(false)` forces it off (matches `--no-auto-rebase`).
     /// `None` defers to `MawConfig::merge.auto_rebase_siblings`.
     pub auto_rebase_siblings: Option<bool>,
@@ -3111,158 +3147,508 @@ pub struct MergeOptions<'a> {
 // bn-qw4i: shared merge precondition gate
 // ---------------------------------------------------------------------------
 
-/// Refuse to proceed if any source workspace is in an unresolved conflict
-/// state.
+/// Judge every merge source before anything moves, and return those that are
+/// behind `epoch`, the epoch the merge builds on (bn-1gy5s).
 ///
-/// Runs the same two gates the real merge applies, in the same order:
+/// Every merge replays only its own sources, so a workspace that is behind is
+/// normal. The merge brings it up to date first ([`update_sources`]), if its
+/// commits replay cleanly.
 ///
-/// 1. **Sidecar gate (bn-m6ad / bn-3pgl / bn-3oau)** — refuses when the
-///    structured `conflict-tree.json` (or legacy `rebase-conflicts.json`)
-///    sidecar has any entries. Bypassable by `force = true`.
-/// 2. **Tamper-resistance tripwire (bn-28d1)** — refuses when any source
-///    workspace's HEAD tree contains a tool-authored conflict placeholder
-///    blob. Not bypassable by `force` — committing such a blob into the
-///    target branch would corrupt it.
+/// The real merge, `--check` and `--plan` all call this, so that they agree on
+/// what "ready to merge" means (bn-qw4i). Only the real merge has `lock` the
+/// sources that are behind: nobody may rebase them between the judgement and
+/// the update.
 ///
-/// Both `merge::merge` (the real merge) and
-/// `merge::check_merge_result_for_target` (the `--check` dry-run) call this
-/// helper so the two paths agree on what "ready to merge" means (bn-qw4i).
+/// Refused is, in this order:
 ///
-/// bn-8zqz: both gates now read from the shared effective-conflict-state
-/// helper (`super::conflict_state`), which verifies the sidecars against
-/// reality. A sidecar whose every recorded conflict was manually resolved
-/// and COMMITTED (no markers on the recorded paths, no placeholder blobs in
-/// HEAD) is stale metadata: it is auto-cleared on the spot and the gate
-/// proceeds — no follow-up `maw ws sync` required.
-fn assert_sources_clean_for_merge(
+/// 1. **Open conflicts**, see [`refuse_open_conflicts`].
+/// 2. **Behind with uncommitted work, or with a conflict**, see
+///    [`replay_if_behind`].
+/// 3. **bn-k8848**: a change at a path a checkout kept the user's entry in
+///    place of the merged one. Not bypassable by `force`: it would delete
+///    committed work the user never had on disk.
+/// 4. **bn-1f3ga**: old content that only a merge commit put there, over newer
+///    changes of the target. Bypassable by `force`.
+fn judge_sources(
     root: &Path,
-    _sources: &[String],
     workspace_dirs: &BTreeMap<WorkspaceId, PathBuf>,
+    epoch: &GitOid,
+    lock: bool,
+    force: bool,
+    into_target: &str,
+) -> Result<Vec<BehindSource>> {
+    let mut behind = Vec::new();
+    for (ws_id, ws_path) in workspace_dirs {
+        let ws_name = ws_id.as_str();
+        refuse_open_conflicts(root, ws_name, ws_path, force, into_target)?;
+        let source = replay_if_behind(root, ws_id, ws_path, epoch, lock)?;
+        super::kept::refuse_merge_touching_kept(root, ws_name, ws_path)?;
+        super::rewind_gate::refuse_undone_target_changes(
+            root,
+            ws_name,
+            ws_path,
+            source.as_ref().map(|s| &s.replay),
+            force,
+            into_target,
+        )?;
+        behind.extend(source);
+    }
+    Ok(behind)
+}
+
+/// A merge source that is behind, and the clean replay of its commits.
+struct BehindSource {
+    id: WorkspaceId,
+    path: PathBuf,
+    replay: Replay,
+    /// How many merges it is behind, if that can be told.
+    merges: Option<usize>,
+    /// Held until the source is up to date. `None` in a preflight.
+    _lock: Option<super::sync::lock::WorkspaceRebaseLock>,
+}
+
+impl BehindSource {
+    /// Tell the user that the merge changes this workspace, and that its tests
+    /// did not see main as it is.
+    fn note(&self) -> String {
+        format!(
+            "{}: {} main, so the merge replays its {} commit(s) onto main first. Its tests ran on an older main.",
+            self.id,
+            behind_by(self.merges),
+            self.replay.replayed
+        )
+    }
+}
+
+/// "2 merges behind", or "behind" if the number is not known.
+fn behind_by(merges: Option<usize>) -> String {
+    merges.map_or_else(
+        || "behind".to_owned(),
+        |n| format!("{} behind", super::sync::preview::merges(n)),
+    )
+}
+
+/// The sources that are behind, for a preflight build.
+fn replayed_sources(behind: &[BehindSource]) -> Result<ReplayedSources> {
+    behind
+        .iter()
+        .map(|source| {
+            let epoch = EpochId::new(source.replay.new_epoch())
+                .map_err(|e| anyhow::anyhow!("invalid epoch: {e}"))?;
+            let tip = GitOid::new(&source.replay.tip.to_string())
+                .map_err(|e| anyhow::anyhow!("invalid replayed commit: {e}"))?;
+            Ok((source.id.clone(), (epoch, tip)))
+        })
+        .collect()
+}
+
+/// A merge source whose changes conflict with main. `--force` does not skip
+/// it: there is no merged content that could land.
+#[derive(Debug)]
+struct ConflictsWithMain {
+    ws: String,
+    conflict: super::sync::preview::Conflict,
+    /// The conflict is with direct commits that are not in the epoch yet.
+    absorb_first: bool,
+}
+
+impl ConflictsWithMain {
+    fn to_fix(&self) -> String {
+        let sync = self.conflict.resolve_command(&self.ws);
+        if self.absorb_first {
+            format!("maw epoch sync && {sync}")
+        } else {
+            sync
+        }
+    }
+
+    fn reason(&self) -> String {
+        format!(
+            "changed in '{}' and on main; to fix: {}",
+            self.ws,
+            self.to_fix()
+        )
+    }
+
+    /// One entry per path, for `--format json`.
+    fn entries(&self) -> Vec<ConflictJson> {
+        self.conflict
+            .paths
+            .iter()
+            .map(|path| ConflictJson {
+                id: None,
+                conflict_type: "with_main".to_owned(),
+                path: path.clone(),
+                reason: "with_main".to_owned(),
+                reason_description: self.reason(),
+                workspaces: vec![self.ws.clone(), "main".to_owned()],
+                base_content: None,
+                base_is_binary: false,
+                sides: Vec::new(),
+                atoms: Vec::new(),
+                atom_ids: Vec::new(),
+                resolution_strategies: Vec::new(),
+                suggested_resolution: self.to_fix(),
+            })
+            .collect()
+    }
+
+    /// The output of a merge with `--format json`.
+    fn to_json(&self, workspaces: Vec<String>) -> MergeConflictOutput {
+        let conflicts = self.entries();
+        MergeConflictOutput {
+            status: "conflict".to_owned(),
+            workspaces,
+            conflict_count: conflicts.len(),
+            conflicts,
+            message: self.to_string(),
+            to_fix: self.to_fix(),
+            resolve_command: None,
+        }
+    }
+
+    /// One entry per path, for `--check`.
+    fn to_infos(&self) -> Vec<ConflictInfo> {
+        let reason = self.reason();
+        self.conflict
+            .paths
+            .iter()
+            .map(|path| ConflictInfo {
+                path: path.clone(),
+                reason: reason.clone(),
+                sides: vec![self.ws.clone(), "main".to_owned()],
+                line_start: None,
+                line_end: None,
+            })
+            .collect()
+    }
+}
+
+impl std::fmt::Display for ConflictsWithMain {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let since = self.conflict.merges.map_or_else(String::new, |n| {
+            format!(" (since {} ago)", super::sync::preview::merges(n))
+        });
+        writeln!(
+            f,
+            "Workspace '{}' conflicts with main{since}. Nothing was changed; --force does not skip this.",
+            self.ws
+        )?;
+        for path in &self.conflict.paths {
+            writeln!(f, "  - {path}")?;
+        }
+        write!(
+            f,
+            "  To fix: {}   (writes conflict markers into these files)\n  \
+             Then: maw ws resolve {} --list",
+            self.to_fix(),
+            self.ws
+        )
+    }
+}
+
+impl std::error::Error for ConflictsWithMain {}
+
+/// If the source is behind `epoch`, replay its commits onto it without moving
+/// anything.
+///
+/// # Errors
+///
+/// [`ConflictsWithMain`] if that is not clean. Uncommitted work is refused
+/// too: the source has to be moved, and that cannot take it along safely.
+fn replay_if_behind(
+    root: &Path,
+    ws_id: &WorkspaceId,
+    ws_path: &Path,
+    epoch: &GitOid,
+    lock: bool,
+) -> Result<Option<BehindSource>> {
+    use super::sync::{checks, preview, rebase};
+
+    let ws_name = ws_id.as_str();
+    let repo = maw_git::GixRepo::open(ws_path)
+        .with_context(|| format!("cannot open workspace '{ws_name}'"))?;
+    let head = repo
+        .rev_parse("HEAD")
+        .with_context(|| format!("cannot read HEAD of workspace '{ws_name}'"))?;
+    // Without a recorded base (a workspace of an old maw) HEAD is the base.
+    let base = maw_core::refs::read_ref(root, &maw_core::refs::workspace_epoch_ref(ws_name))?
+        .map_or_else(|| head.to_string(), |oid| oid.as_str().to_owned());
+    if !preview::is_behind(&repo, &base, head, epoch.as_str())? {
+        return Ok(None);
+    }
+
+    super::sync::refuse_cross_target(root, ws_name, &base, epoch.as_str())?;
+
+    let lock = lock
+        .then(|| rebase::lock_workspace(root, ws_name))
+        .transpose()?;
+    let merges = preview::merges_after(&repo, &base, epoch.as_str());
+    let dirty = checks::dirty_status_entries(ws_path)
+        .with_context(|| format!("cannot read the status of workspace '{ws_name}'"))?;
+    if !dirty.is_empty() {
+        bail!(
+            "Workspace '{ws_name}' is {} main and has uncommitted changes. Nothing was changed.\n\
+             {}\n  \
+             The merge has to replay its commits onto main first, which cannot take these along.\n  \
+             To fix, commit them: maw exec {ws_name} -- git add -A && maw exec {ws_name} -- git commit -m \"<what changed>\"\n  \
+             Scratch files can go instead: maw ws clean {ws_name}\n  \
+             Then retry.",
+            behind_by(merges),
+            checks::format_dirty_paths(&dirty),
+        );
+    }
+    let replay = rebase::replay(root, ws_name, &base, epoch.as_str(), ws_path, false)
+        .with_context(|| format!("cannot replay the commits of workspace '{ws_name}' onto main"))?;
+    if replay.replayed == 0 && !repo.is_ancestor(replay.head, replay.tip)? {
+        bail!(
+            "Workspace '{ws_name}' is behind main, and maw cannot tell which commits are its own. \
+             Nothing was changed.\n  \
+             Check: git -C {} log --oneline --graph HEAD {}",
+            shell_quote_path(ws_path),
+            &epoch.as_str()[..12]
+        );
+    }
+
+    let absorb_first = maw_core::refs::read_epoch_current(root)?.as_ref() != Some(epoch);
+    let conflict = if absorb_first {
+        // Not the current epoch: nothing to record.
+        let paths = replay.conflicts();
+        (!paths.is_empty()).then(|| preview::Conflict {
+            paths: paths.iter().map(|p| p.display().to_string()).collect(),
+            merges: None,
+            markers: false,
+        })
+    } else {
+        preview::conflict_of(&repo, preview::record_replay(root, ws_name, &replay))
+    };
+    if let Some(conflict) = conflict {
+        return Err(ConflictsWithMain {
+            ws: ws_name.to_owned(),
+            conflict,
+            absorb_first,
+        }
+        .into());
+    }
+    Ok(Some(BehindSource {
+        id: ws_id.clone(),
+        path: ws_path.to_owned(),
+        replay,
+        merges,
+        _lock: lock,
+    }))
+}
+
+/// Move the sources that are behind to their replayed commits, as `maw ws
+/// sync` does. This is an operation on these workspaces; no other is touched.
+fn update_sources(root: &Path, behind: Vec<BehindSource>) -> Result<()> {
+    for source in behind {
+        super::sync::rebase::move_to_replay(
+            root,
+            source.id.as_str(),
+            &source.path,
+            &source.replay,
+            false,
+            "merge",
+        )
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "Nothing was merged: workspace '{}' could not be brought up to date with main.\n  {e:#}",
+                source.id
+            )
+        })?;
+    }
+    Ok(())
+}
+
+/// The epoch that a merge into the branch at `branch_oid` builds on: the
+/// branch, if it is ahead and the merge absorbs it first, else the current
+/// epoch.
+fn epoch_to_build_on(
+    root: &Path,
+    branch_oid: &GitOid,
+    target_updates_epoch: bool,
+    auto_absorb_ff: bool,
+) -> Result<GitOid> {
+    let Some(epoch) = maw_core::refs::read_epoch_current(root)? else {
+        bail!("No epoch is set.\n  To fix: maw init");
+    };
+    if target_updates_epoch && auto_absorb_ff && epoch != *branch_oid {
+        let repo = super::ff_absorb::open_repo(root)?;
+        let (from, to) = (epoch.as_str().parse()?, branch_oid.as_str().parse()?);
+        if super::ff_absorb::is_strict_ancestor(&repo, &from, &to)? {
+            return Ok(branch_oid.clone());
+        }
+    }
+    Ok(epoch)
+}
+
+/// Refuse to merge a source with unresolved conflicts in it.
+///
+/// 1. **Recorded conflicts (bn-m6ad / bn-3pgl / bn-3oau)** — the structured
+///    `conflict-tree.json` (or legacy `rebase-conflicts.json`) sidecar has
+///    entries that still show in the files, or a `ws advance` left some.
+///    `force` skips this only if the files have no marker that maw wrote, i.e.
+///    if the text only looks like one (bn-1gy5s).
+/// 2. **Tamper-resistance tripwire (bn-28d1)** — the workspace's HEAD tree
+///    contains a tool-authored conflict placeholder blob. Not bypassable by
+///    `force` — committing such a blob into the target branch would corrupt it.
+///
+/// bn-8zqz: both read from the shared effective-conflict-state helper
+/// (`super::conflict_state`), which verifies the sidecars against reality. A
+/// sidecar whose every recorded conflict was manually resolved and COMMITTED
+/// (no markers on the recorded paths, no placeholder blobs in HEAD) is stale
+/// metadata: it is auto-cleared on the spot and the gate proceeds — no
+/// follow-up `maw ws sync` required.
+fn refuse_open_conflicts(
+    root: &Path,
+    ws_name: &str,
+    ws_path: &Path,
     force: bool,
     into_target: &str,
 ) -> Result<()> {
-    for (ws_id, ws_path) in workspace_dirs {
-        let ws_name = ws_id.as_str();
-        let state = super::conflict_state::effective_conflict_state(root, ws_name, ws_path)?;
+    let state = super::conflict_state::effective_conflict_state(root, ws_name, ws_path)?;
 
-        if state.cleared_stale_sidecar {
-            // stderr: the gate also runs under JSON-emitting flows whose
-            // stdout must stay parseable.
-            eprintln!(
-                "Workspace '{ws_name}': {}",
-                super::conflict_state::STALE_CLEAR_NOTICE
-            );
-        }
+    if state.cleared_stale_sidecar {
+        // stderr: the gate also runs under JSON-emitting flows whose
+        // stdout must stay parseable.
+        eprintln!(
+            "Workspace '{ws_name}': {}",
+            super::conflict_state::STALE_CLEAR_NOTICE
+        );
+    }
 
-        let (marker_paths, header_only_paths) = if state.placeholder_paths.is_empty() {
-            (Vec::new(), Vec::new())
+    let (marker_paths, header_only_paths) = if state.placeholder_paths.is_empty() {
+        (Vec::new(), Vec::new())
+    } else {
+        classify_placeholder_paths(root, ws_path, &state.placeholder_paths)
+    };
+
+    // A header-only placeholder is a manual resolution awaiting explicit
+    // acceptance, not an instruction to choose one recorded side again.
+    // Surface this before the generic recorded-state gate so `--keep`
+    // cannot be suggested for the bn-3v9e data-loss shape.
+    if !header_only_paths.is_empty() {
+        let unique_prefixes: BTreeSet<&str> = header_only_paths
+            .iter()
+            .map(|(_, prefix)| *prefix)
+            .collect();
+        let file_list = header_only_paths
+            .iter()
+            .map(|(path, _)| format!("  - {}", path.display()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let path_args = header_only_paths
+            .iter()
+            .map(|(path, _)| shell_quote_path(path))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let header_fix = if unique_prefixes.len() == 1 {
+            let prefix = unique_prefixes.iter().next().copied().unwrap_or("#");
+            format!(
+                "Delete the leading '{prefix}' header lines (\"{prefix} structured conflict at ...\" and its metadata lines)"
+            )
         } else {
-            classify_placeholder_paths(root, ws_path, &state.placeholder_paths)
+            "Delete the leading maw header lines using each file's displayed comment prefix"
+                .to_owned()
         };
+        bail!(
+            "Workspace '{ws_name}' has {} path(s) that appear manually resolved but \
+             still begin with a validated maw conflict header:\n{file_list}\n  \
+             {header_fix} while preserving the current content:\n    \
+             maw ws resolve {ws_name} --accept-current -- {path_args}\n  \
+             This check cannot be bypassed by --force because merging a maw conflict \
+             header would corrupt the target branch.",
+            header_only_paths.len()
+        );
+    }
 
-        // A header-only placeholder is a manual resolution awaiting explicit
-        // acceptance, not an instruction to choose one recorded side again.
-        // Surface this before the generic recorded-state gate so `--keep`
-        // cannot be suggested for the bn-3v9e data-loss shape.
-        if !header_only_paths.is_empty() {
-            let unique_prefixes: BTreeSet<&str> = header_only_paths
+    // Gate 1 (bn-m6ad/bn-3pgl/bn-3oau): recorded conflicts with remaining
+    // evidence.
+    if !state.recorded_paths.is_empty() || !state.advance_paths.is_empty() {
+        let only_looks_like_it = state.advance_paths.is_empty()
+            && !state
+                .recorded_paths
                 .iter()
-                .map(|(_, prefix)| *prefix)
-                .collect();
-            let file_list = header_only_paths
-                .iter()
-                .map(|(path, _)| format!("  - {}", path.display()))
-                .collect::<Vec<_>>()
-                .join("\n");
-            let path_args = header_only_paths
-                .iter()
-                .map(|(path, _)| shell_quote_path(path))
-                .collect::<Vec<_>>()
-                .join(" ");
-            let header_fix = if unique_prefixes.len() == 1 {
-                let prefix = unique_prefixes.iter().next().copied().unwrap_or("#");
-                format!(
-                    "Delete the leading '{prefix}' header lines (\"{prefix} structured conflict at ...\" and its metadata lines)"
-                )
-            } else {
-                "Delete the leading maw header lines using each file's displayed comment prefix"
-                    .to_owned()
-            };
-            bail!(
-                "Workspace '{ws_name}' has {} path(s) that appear manually resolved but \
-                 still begin with a validated maw conflict header:\n{file_list}\n  \
-                 {header_fix} while preserving the current content:\n    \
-                 maw ws resolve {ws_name} --accept-current -- {path_args}\n  \
-                 This check cannot be bypassed by --force because merging a maw conflict \
-                 header would corrupt the target branch.",
-                header_only_paths.len()
-            );
-        }
-
-        // Gate 1 (bn-m6ad/bn-3pgl/bn-3oau): recorded sidecar conflicts with
-        // remaining evidence. Bypassable by --force.
-        if !force && (!state.recorded_paths.is_empty() || !state.advance_paths.is_empty()) {
+                .any(|path| has_maw_markers(ws_path, path));
+        if !(force && only_looks_like_it) {
             let unresolved = state.unresolved_paths();
             let file_list = unresolved
                 .iter()
                 .map(|p| format!("  - {}", p.display()))
                 .collect::<Vec<_>>()
                 .join("\n");
+            let force_hint = if only_looks_like_it {
+                format!(
+                    "\n  If the text only looks like conflict markers: maw ws merge {ws_name} --into {into_target} --force --message \"<msg>\""
+                )
+            } else {
+                String::new()
+            };
             bail!(
                 "Workspace '{ws_name}' has {} unresolved conflict(s):\n\
                  {file_list}\n  \
-                 Resolve them: maw ws resolve {ws_name} --list, then --keep <side> or --accept-current as it says\n  \
-                 To force merge anyway: maw ws merge {ws_name} --into {into_target} --force --message \"<msg>\"",
+                 Resolve them: maw ws resolve {ws_name} --list, then --keep <side> or --accept-current as it says{force_hint}",
                 unresolved.len()
             );
         }
+    }
 
-        // Gate 2 (bn-28d1): tool-authored placeholder blobs in HEAD. Not
-        // bypassable by --force — committing such a blob into the target
-        // branch would corrupt it.
-        //
-        // bn-1etl: split the flagged paths into "still has conflict markers"
-        // (genuine unresolved conflict / tampered sidecar — keep the
-        // tamper-flavored message) vs "header-only leftover" (the user
-        // hand-resolved the `<<<<<<<` markers but forgot to delete the
-        // leading `#` header lines before committing — point at that exact
-        // fix instead). Both remain hard-blocking and not bypassable by
-        // --force.
-        if !marker_paths.is_empty() {
-            let file_list = marker_paths
-                .iter()
-                .map(|p| format!("  - {}", p.display()))
-                .collect::<Vec<_>>()
-                .join("\n");
-            bail!(
-                "Workspace '{ws_name}' has {} path(s) whose HEAD blob contains \
-                 tool-authored conflict placeholders:\n\
-                 {file_list}\n  \
-                 Resolve them: maw ws resolve {ws_name} --list, then --keep <side>\n  \
-                 Possible cause: the conflict sidecar was deleted or corrupted. \
-                 This check cannot be bypassed by --force because merging placeholder \
-                 blobs would corrupt the target branch.",
-                marker_paths.len()
-            );
-        }
-
-        // Gate 3 (bn-k8848): a change at a path a checkout kept the user's
-        // entry in place of the merged one. Not bypassable by --force: it
-        // would delete committed work the user never had on disk.
-        super::kept::refuse_merge_touching_kept(root, ws_name, ws_path)?;
-
-        // Gate 4 (bn-1f3ga): old content that only a merge commit put there,
-        // over newer changes of the target. Bypassable by --force.
-        super::rewind_gate::refuse_undone_target_changes(
-            root,
-            ws_name,
-            ws_path,
-            force,
-            into_target,
-        )?;
+    // Gate 2 (bn-28d1): tool-authored placeholder blobs in HEAD. Not
+    // bypassable by --force — committing such a blob into the target
+    // branch would corrupt it.
+    //
+    // bn-1etl: split the flagged paths into "still has conflict markers"
+    // (genuine unresolved conflict / tampered sidecar — keep the
+    // tamper-flavored message) vs "header-only leftover" (the user
+    // hand-resolved the `<<<<<<<` markers but forgot to delete the
+    // leading `#` header lines before committing — point at that exact
+    // fix instead). Both remain hard-blocking and not bypassable by
+    // --force.
+    if !marker_paths.is_empty() {
+        let file_list = marker_paths
+            .iter()
+            .map(|p| format!("  - {}", p.display()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        bail!(
+            "Workspace '{ws_name}' has {} path(s) whose HEAD blob contains \
+             tool-authored conflict placeholders:\n\
+             {file_list}\n  \
+             Resolve them: maw ws resolve {ws_name} --list, then --keep <side>\n  \
+             Possible cause: the conflict sidecar was deleted or corrupted. \
+             This check cannot be bypassed by --force because merging placeholder \
+             blobs would corrupt the target branch.",
+            marker_paths.len()
+        );
     }
 
     Ok(())
+}
+
+/// Whether the file at `path`, on disk or in HEAD, has a conflict marker with
+/// one of the labels maw writes. An unreadable file counts as one that has.
+fn has_maw_markers(ws_path: &Path, path: &Path) -> bool {
+    let marked = |bytes: &[u8]| {
+        bytes.split(|b| *b == b'\n').any(|line| {
+            line.starts_with(b"<<<<<<< epoch")
+                || line.starts_with(b">>>>>>> epoch")
+                || (line.starts_with(b">>>>>>> ") && line.ends_with(b" (workspace changes)"))
+        })
+    };
+    let on_disk = match std::fs::read(ws_path.join(path)) {
+        Ok(bytes) => marked(&bytes),
+        Err(e) => e.kind() != io::ErrorKind::NotFound,
+    };
+    on_disk
+        || maw_git::GixRepo::open(ws_path)
+            .and_then(|repo| {
+                let head = repo.rev_parse("HEAD")?;
+                repo.read_blob_at_path(head, &path.to_string_lossy())
+            })
+            .map_or(true, |blob| {
+                blob.is_some_and(|(_, _, bytes)| marked(&bytes))
+            })
 }
 
 // ---------------------------------------------------------------------------
@@ -3557,66 +3943,84 @@ pub fn find_tool_placeholder_blobs(
 // Fast-forward absorb (bn-11ip)
 // ---------------------------------------------------------------------------
 
-/// Outcome of [`reconcile_epoch_with_branch`].
-#[allow(dead_code)] // Variant fields are documentary; callers only need the success/failure split.
-enum FfReconcile {
-    /// Epoch already matches branch; nothing to do.
-    InSync,
-    /// Epoch was strictly behind branch and the FF range was absorbed; epoch
-    /// has been advanced to `new_epoch`.
-    Absorbed { new_epoch: GitOid, count: usize },
+/// Commits that were made on the target branch without maw, and that a merge
+/// takes into the epoch before it does anything else.
+struct Absorb {
+    epoch: GitOid,
+    branch: GitOid,
+    count: usize,
 }
 
-/// Bridge between the existing pre/post-PREPARE divergence checks and the
-/// FF-absorb safety predicate (`super::ff_absorb`).
+/// The phase of an unfinished merge journal that PREPARE will not take over.
 ///
-/// On entry, `epoch_oid` and `branch_oid` are the OIDs the caller has just
-/// observed. The function:
+/// bn-302v: a crashed merge's COMMIT/CLEANUP journal needs the epoch where
+/// that merge left it for its recovery to prove whether its commit landed.
+/// (bn-1fcox: `merge` runs that recovery right after taking the epoch lock, so
+/// a journal still here is one recovery refused, or a pre-COMMIT one.)
+/// An unreadable journal cannot drive a recovery either, so it does not
+/// count (PREPARE overwrites it the same way).
 ///
-/// 1. Returns [`FfReconcile::InSync`] immediately if they match.
-/// 2. Bails with the legacy "diverged" error (augmented with the affected
-///    workspace list when relevant) if (a) `auto_absorb_ff` is disabled,
-///    (b) the divergence is not a pure FF, or (c) a non-target workspace
-///    has paths that equal, contain, or sit below an FF path.
-/// 3. Otherwise advances `refs/manifold/epoch/current` from `epoch_oid` to
-///    `branch_oid` and returns [`FfReconcile::Absorbed`] with the count of
-///    upstream commits in the range.
+/// bn-3rhz: the same `--abort` epoch-drift gate also refuses to clear a
+/// PRE-COMMIT journal once the epoch moved, and PREPARE only takes such a
+/// journal over when its owner is provably dead. So a pre-COMMIT journal
+/// counts too unless PREPARE will take it over (Orphaned); otherwise
+/// (pid reused -> Live, no /proc -> Indeterminate) moving something would
+/// leave PREPARE refusing and `--abort` refusing forever.
+fn unfinished_merge(root: &Path) -> Option<MergePhase> {
+    let journal_path = MergeStateFile::default_path(
+        &maw_core::model::layout::LayoutFlavor::detect_with_env(root).manifold_dir(root),
+    );
+    match MergeStateFile::read(&journal_path) {
+        Ok(state) if !state.phase.is_terminal() => {
+            let pre_commit = matches!(
+                state.phase,
+                MergePhase::Prepare | MergePhase::Build | MergePhase::Validate
+            );
+            let taken_over = pre_commit
+                && state.staleness(now_secs(), maw_core::merge_state::DEFAULT_STALE_AFTER_SECS)
+                    == maw_core::merge_state::Staleness::Orphaned;
+            (!taken_over).then_some(state.phase)
+        }
+        Ok(_) | Err(maw_core::merge_state::MergeStateError::NotFound(_)) => None,
+        Err(e) => {
+            tracing::warn!(error = %e, "unreadable merge journal ignored");
+            None
+        }
+    }
+}
+
+/// What the merge has to absorb so that the epoch matches the branch. `None`
+/// if they match. Changes nothing.
 ///
-/// `target_workspace_name` is excluded from the safety check — it is the
-/// merge target, not a source whose interpretation could change.
-#[expect(
-    clippy::too_many_lines,
-    reason = "linear FF-absorb pipeline; splitting hides the staged sequence"
-)]
-fn reconcile_epoch_with_branch(
+/// Bails if they do not and the commits cannot be absorbed: `auto_absorb_ff`
+/// is off, the branch is not simply ahead, an unfinished merge needs the epoch
+/// where it is, or the target has uncommitted edits where the commits changed
+/// something.
+///
+/// The other workspaces do not matter: an absorb writes to none of them
+/// (bn-1gy5s), and what the commits mean for their work is up to a replay.
+fn plan_absorb(
     root: &Path,
     branch: &str,
     target_workspace_name: &str,
     epoch_oid: &GitOid,
     branch_oid: &GitOid,
     auto_absorb_ff: bool,
-) -> Result<FfReconcile> {
-    if epoch_oid.as_str() == branch_oid.as_str() {
-        return Ok(FfReconcile::InSync);
+) -> Result<Option<Absorb>> {
+    if epoch_oid == branch_oid {
+        return Ok(None);
     }
 
-    let bail_diverged = |affected: &[String]| -> Result<FfReconcile> {
-        let base = format!(
-            "Target branch '{branch}' has diverged from the current epoch.\n\
-             \n  Branch:  {}\n  Epoch:   {}\n\
-             \n  Direct commits were made to {target_workspace_name} outside of maw.\n\
-             To fix: run `maw epoch sync` to absorb them into the epoch, then retry.",
-            &branch_oid.as_str()[..12],
-            &epoch_oid.as_str()[..12]
-        );
-        if affected.is_empty() {
-            bail!("{base}");
-        }
-        bail!("{base}\n  Affected workspace(s): {}", affected.join(", "));
-    };
-
+    let diverged = format!(
+        "Target branch '{branch}' has diverged from the current epoch.\n\
+         \n  Branch:  {}\n  Epoch:   {}\n\
+         \n  Direct commits were made to {target_workspace_name} outside of maw.\n\
+         To fix: run `maw epoch sync` to absorb them into the epoch, then retry.",
+        &branch_oid.as_str()[..12],
+        &epoch_oid.as_str()[..12]
+    );
     if !auto_absorb_ff {
-        return bail_diverged(&[]);
+        bail!("{diverged}");
     }
 
     let repo = super::ff_absorb::open_repo(root)?;
@@ -3631,49 +4035,11 @@ fn reconcile_epoch_with_branch(
 
     if !super::ff_absorb::is_strict_ancestor(&repo, &epoch_git, &branch_git)? {
         // Fork divergence (or branch is an ancestor of epoch). Nothing to
-        // absorb — keep the original error message verbatim.
-        return bail_diverged(&[]);
+        // absorb.
+        bail!("{diverged}");
     }
 
-    // bn-302v: this reconcile runs BEFORE PREPARE's journal check. A crashed
-    // merge's COMMIT/CLEANUP journal needs the epoch where that merge left it
-    // for its recovery to prove whether its commit landed, so absorbing trunk
-    // commits into the epoch now would strand it for good. (bn-1fcox: `merge`
-    // runs that recovery right after taking the epoch lock, so a journal still
-    // here is one recovery refused, or a pre-COMMIT one; the refusal below
-    // points at `maw ws merge --recover`.)
-    // Refuse before any mutation (Stateright
-    // `mutation_pre_bn_302v_ff_absorb_ignores_merge_journal_strands_recovery`).
-    // An unreadable journal cannot drive a recovery either, so it does not
-    // block (PREPARE overwrites it the same way).
-    //
-    // bn-3rhz: the same `--abort` epoch-drift gate also refuses to clear a
-    // PRE-COMMIT journal once the epoch moved, and PREPARE only takes such a
-    // journal over when its owner is provably dead. So a pre-COMMIT journal
-    // blocks too unless PREPARE will take it over (Orphaned); otherwise
-    // (pid reused -> Live, no /proc -> Indeterminate) absorbing would leave
-    // PREPARE refusing and `--abort` refusing forever.
-    let journal_path = MergeStateFile::default_path(
-        &maw_core::model::layout::LayoutFlavor::detect_with_env(root).manifold_dir(root),
-    );
-    let unfinished = match MergeStateFile::read(&journal_path) {
-        Ok(state) if !state.phase.is_terminal() => {
-            let pre_commit = matches!(
-                state.phase,
-                MergePhase::Prepare | MergePhase::Build | MergePhase::Validate
-            );
-            let taken_over = pre_commit
-                && state.staleness(now_secs(), maw_core::merge_state::DEFAULT_STALE_AFTER_SECS)
-                    == maw_core::merge_state::Staleness::Orphaned;
-            (!taken_over).then_some(state.phase)
-        }
-        Ok(_) | Err(maw_core::merge_state::MergeStateError::NotFound(_)) => None,
-        Err(e) => {
-            tracing::warn!(error = %e, "FF absorb: unreadable merge journal ignored");
-            None
-        }
-    };
-    if let Some(phase) = unfinished {
+    if let Some(phase) = unfinished_merge(root) {
         bail!(
             "Target branch '{branch}' is ahead of the current epoch, but a previous \
              `maw ws merge` did not finish (merge-state phase: {phase}).\n  \
@@ -3685,648 +4051,96 @@ fn reconcile_epoch_with_branch(
 
     super::kept::refuse_trunk_dropping_kept(root, branch_oid.as_str())?;
 
-    let ff_paths = super::ff_absorb::compute_ff_changed_paths(&repo, &epoch_git, &branch_git)?;
-
-    let backend = get_backend()?;
-    let workspaces_info = backend
-        .list()
-        .map_err(|e| anyhow::anyhow!("failed to list workspaces: {e}"))?;
-
-    let mut ws_touched: Vec<super::ff_absorb::WorkspaceTouchedPaths> = Vec::new();
-    for info in workspaces_info {
-        let name = info.id.as_str();
-        if name == target_workspace_name {
-            // Target's committed paths between base_epoch and HEAD are the FF
-            // range itself when the user committed directly on the target's
-            // branch — including them makes the predicate tautologically
-            // self-block. What matters for safety is whether the target's
-            // *uncommitted* edits would be clobbered by the FF-range checkout
-            // in `sync_target_worktree_to_epoch`. Check only those.
-            let target_path = maw_core::model::layout::LayoutFlavor::detect_with_env(root)
-                .default_target_path(root, target_workspace_name);
-            let dirty = dirty_paths_in_workspace(&target_path).with_context(|| {
-                format!(
-                    "cannot inspect target workspace '{target_workspace_name}' for local edits; \
-                     refusing automatic FF absorb"
-                )
-            })?;
-            if !dirty.is_empty() {
-                ws_touched.push(super::ff_absorb::WorkspaceTouchedPaths {
-                    name: target_workspace_name.to_owned(),
-                    paths: dirty,
-                });
-            }
-            continue;
-        }
-        // bn-ila3: a merge quarantine (`merge-quarantine-<id>`) is not a
-        // sibling. Its HEAD is a candidate built on the quarantine's recorded
-        // `epoch_before`, which `maw merge promote` CASes from; replaying or
-        // fast-forwarding it would rewrite the candidate out from under
-        // promote. Leave it exactly in place (promote then refuses cleanly
-        // because the epoch moved) and keep it out of the FF-safety check —
-        // nothing the absorb does touches it.
-        if maw_core::merge::quarantine_id::merge_id_from_name(name).is_some() {
-            continue;
-        }
-        // bn-ila3: quarantines never block or join an FF-absorb (mirrors
-        // `reconcile_epoch_with_branch`).
-        if maw_core::merge::quarantine_id::merge_id_from_name(name).is_some() {
-            continue;
-        }
-        let touched = super::touched::collect_touched_workspace(&backend, &info.id)?;
-        ws_touched.push(super::ff_absorb::WorkspaceTouchedPaths {
-            name: touched.workspace,
-            paths: touched.touched_paths.into_iter().collect(),
-        });
+    let in_the_way =
+        super::ff_absorb::target_edits_in_the_way(root, target_workspace_name, &branch_git)?;
+    if !in_the_way.is_empty() {
+        bail!(
+            "{diverged}\n  Affected workspace(s): {target_workspace_name}\n  \
+             Its uncommitted changes are in the way, commit or stash them: {}",
+            in_the_way.join(", ")
+        );
     }
 
-    match super::ff_absorb::evaluate_ff_safety(&ff_paths, &ws_touched) {
-        super::ff_absorb::FfAbsorbDecision::Blocked {
-            affected_workspaces,
-        } => bail_diverged(&affected_workspaces),
-        super::ff_absorb::FfAbsorbDecision::Safe => {
-            let count = repo
-                .walk_commits(epoch_git, branch_git, false)
-                .map_or(0, |walk| walk.len());
-            // bn-rah2: classify every non-target sibling BEFORE mutating any
-            // state. A sibling with COMMITTED work ahead of its base epoch
-            // must be REPLAYED onto the absorbed tip via the same guarded
-            // rebase the sibling auto-rebase uses — the old code raw-reset its
-            // HEAD to `branch_oid`, orphaning the work commit and leaving its
-            // files as untracked worktree cruft (data-loss class). Siblings
-            // whose HEAD is still at their base epoch (clean, or dirty with
-            // edits the safety predicate already proved disjoint from the FF
-            // range) take the FF-materialize path. A sibling that is BOTH
-            // committed-ahead AND dirty cannot be replayed (rebase refuses a
-            // dirty worktree) — it blocks the whole absorb so the merge prints
-            // the epoch-sync guidance rather than half-moving anything.
-            #[allow(clippy::items_after_statements)]
-            enum SiblingPlan {
-                // bn-302v: the classification-time dirty set is deliberately
-                // not carried: the advance re-reads it under the sibling lock.
-                FastForward,
-                Replay { base_epoch: String },
-                // bn-mq3b: a dirty sibling whose uncommitted paths also changed
-                // between its HEAD and the absorb target. Advancing its HEAD
-                // would strand the stale worker content behind a HEAD that
-                // claims the new epoch — the next commit then silently reverts
-                // the epoch's hunks. Leave it stale (no ref/HEAD move) and warn.
-                SkipStaleDirty { stale_paths: Vec<PathBuf> },
-                // bn-302v: HEAD could not be read, so committed work ahead of
-                // the base epoch cannot be ruled out. Leave it exactly in
-                // place (fail closed), clean or dirty.
-                SkipUnreadableHead,
-            }
-            #[allow(clippy::items_after_statements)]
-            struct SiblingClass {
-                name: String,
-                ws_path: PathBuf,
-                plan: SiblingPlan,
-                /// bn-2fto: the sibling's per-workspace base epoch BEFORE the
-                /// absorb, kept so the op-log entry can name the transition.
-                base_epoch: String,
-                /// bn-2fto: the sibling's HEAD before the absorb (falls back to
-                /// `base_epoch` when HEAD is unreadable).
-                head_before: String,
-            }
-
-            // bn-27n7: the per-sibling decision is the pure, Kani-verified
-            // `maw_core::merge::ff_plan::classify_sibling`; this loop only
-            // gathers its facts (lazily, in the same order as before) and
-            // turns the decision into a plan.
-            #[allow(clippy::items_after_statements)]
-            struct SiblingCandidate {
-                name: String,
-                ws_path: PathBuf,
-                decision: SiblingDecision,
-                stale_paths: Vec<PathBuf>,
-                base_epoch: String,
-                head_before: String,
-            }
-
-            let mut candidates: Vec<SiblingCandidate> = Vec::new();
-            for ws in &ws_touched {
-                // The merge target (default) has dedicated handling below
-                // (`sync_target_worktree_to_epoch`). It only appears in
-                // `ws_touched` when dirty; never treat it as a sibling.
-                if ws.name == target_workspace_name {
-                    continue;
-                }
-                let ws_path = maw_core::model::layout::LayoutFlavor::detect_with_env(root)
-                    .workspace_path(root, &ws.name);
-
-                // Base epoch: the sibling's recorded per-workspace epoch (its
-                // commits are `base_epoch..HEAD`). Fall back to the global
-                // pre-absorb epoch if the ref is missing.
-                let base_epoch =
-                    maw_core::refs::read_ref(root, &maw_core::refs::workspace_epoch_ref(&ws.name))
-                        .ok()
-                        .flatten()
-                        .map_or_else(|| epoch_oid.as_str().to_owned(), |o| o.as_str().to_owned());
-
-                let mut head: Option<String> = None;
-                // RefCell: both lazy closures below touch the dirty set.
-                let dirty_paths = std::cell::RefCell::new(std::collections::BTreeSet::new());
-                let mut stale_paths: Vec<PathBuf> = Vec::new();
-                let decision = classify_sibling(
-                    // Already synced to the absorbed tip — nothing to do.
-                    base_epoch == branch_oid.as_str(),
-                    || -> Result<SiblingProbe> {
-                        head = maw_git::GixRepo::open(&ws_path)
-                            .ok()
-                            .and_then(|r| r.rev_parse_opt("HEAD").ok().flatten())
-                            .map(|h| h.to_string());
-                        let inspected = dirty_paths_in_workspace(&ws_path).with_context(|| {
-                            format!(
-                                "cannot inspect sibling workspace '{}' for local edits; refusing \
-                                 automatic FF absorb",
-                                ws.name
-                            )
-                        })?;
-                        *dirty_paths.borrow_mut() = inspected;
-                        Ok(SiblingProbe {
-                            // bn-302v: an unreadable HEAD fails closed
-                            // (SkipUnreadableHead), clean or dirty.
-                            head: match &head {
-                                None => SiblingHead::Unreadable,
-                                Some(h) if *h == base_epoch => SiblingHead::AtBase,
-                                Some(_) => SiblingHead::Ahead,
-                            },
-                            dirty: !dirty_paths.borrow().is_empty(),
-                        })
-                    },
-                    // bn-mq3b: a dirty FF sibling is safe to advance ONLY when
-                    // none of its uncommitted paths changed between its HEAD
-                    // and the absorb target. `ff_paths` (the global
-                    // epoch..branch diff) is too narrow to prove this: a
-                    // sibling more than one epoch behind can be dirty in a path
-                    // that changed in an EARLIER epoch — inside its own
-                    // HEAD..target diff but outside `ff_paths`. On overlap,
-                    // leave it stale instead of stranding the content behind a
-                    // moved HEAD.
-                    || {
-                        stale_paths = ff_dirty_stale_conflict(
-                            &ws_path,
-                            &ws.name,
-                            branch_oid,
-                            &dirty_paths.borrow(),
-                        );
-                        !stale_paths.is_empty()
-                    },
-                )?;
-                if decision == SiblingDecision::AlreadySynced {
-                    continue;
-                }
-                // bn-2fto: remembered for the op-log entry this absorb writes
-                // (`maw ws history <ws>` must show the FF-absorb advance/skip).
-                let head_before = head.unwrap_or_else(|| base_epoch.clone());
-                candidates.push(SiblingCandidate {
-                    name: ws.name.clone(),
-                    ws_path,
-                    decision,
-                    stale_paths,
-                    base_epoch,
-                    head_before,
-                });
-            }
-
-            // A committed-ahead + dirty sibling blocks the absorb. Bail BEFORE
-            // any ref/HEAD mutation so nothing is left half-moved.
-            let decisions: Vec<SiblingDecision> = candidates.iter().map(|c| c.decision).collect();
-            if let AbsorbVerdict::Block { blocked } = absorb_verdict(&decisions) {
-                let names: Vec<String> = blocked
-                    .into_iter()
-                    .map(|i| candidates[i].name.clone())
-                    .collect();
-                return bail_diverged(&names);
-            }
-            let classes: Vec<SiblingClass> = candidates
-                .into_iter()
-                .map(|c| {
-                    let plan = match c.decision {
-                        SiblingDecision::Replay => SiblingPlan::Replay {
-                            base_epoch: c.base_epoch.clone(),
-                        },
-                        SiblingDecision::SkipStaleDirty => SiblingPlan::SkipStaleDirty {
-                            stale_paths: c.stale_paths,
-                        },
-                        SiblingDecision::FastForward => SiblingPlan::FastForward,
-                        SiblingDecision::SkipUnreadableHead => SiblingPlan::SkipUnreadableHead,
-                        SiblingDecision::AlreadySynced | SiblingDecision::BlockAbsorb => {
-                            unreachable!("filtered above: synced skipped, block bailed")
-                        }
-                    };
-                    SiblingClass {
-                        name: c.name,
-                        ws_path: c.ws_path,
-                        plan,
-                        base_epoch: c.base_epoch,
-                        head_before: c.head_before,
-                    }
-                })
-                .collect();
-
-            let mut notes: Vec<String> = Vec::new();
-            let trigger = format!(
-                "absorb:ff({}..{})",
-                &epoch_oid.as_str()[..12],
-                &branch_oid.as_str()[..12]
-            );
-
-            // Replay committed-ahead siblings FIRST, before advancing the
-            // global epoch. A replay failure aborts the absorb cleanly: the
-            // global epoch is still untouched and every already-replayed
-            // sibling is in a coherent rebased state (its own epoch ref and
-            // HEAD both landed on the absorbed tip), so a merge retry simply
-            // sees them up to date. No sibling is ever left half-moved.
-            for c in &classes {
-                if let SiblingPlan::Replay { base_epoch } = &c.plan {
-                    // bn-2rnq TEST-ONLY fault injection. When
-                    // MAW_INVARIANT_FAULT=ff-absorb-skip-replay is set, reproduce
-                    // the exact bn-rah2 data-loss bug: skip the guarded replay and
-                    // raw-move the committed-ahead sibling's HEAD to the absorbed
-                    // tip, orphaning its commit. This exists solely to prove the
-                    // Prime-Invariant auditor catches a reintroduced regression.
-                    // Compiled out of release binaries (debug_assertions gate):
-                    // an env-triggered loss injector must never ship live.
-                    if cfg!(debug_assertions)
-                        && std::env::var("MAW_INVARIANT_FAULT").as_deref()
-                            == Ok("ff-absorb-skip-replay")
-                    {
-                        if let Ok(repo) = maw_git::GixRepo::open(&c.ws_path) {
-                            let _ = repo.checkout_detach(branch_git, &c.ws_path);
-                        }
-                        let _ = maw_core::refs::write_ref(
-                            root,
-                            &maw_core::refs::workspace_epoch_ref(&c.name),
-                            branch_oid,
-                        );
-                        notes.push(format!("  {}: [FAULT] skipped replay (test)", c.name));
-                        continue;
-                    }
-                    match super::sync::rebase::rebase_sibling_for_absorb(
-                        root,
-                        &c.name,
-                        base_epoch,
-                        branch_oid.as_str(),
-                        &c.ws_path,
-                        0, // header count only (suppressed: print = false)
-                        &trigger,
-                    ) {
-                        Ok(outcome) => {
-                            notes.push(format!(
-                                "  {}: replayed {} commit(s) onto absorbed epoch",
-                                c.name, outcome.replayed
-                            ));
-                            // bn-3gba: only committed-ahead siblings that were
-                            // proven CLEAN reach the Replay plan (dirty ones
-                            // block the absorb above), so a conflict-free
-                            // replay with the worktree updated must end clean
-                            // at the new HEAD. Assert it; skip when the replay
-                            // produced conflicts (conflict-as-data) or left the
-                            // worktree deliberately untouched.
-                            if outcome.conflicts == 0 && outcome.worktree_updated {
-                                super::materialize_verify::verify_clean_materialization(
-                                    root,
-                                    &c.name,
-                                    &c.ws_path,
-                                    super::materialize_verify::MaterializeOp::FfAbsorbReplay,
-                                );
-                            }
-                        }
-                        Err(e) => {
-                            tracing::warn!(
-                                workspace = %c.name,
-                                error = %e,
-                                "FF absorb: sibling replay failed; aborting absorb"
-                            );
-                            return bail_diverged(std::slice::from_ref(&c.name));
-                        }
-                    }
-                }
-            }
-
-            // All risky work done — now commit the epoch advance.
-            maw_core::refs::write_epoch_current(root, branch_oid)
-                .map_err(|e| anyhow::anyhow!("failed to advance epoch ref: {e}"))?;
-
-            // FF-path siblings: advance the per-workspace epoch ref to the new
-            // tip (keeps `is_stale = base_epoch == current_epoch` consistent so
-            // the next gate doesn't re-block the merge we just unblocked) and
-            // materialize the absorbed paths into the worktree. The predicate
-            // proved any dirty paths are disjoint from `ff_paths`, so this
-            // cannot clobber local edits; the HEAD move now goes through the
-            // guarded `set_head` primitive (bn-8flz invariant).
-            for c in &classes {
-                // bn-mq3b: a dirty sibling whose uncommitted edits are stale
-                // against the absorbed tip is left EXACTLY where it is — no
-                // epoch-ref move, no HEAD move, no materialization. It stays
-                // stale relative to the new global epoch (like auto-rebase's
-                // SkippedDirty), so the standard dirty guards protect it and a
-                // later `maw ws sync` performs a real 3-way rebase. Advancing
-                // it here would silently drop the epoch's hunks in those paths.
-                if let SiblingPlan::SkipStaleDirty { stale_paths } = &c.plan {
-                    notes.push(format!(
-                        "  {}: left stale (NOT fast-forwarded) \u{2014} {} uncommitted path(s) \
-                         also changed in the absorbed epoch(s): {} \u{2014} \
-                         commit or stash them, then run: maw ws sync {}",
-                        c.name,
-                        stale_paths.len(),
-                        stale_paths
-                            .iter()
-                            .take(5)
-                            .map(|p| p.display().to_string())
-                            .collect::<Vec<_>>()
-                            .join(", "),
-                        c.name
-                    ));
-                    // bn-2fto: the skip is invisible in `maw ws history`
-                    // otherwise — the field report's third Expected item. Record
-                    // it so an agent can see WHY its workspace stayed behind.
-                    record_ff_absorb_skip_op(
-                        root,
-                        &c.name,
-                        &c.base_epoch,
-                        branch_oid,
-                        stale_paths,
-                        &trigger,
-                    );
-                    continue;
-                }
-                if matches!(c.plan, SiblingPlan::SkipUnreadableHead) {
-                    notes.push(format!(
-                        "  {}: left stale (NOT fast-forwarded) \u{2014} its HEAD could not be \
-                         read, so committed work ahead of its base cannot be ruled out; \
-                         nothing was moved \u{2014} check: git -C {} status, then run: \
-                         maw ws sync {}",
-                        c.name,
-                        c.ws_path.display(),
-                        c.name
-                    ));
-                    continue;
-                }
-                if matches!(c.plan, SiblingPlan::FastForward) {
-                    // bn-302v (was the bn-3ppf Stateright residuals, see
-                    // crates/maw-assurance/tests/formal_model.rs):
-                    // * B: take the sibling's rebase lock (try-lock; a held
-                    //   lock means another maw process is rewriting it, so
-                    //   skip it like auto-rebase's SkippedInUse) and RE-CHECK
-                    //   HEAD and the dirty set under it, immediately before
-                    //   writing. The classification-time dirty snapshot is
-                    //   never used for the write.
-                    // * A: materialize, then CAS-move HEAD (under git's own
-                    //   HEAD.lock, so a racing `git commit` either lands first
-                    //   and fails the CAS or fails itself), and ONLY THEN
-                    //   write the sibling epoch ref (the snapshot diff base).
-                    //   A crash or failure at any earlier point leaves the ref
-                    //   at the old base: the sibling is merely stale, never
-                    //   "ref new, files old" (which the next merge would turn
-                    //   into a silent revert of the absorbed range).
-                    // Residual window: an agent file write between the
-                    // re-check and a path's materialization, or a HEAD move
-                    // by a tool that bypasses HEAD.lock, is not excluded
-                    // (agents take no maw lock).
-                    let _ = maw::fp!("FP_FF_ABSORB_BEFORE_SIBLING_LOCK");
-                    let prepared = match ff_advance_prepare(
-                        root,
-                        &c.name,
-                        &c.ws_path,
-                        &c.head_before,
-                        branch_oid,
-                        &ff_paths,
-                    ) {
-                        Ok(p) => p,
-                        Err(skip) => {
-                            notes.push(format!(
-                                "  {}: left stale (NOT fast-forwarded) \u{2014} {} \u{2014} \
-                                 run: maw ws sync {}",
-                                c.name, skip.reason, c.name
-                            ));
-                            if !skip.stale_paths.is_empty() {
-                                record_ff_absorb_skip_op(
-                                    root,
-                                    &c.name,
-                                    &c.base_epoch,
-                                    branch_oid,
-                                    &skip.stale_paths,
-                                    &trigger,
-                                );
-                            }
-                            continue;
-                        }
-                    };
-                    let dirty_paths = &prepared.dirty_paths;
-                    let dirty = !dirty_paths.is_empty();
-                    let ff_sync = match sync_ff_paths_in_worktree(
-                        &c.ws_path,
-                        &c.name,
-                        prepared.expected_head,
-                        branch_oid,
-                        &ff_paths,
-                        dirty_paths,
-                    ) {
-                        Ok(sync) => sync,
-                        Err(reason) => {
-                            notes.push(format!(
-                                "  {}: left stale (NOT fast-forwarded) \u{2014} {reason}; its \
-                                 epoch ref was not moved \u{2014} run: maw ws sync {}",
-                                c.name, c.name
-                            ));
-                            continue;
-                        }
-                    };
-                    // bn-302v: HEAD is at the absorbed tip; the epoch ref
-                    // follows LAST. A failure here leaves the ref BEHIND HEAD
-                    // (the safe direction: the workspace reads as stale).
-                    let ref_result =
-                        maw::fp!("FP_FF_ABSORB_BEFORE_SIBLING_EPOCH_REF").and_then(|()| {
-                            maw_core::refs::write_ref(
-                                root,
-                                &maw_core::refs::workspace_epoch_ref(&c.name),
-                                branch_oid,
-                            )
-                            .map_err(|e| anyhow::anyhow!("{e}"))
-                        });
-                    if let Err(e) = ref_result {
-                        tracing::warn!(
-                            workspace = %c.name,
-                            error = %e,
-                            "FF absorb: HEAD advanced but the workspace epoch ref write failed"
-                        );
-                        notes.push(format!(
-                            "  {}: WARNING: HEAD advanced but its epoch ref could not be \
-                             written ({e}); the workspace reads as stale \u{2014} run: \
-                             maw ws sync {}",
-                            c.name, c.name
-                        ));
-                    }
-                    if ff_sync.index_not_reset {
-                        notes.push(format!(
-                            "  {}: WARNING: the index could not be reset to the new HEAD \
-                             \u{2014} run: git -C {} reset (before committing)",
-                            c.name,
-                            c.ws_path.display()
-                        ));
-                    }
-                    // bn-3gba: a sibling that was CLEAN before the FF-absorb
-                    // must be clean at the absorbed tip afterwards. Assert it;
-                    // `sync_ff_paths_in_worktree` only materializes the paths
-                    // in the global `epoch..branch` range, so a sibling whose
-                    // own base epoch predates `epoch_oid` can legitimately be
-                    // left short — the repair completes it from HEAD.
-                    //
-                    // DELIBERATELY skipped for `dirty: true`: the FF-absorb
-                    // safety predicate PROVED those uncommitted edits are
-                    // disjoint from the FF range and preserves them on purpose.
-                    // Asserting there would make the repair destroy real work.
-                    if !dirty {
-                        super::materialize_verify::verify_clean_materialization(
-                            root,
-                            &c.name,
-                            &c.ws_path,
-                            super::materialize_verify::MaterializeOp::FfAbsorbFastForward,
-                        );
-                    }
-                    notes.push(if dirty {
-                        format!(
-                            "  {}: fast-forwarded to absorbed epoch (uncommitted edits preserved)",
-                            c.name
-                        )
-                    } else {
-                        format!("  {}: fast-forwarded to absorbed epoch", c.name)
-                    });
-                    // bn-p3m9: this workspace was more than one epoch behind
-                    // the branch tip, so the absorbed range alone would have
-                    // left stale blobs behind a HEAD that claims otherwise.
-                    // Say so — a silent extra refresh is how the original bug
-                    // stayed invisible for a whole session.
-                    if ff_sync.extra_refreshed > 0 {
-                        notes.push(format!(
-                            "  {}: refreshed {} path(s) from earlier epoch(s) \
-                             (workspace was more than one epoch behind)",
-                            c.name, ff_sync.extra_refreshed
-                        ));
-                    }
-                    if !ff_sync.extra_skipped_dirty.is_empty() {
-                        notes.push(format!(
-                            "  {}: WARNING: {} locally-edited path(s) are stale against the \
-                             absorbed epoch and were NOT refreshed: {} \u{2014} \
-                             commit or stash them, then run: maw ws sync {}",
-                            c.name,
-                            ff_sync.extra_skipped_dirty.len(),
-                            ff_sync
-                                .extra_skipped_dirty
-                                .iter()
-                                .take(5)
-                                .map(|p| p.display().to_string())
-                                .collect::<Vec<_>>()
-                                .join(", "),
-                            c.name
-                        ));
-                    }
-                    // bn-2fto: an FF-absorb advance moves the sibling's HEAD and
-                    // epoch ref behind the agent's back. Until now nothing
-                    // recorded it, so `maw ws history <ws>` jumped straight from
-                    // `[create]` to whatever came next and the advance was
-                    // untraceable. Record it as a zero-replay rebase (exactly
-                    // what the `Rebase` payload documents for the fast-forward
-                    // path) with the `absorb:ff(..)` trigger the replay path
-                    // already uses.
-                    let head_after = maw_git::GixRepo::open(&c.ws_path)
-                        .ok()
-                        .and_then(|r| r.rev_parse_opt("HEAD").ok().flatten())
-                        .map_or_else(|| branch_oid.as_str().to_owned(), |h| h.to_string());
-                    if head_after != c.head_before {
-                        record_ff_absorb_advance_op(
-                            root,
-                            &c.name,
-                            &c.base_epoch,
-                            branch_oid.as_str(),
-                            &c.head_before,
-                            &head_after,
-                            &trigger,
-                        );
-                    }
-                }
-            }
-
-            // Also advance the target's per-workspace epoch ref. Otherwise
-            // the merge's snapshot-replay anchor logic uses the stale ref,
-            // treats the FF range as "uncommitted local edits", and double-
-            // applies it onto the merge result — silent corruption (bn-3r8s).
-            // The non-target loop above advanced sibling refs; the target
-            // needs the same treatment.
-            let target_epoch_ref = maw_core::refs::workspace_epoch_ref(target_workspace_name);
-            if let Err(e) = maw_core::refs::write_ref(root, &target_epoch_ref, branch_oid) {
-                tracing::warn!(
-                    workspace = %target_workspace_name,
-                    error = %e,
-                    "failed to advance target workspace epoch ref after FF absorb"
-                );
-            }
-
-            // Fast-forward the target workspace's worktree to the new branch
-            // tip. Without this, the merge BUILD/COMMIT pipeline would later
-            // diff the target worktree against the (post-absorb) epoch,
-            // observe the FF range as a "missing" delta, and replay it as a
-            // snapshot — overwriting the legitimate upstream content. Safety
-            // for this is guaranteed by the predicate: the target's dirty
-            // paths (if any) were already proven disjoint from the FF range.
-            sync_target_worktree_to_epoch(
-                &maw_core::model::layout::LayoutFlavor::detect_with_env(root)
-                    .default_target_path(root, target_workspace_name),
-                target_workspace_name,
-                branch_oid,
-            );
-
-            eprintln!(
-                "Absorbed {count} upstream commit(s) into epoch ({}..{}).",
-                &epoch_oid.as_str()[..12],
-                &branch_oid.as_str()[..12]
-            );
-            for note in &notes {
-                eprintln!("{note}");
-            }
-            Ok(FfReconcile::Absorbed {
-                new_epoch: branch_oid.clone(),
-                count,
-            })
-        }
-    }
+    let count = repo
+        .walk_commits(epoch_git, branch_git, false)
+        .map_or(0, |walk| walk.len());
+    Ok(Some(Absorb {
+        epoch: epoch_oid.clone(),
+        branch: branch_oid.clone(),
+        count,
+    }))
 }
 
-/// Paths in `ws_path`'s worktree whose content differs from the index/HEAD
-/// (modified, added, deleted, or untracked-but-not-ignored).
-///
-/// Used by the FF-absorb safety check to identify paths that a hard checkout
-/// of the FF range would clobber. Errors propagate so callers refuse the
-/// absorb before any epoch, workspace ref, HEAD, index, or worktree mutation.
-fn dirty_paths_in_workspace(ws_path: &Path) -> Result<std::collections::BTreeSet<PathBuf>> {
-    use std::collections::BTreeSet;
+/// Advance the epoch to the commits of [`plan_absorb`], and the merge target's
+/// worktree with it. The caller holds the epoch lock.
+fn absorb(root: &Path, target_workspace_name: &str, absorb: &Absorb) -> Result<()> {
+    #[cfg(debug_assertions)]
+    raw_move_workspaces_for_test(root, &absorb.branch);
 
-    let repo = maw_git::GixRepo::open(ws_path).map_err(|error| {
-        anyhow::anyhow!(
-            "failed to open workspace at {} for dirty-path inspection: {error}",
-            ws_path.display()
-        )
-    })?;
-    let entries = repo.status().map_err(|error| {
-        anyhow::anyhow!(
-            "failed to inspect workspace status at {}: {error}",
-            ws_path.display()
-        )
-    })?;
-    let mut paths = BTreeSet::new();
-    for entry in entries {
-        // Modified/Added/Deleted/Untracked/Renamed all flag the path as dirty
-        // for the FF-absorb safety predicate. Renames only surface the new
-        // path here; this loses the legacy "include old name" behaviour, but
-        // FF-absorb only ever cares about the *current* worktree state — a
-        // rename's old path is no longer present and so cannot collide with
-        // the absorbed range.
-        paths.insert(PathBuf::from(entry.path));
+    maw_core::refs::write_epoch_current(root, &absorb.branch)
+        .map_err(|e| anyhow::anyhow!("failed to advance epoch ref: {e}"))?;
+
+    // Also advance the target's per-workspace epoch ref. Otherwise
+    // the merge's snapshot-replay anchor logic uses the stale ref,
+    // treats the FF range as "uncommitted local edits", and double-
+    // applies it onto the merge result — silent corruption (bn-3r8s).
+    let target_epoch_ref = maw_core::refs::workspace_epoch_ref(target_workspace_name);
+    if let Err(e) = maw_core::refs::write_ref(root, &target_epoch_ref, &absorb.branch) {
+        tracing::warn!(
+            workspace = %target_workspace_name,
+            error = %e,
+            "failed to advance target workspace epoch ref after FF absorb"
+        );
     }
-    Ok(paths)
+
+    // Fast-forward the target workspace's worktree to the new branch
+    // tip. Without this, the merge BUILD/COMMIT pipeline would later
+    // diff the target worktree against the (post-absorb) epoch,
+    // observe the FF range as a "missing" delta, and replay it as a
+    // snapshot — overwriting the legitimate upstream content. Safety
+    // for this is guaranteed by the plan: the target's dirty
+    // paths (if any) were already proven disjoint from the FF range.
+    sync_target_worktree_to_epoch(
+        &maw_core::model::layout::LayoutFlavor::detect_with_env(root)
+            .default_target_path(root, target_workspace_name),
+        target_workspace_name,
+        &absorb.branch,
+    );
+
+    eprintln!(
+        "Absorbed {} upstream commit(s) into epoch ({}..{}).",
+        absorb.count,
+        &absorb.epoch.as_str()[..12],
+        &absorb.branch.as_str()[..12]
+    );
+    Ok(())
+}
+
+/// bn-2rnq TEST-ONLY fault injection. When
+/// `MAW_INVARIANT_FAULT=ff-absorb-skip-replay` is set, reproduce the exact
+/// bn-rah2 data-loss bug: raw-move the HEAD of every workspace with commits to
+/// the absorbed tip, orphaning them. This exists solely to prove the
+/// Prime-Invariant auditor catches a reintroduced regression. Compiled out of
+/// release binaries: an env-triggered loss injector must never ship live.
+#[cfg(debug_assertions)]
+fn raw_move_workspaces_for_test(root: &Path, tip: &GitOid) {
+    if std::env::var("MAW_INVARIANT_FAULT").as_deref() != Ok("ff-absorb-skip-replay") {
+        return;
+    }
+    let (Ok(backend), Ok(tip_git)) = (get_backend(), tip.as_str().parse()) else {
+        return;
+    };
+    for info in backend.list().unwrap_or_default() {
+        let Ok(repo) = maw_git::GixRepo::open(&info.path) else {
+            continue;
+        };
+        let head = repo.rev_parse("HEAD").map(|oid| oid.to_string());
+        if head.is_ok_and(|head| head != info.epoch.as_str()) {
+            let _ = repo.checkout_detach(tip_git, &info.path);
+            let epoch_ref = maw_core::refs::workspace_epoch_ref(info.id.as_str());
+            let _ = maw_core::refs::write_ref(root, &epoch_ref, tip);
+        }
+    }
 }
 
 /// Materialize one tree blob into the worktree **preserving its git mode**.
@@ -4343,710 +4157,15 @@ fn ff_materialize_blob(
     super::materialize_verify::materialize_blob_with_mode(full, mode, content)
 }
 
-/// Materialize (or delete) one FF-absorbed path in `ws_path` from
-/// `target_git`'s tree, preserving its git mode. Best-effort: every failure
-/// is logged and swallowed (the merge re-snapshots before BUILD).
-fn ff_apply_one_path(
-    ws_repo: &maw_git::GixRepo,
-    target_attrs: Option<&maw_lfs::AttrsMatcher>,
-    ws_name: &str,
-    ws_path: &Path,
-    target_git: maw_git::GitOid,
-    rel: &Path,
-) {
-    let full = ws_path.join(rel);
-    let Some(rel_str) = rel.to_str() else {
-        tracing::warn!(
-            workspace = %ws_name,
-            path = %rel.display(),
-            "FF absorb: skipping non-UTF-8 path"
-        );
-        return;
-    };
-    // read_blob_at_path yields the entry mode so we can materialize
-    // symlinks and the executable bit faithfully — a plain `fs::write`
-    // corrupts both (see `ff_materialize_blob`).
-    match ws_repo.read_blob_at_path(target_git, rel_str) {
-        Ok(Some((mode, _oid, content))) => {
-            let content = if matches!(
-                mode,
-                maw_git::EntryMode::Blob | maw_git::EntryMode::BlobExecutable
-            ) {
-                match super::lfs_materialize::smudge_content(
-                    ws_repo,
-                    target_attrs,
-                    rel_str,
-                    &content,
-                ) {
-                    Ok(Some(real_content)) => real_content,
-                    Ok(None) => content,
-                    Err(error) => {
-                        tracing::warn!(
-                            workspace = %ws_name,
-                            path = %rel.display(),
-                            error = %error,
-                            "FF absorb: LFS smudge unavailable; retaining pointer"
-                        );
-                        content
-                    }
-                }
-            } else {
-                content
-            };
-            if let Some(parent) = full.parent()
-                && let Err(e) = std::fs::create_dir_all(parent)
-            {
-                tracing::warn!(
-                    workspace = %ws_name,
-                    path = %rel.display(),
-                    error = %e,
-                    "FF absorb: mkdir failed"
-                );
-                return;
-            }
-            if let Err(e) = ff_materialize_blob(&full, mode, &content) {
-                tracing::warn!(
-                    workspace = %ws_name,
-                    path = %rel.display(),
-                    error = %e,
-                    "FF absorb: write failed"
-                );
-            }
-        }
-        Ok(None) => {
-            // Path was deleted at target_oid; remove from worktree.
-            // Use symlink_metadata().is_ok() (not exists(), which follows
-            // symlinks and reports false for a *dangling* link): the
-            // `git reset --keep` / `git checkout` this replaced removed a
-            // stale (possibly broken) symlink, and leaving one behind lets
-            // the next merge snapshot re-inject it as an untracked add,
-            // undoing the epoch deletion. Matches `stash_apply` /
-            // `ff_materialize_blob`.
-            if full.symlink_metadata().is_ok()
-                && let Err(e) = std::fs::remove_file(&full)
-            {
-                tracing::warn!(
-                    workspace = %ws_name,
-                    path = %rel.display(),
-                    error = %e,
-                    "FF absorb: unlink failed"
-                );
-            }
-        }
-        Err(e) => {
-            tracing::warn!(
-                workspace = %ws_name,
-                path = %rel.display(),
-                error = %e,
-                "FF absorb: read blob at target failed"
-            );
-        }
-    }
-}
-
 /// Best-effort fast-forward of the merge target's worktree to a new commit
 /// after an FF absorb.
 ///
 /// On entry the worktree is detached at the pre-absorb epoch and may have
 /// uncommitted edits to paths the FF-absorb safety predicate has already
-/// proven disjoint from the FF range. Use `git checkout <oid> -- <path>` for
-/// every absorbed path to update only those paths, then move HEAD to the new
-/// commit so the workspace tracks the absorbed tip. Failures are logged but
-/// non-fatal: the merge can still proceed because the merge engine
-/// re-snapshots the target before BUILD.
-/// What [`sync_ff_paths_in_worktree`] actually did, so the caller can report
-/// the parts that are not implied by "fast-forwarded to absorbed epoch".
-#[derive(Debug, Default)]
-struct FfWorktreeSync {
-    /// Paths outside the absorbed range that were stale in this worktree and
-    /// had to be refreshed (bn-p3m9). Non-zero means the workspace was more
-    /// than one epoch behind the branch tip.
-    extra_refreshed: usize,
-    /// Stale-but-locally-edited paths outside the absorbed range. These are
-    /// NOT touched — the local edit wins — but the workspace is left with a
-    /// worktree that does not match its new HEAD, so the caller must say so.
-    extra_skipped_dirty: Vec<PathBuf>,
-    /// bn-302v: HEAD moved but the index could not be reset to it. The
-    /// caller warns: a `git commit` of that index would revert the range.
-    index_not_reset: bool,
-}
-
-/// bn-302v: a fast-forward sibling that passed the re-check under its lock.
-struct FfPrepared {
-    /// The sibling's rebase lock, held until the advance (materialize, HEAD
-    /// CAS, epoch ref, verify) is finished.
-    _lock: super::sync::lock::WorkspaceRebaseLock,
-    /// HEAD as classified; the HEAD CAS expects it.
-    expected_head: maw_git::GitOid,
-    /// The dirty set re-read under the lock. Materialization never writes a
-    /// path that conflicts with it.
-    dirty_paths: std::collections::BTreeSet<PathBuf>,
-}
-
-/// bn-302v: why an FF sibling was left stale at the re-check.
-struct FfSkip {
-    reason: String,
-    /// Non-empty when the skip is a stale-dirty overlap (recorded in the
-    /// workspace op log like the classification-time bn-mq3b skip).
-    stale_paths: Vec<PathBuf>,
-}
-
-/// bn-302v: take the FF sibling's rebase lock and re-check it immediately
-/// before it is written.
-///
-/// Re-runs the pure, Kani-verified [`classify_sibling`] on FRESH facts, with
-/// the classification-time HEAD as the base: a HEAD that moved (a concurrent
-/// commit) reads as committed-ahead, an unreadable HEAD fails closed, and a
-/// new uncommitted edit to any path the advance would write (the sibling's
-/// own HEAD..target delta plus the global FF range) is a stale-dirty
-/// overlap. Only [`SiblingDecision::FastForward`] proceeds; everything else
-/// leaves the sibling exactly in place.
-///
-/// A held lock (another maw process is rewriting this workspace) is a skip,
-/// like the auto-rebase's `SkippedInUse`.
-fn ff_advance_prepare(
-    root: &Path,
-    ws_name: &str,
-    ws_path: &Path,
-    expected_head: &str,
-    branch_oid: &GitOid,
-    ff_paths: &std::collections::BTreeSet<PathBuf>,
-) -> std::result::Result<FfPrepared, FfSkip> {
-    let skip = |reason: String| FfSkip {
-        reason,
-        stale_paths: Vec::new(),
-    };
-    let lock = match super::sync::lock::WorkspaceRebaseLock::try_acquire(root, ws_name) {
-        Ok(Some(lock)) => lock,
-        Ok(None) => {
-            return Err(skip(
-                "in use by another maw process (its rebase lock is held)".to_owned(),
-            ));
-        }
-        Err(e) => return Err(skip(format!("cannot take its rebase lock: {e}"))),
-    };
-    let expected: maw_git::GitOid = expected_head
-        .parse()
-        .map_err(|e| skip(format!("invalid classified HEAD {expected_head}: {e}")))?;
-    let target_git: maw_git::GitOid = branch_oid
-        .as_str()
-        .parse()
-        .map_err(|e| skip(format!("invalid absorb target: {e}")))?;
-    let repo = maw_git::GixRepo::open(ws_path)
-        .map_err(|e| skip(format!("cannot open the workspace repo: {e}")))?;
-    let head = repo.rev_parse_opt("HEAD").ok().flatten();
-    let dirty = dirty_paths_in_workspace(ws_path)
-        .map_err(|e| skip(format!("cannot inspect it for local edits: {e:#}")))?;
-
-    let mut stale_paths: Vec<PathBuf> = Vec::new();
-    let Ok(decision) = classify_sibling::<std::convert::Infallible>(
-        false,
-        || {
-            Ok(SiblingProbe {
-                head: match head {
-                    None => SiblingHead::Unreadable,
-                    Some(h) if h == expected => SiblingHead::AtBase,
-                    Some(_) => SiblingHead::Ahead,
-                },
-                dirty: !dirty.is_empty(),
-            })
-        },
-        || {
-            let delta = ff_own_stale_paths(&repo, ws_name, target_git).map(|mut own| {
-                for p in ff_paths {
-                    if !own.contains(p) {
-                        own.push(p.clone());
-                    }
-                }
-                own
-            });
-            stale_paths = maw_core::merge::ff_plan::stale_dirty_filter(delta, &dirty);
-            !stale_paths.is_empty()
-        },
-    );
-    match decision {
-        SiblingDecision::FastForward => Ok(FfPrepared {
-            _lock: lock,
-            expected_head: expected,
-            dirty_paths: dirty,
-        }),
-        SiblingDecision::SkipStaleDirty => Err(FfSkip {
-            reason: format!(
-                "{} uncommitted path(s) edited after classification also change in the \
-                 absorbed epoch(s): {} \u{2014} commit or stash them",
-                stale_paths.len(),
-                stale_paths
-                    .iter()
-                    .take(5)
-                    .map(|p| p.display().to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-            stale_paths,
-        }),
-        SiblingDecision::SkipUnreadableHead => Err(skip(
-            "its HEAD became unreadable after classification".to_owned(),
-        )),
-        SiblingDecision::AlreadySynced | SiblingDecision::Replay | SiblingDecision::BlockAbsorb => {
-            Err(skip(format!(
-                "its HEAD moved after classification ({} -> {}): a concurrent commit landed",
-                &expected_head[..expected_head.len().min(12)],
-                head.map_or_else(|| "?".to_owned(), |h| h.to_string()[..12].to_owned())
-            )))
-        }
-    }
-}
-
-/// Update a non-target workspace's worktree to reflect an absorbed FF range.
-///
-/// Two coordinated updates happen:
-///
-/// 1. Every path whose blob differs between the workspace's own `HEAD` tree
-///    and `target_oid`'s tree is materialised from the target tree.
-/// 2. The worktree's `HEAD` is rewritten to point at `target_oid`, leaving
-///    the index reset to match. Without this step, downstream merge
-///    helpers that compare workspace `HEAD` to the (now-advanced) epoch
-///    would treat the workspace as having committed work — and read blobs
-///    from `HEAD:<path>` rather than the working copy, dropping
-///    uncommitted edits.
-///
-/// bn-p3m9: step 1 used to materialise only `ff_paths` — the delta of the
-/// GLOBAL pre-absorb epoch against the branch tip. That is correct only when
-/// the sibling's own baseline equals the global pre-absorb epoch. A sibling
-/// that is more than one epoch behind (e.g. the epoch was advanced by `maw
-/// epoch sync` after a direct trunk commit, which does not touch live
-/// workspaces) never got the paths in `ws_HEAD..pre_absorb_epoch` written,
-/// yet step 2 still moved its HEAD and index to the tip. Those paths then sat
-/// in the worktree holding the OLD blobs, and `git status` showed them as a
-/// local revert of the skipped commit — silent working-tree corruption. The
-/// path set is now derived from this workspace's own HEAD, exactly like
-/// [`sync_target_worktree_to_epoch`] already does for the merge target.
-///
-/// The FF-absorb safety predicate only proved that dirty paths are disjoint
-/// from `ff_paths`, so paths outside that range may carry genuine local
-/// edits. Those are skipped (never clobbered) and reported back to the caller.
-///
-/// bn-302v: HEAD moves by compare-and-swap from `expected_head` and only
-/// after materialization. Any failure before the HEAD move returns `Err`
-/// with a reason; the caller then leaves the sibling's epoch ref at its old
-/// base (stale, never "ref new, files old"). The caller holds the sibling's
-/// rebase lock and passes the dirty set it re-read under that lock.
-#[expect(
-    clippy::too_many_lines,
-    reason = "bn-302v: materialize -> HEAD CAS -> index reset is one ordered sequence; splitting it hides the ordering"
-)]
-fn sync_ff_paths_in_worktree(
-    ws_path: &Path,
-    ws_name: &str,
-    expected_head: maw_git::GitOid,
-    target_oid: &GitOid,
-    ff_paths: &std::collections::BTreeSet<PathBuf>,
-    dirty_paths: &std::collections::BTreeSet<PathBuf>,
-) -> std::result::Result<FfWorktreeSync, String> {
-    let mut report = FfWorktreeSync::default();
-    if !ws_path.exists() {
-        return Err("the workspace directory is missing".to_owned());
-    }
-    if let Err(e) = maw::fp!("FP_FF_ABSORB_BEFORE_SIBLING_MATERIALIZE") {
-        tracing::warn!(workspace = %ws_name, error = %e, "FF absorb: materialize failed");
-        return Err(format!("materialize failed ({e}); nothing was written"));
-    }
-    let oid = target_oid.as_str();
-
-    // Open the workspace as its own gix repo (per-worktree git dir).
-    let ws_repo = match maw_git::GixRepo::open(ws_path) {
-        Ok(r) => r,
-        Err(e) => {
-            tracing::warn!(
-                workspace = %ws_name,
-                error = %e,
-                "failed to open workspace repo during FF absorb"
-            );
-            return Err(format!(
-                "cannot open the workspace repo ({e}); nothing was written"
-            ));
-        }
-    };
-
-    // maw-git OID for blob reads (the param is maw-core's String-backed
-    // GitOid; read_blob_at_path wants maw-git's byte-backed one).
-    let target_git: maw_git::GitOid = match oid.parse() {
-        Ok(o) => o,
-        Err(e) => {
-            tracing::warn!(
-                workspace = %ws_name,
-                error = %e,
-                "invalid target OID during FF absorb"
-            );
-            return Err(format!("invalid absorb target ({e}); nothing was written"));
-        }
-    };
-    let target_attrs = ws_repo.load_gitattributes_at_commit(oid);
-
-    // bn-p3m9: the authoritative path set is this workspace's own
-    // HEAD-tree → target-tree diff. `ff_paths` is kept as the floor (and as
-    // the fallback when HEAD or the diff is unreadable) so a read failure can
-    // only ever under-report, never regress the pre-fix behaviour.
-    let own_paths = ff_own_stale_paths(&ws_repo, ws_name, target_git);
-    let mut to_apply: std::collections::BTreeSet<PathBuf> = ff_paths.clone();
-    if let Some(own) = own_paths {
-        // bn-27n7: the pure, Kani-verified split. A dirty-conflicting path
-        // outside the absorbed range is never clobbered; the caller warns so
-        // the operator can run a real sync.
-        let split = maw_core::merge::ff_plan::split_own_delta(own, ff_paths, dirty_paths);
-        report.extra_refreshed += split.refresh.len();
-        report.extra_skipped_dirty.extend(split.skipped_dirty);
-        to_apply.extend(split.refresh);
-    }
-
-    if !to_apply.is_empty() {
-        // Materialize each stale path from the target tree. Paths inside the
-        // absorbed range were proven un-edited by the pre-FF safety
-        // predicate; paths outside it were filtered against the dirty set
-        // above. Either way this cannot clobber a local edit.
-        //
-        // Apply deletions deepest-first, then upserts shallowest-first. This
-        // order is required for directory/file transitions. For example, a
-        // target that replaces `shape/old.txt` with the file `shape` must
-        // remove the child before it can remove the now-empty directory and
-        // write the file. The opposite transition requires deleting the old
-        // `shape` file before creating `shape/new.txt` below it.
-        // bn-13aze: a directory holding ignored or untracked content (or an
-        // empty one) where the target has a file, or an ignored or untracked
-        // file where the target needs a directory, is kept: the target's
-        // entries at and under it are not written (they are committed in
-        // the target), and the conflict is reported below.
-        let kept_all = ws_repo
-            .directories_checkout_would_keep(target_git, ws_path)
-            .map_err(|e| {
-                format!("cannot tell which of its files to keep ({e}); nothing was written")
-            })?;
-        let at_or_under = |rel: &Path, k: &Path| rel == k || rel.starts_with(k);
-        let kept: Vec<PathBuf> = kept_all
-            .into_iter()
-            .filter(|k| to_apply.iter().any(|rel| at_or_under(rel, k)))
-            .collect();
-        // bn-k8848: recorded before HEAD moves. From then on the index holds
-        // the target's entries there, and without the record the next capture
-        // would read the user's entry as their deletion.
-        ws_repo
-            .note_kept_paths(&kept, target_git)
-            .map_err(|e| format!("cannot record the kept paths ({e}); nothing was written"))?;
-        let mut deletions = Vec::new();
-        let mut upserts = Vec::new();
-        for rel in to_apply {
-            let target_is_blob = rel.to_str().is_some_and(|rel_str| {
-                matches!(ws_repo.read_blob_at_path(target_git, rel_str), Ok(Some(_)))
-            });
-            if target_is_blob {
-                if kept.iter().any(|k| at_or_under(&rel, k)) {
-                    continue;
-                }
-                upserts.push(rel);
-            } else {
-                deletions.push(rel);
-            }
-        }
-        deletions.sort_by(|a, b| {
-            b.components()
-                .count()
-                .cmp(&a.components().count())
-                .then_with(|| a.cmp(b))
-        });
-        upserts.sort_by(|a, b| {
-            a.components()
-                .count()
-                .cmp(&b.components().count())
-                .then_with(|| a.cmp(b))
-        });
-        for rel in deletions.iter().chain(&upserts) {
-            ff_apply_one_path(
-                &ws_repo,
-                target_attrs.as_ref(),
-                ws_name,
-                ws_path,
-                target_git,
-                rel,
-            );
-        }
-        report_kept_paths(
-            ws_path,
-            ws_name,
-            "absorbed epoch",
-            &kept,
-            Some(&expected_head.to_string()),
-            oid,
-        );
-    }
-
-    // Move HEAD to the new epoch without touching the working tree (so
-    // uncommitted edits in disjoint paths survive), then align the index.
-    // bn-rah2: the guarded native `set_head` primitive (atomic write +
-    // reflog) replaces the old raw `std::fs::write(HEAD)` — no production
-    // HEAD movement outside guarded native primitives (bn-8flz).
-    // bn-302v: a compare-and-swap from the classified HEAD under git's own
-    // HEAD.lock, so a commit that landed after the re-check is never moved
-    // off. On failure the caller leaves the epoch ref at the old base.
-    let cas = maw::fp!("FP_FF_ABSORB_BEFORE_SIBLING_SETHEAD").and_then(|()| {
-        ws_repo
-            .set_head_detached_cas(expected_head, target_git)
-            .map_err(|e| anyhow::anyhow!("{e}"))
-    });
-    if let Err(e) = cas {
-        tracing::warn!(
-            workspace = %ws_name,
-            error = %e,
-            "FF absorb: HEAD compare-and-swap failed; sibling left stale"
-        );
-        return Err(format!(
-            "HEAD was not moved ({e}); absorbed paths already written into the \
-             worktree remain as uncommitted changes"
-        ));
-    }
-
-    // Re-open after HEAD rewrite so unstage_all() sees the new HEAD.
-    let ws_repo_post = match maw_git::GixRepo::open(ws_path) {
-        Ok(r) => r,
-        Err(e) => {
-            tracing::warn!(
-                workspace = %ws_name,
-                error = %e,
-                "failed to re-open workspace repo after FF HEAD rewrite"
-            );
-            report.index_not_reset = true;
-            return Ok(report);
-        }
-    };
-    if let Err(e) = ws_repo_post.unstage_all() {
-        tracing::warn!(
-            workspace = %ws_name,
-            error = %e,
-            "FF absorb: failed to reset the index to the new HEAD"
-        );
-        report.index_not_reset = true;
-    }
-    Ok(report)
-}
-
-/// bn-mq3b: the uncommitted paths in `ws_path` that ALSO changed between the
-/// workspace's own `HEAD` and the absorb target `branch_oid`.
-///
-/// A non-empty result means a fast-forward of this dirty sibling is UNSAFE:
-/// advancing HEAD to `branch_oid` would strand the stale worker content behind
-/// a HEAD that claims the new epoch, and the sibling's next commit would then
-/// silently revert the epoch's hunks in those paths (the bn-2fto data-loss
-/// class). The caller must leave such a sibling stale instead.
-///
-/// Fails CLOSED: when the stale set cannot be computed (unreadable HEAD/tree),
-/// every dirty path is returned so the caller never advances a dirty worktree
-/// it cannot prove safe. An empty result means the FF is provably safe — the
-/// dirty paths are disjoint from everything the absorb changes.
-fn ff_dirty_stale_conflict(
-    ws_path: &Path,
-    ws_name: &str,
-    branch_oid: &GitOid,
-    dirty: &std::collections::BTreeSet<PathBuf>,
-) -> Vec<PathBuf> {
-    if dirty.is_empty() {
-        return Vec::new();
-    }
-    let all_dirty = || dirty.iter().cloned().collect::<Vec<_>>();
-    let Ok(ws_repo) = maw_git::GixRepo::open(ws_path) else {
-        return all_dirty();
-    };
-    let Ok(target_git) = branch_oid.as_str().parse::<maw_git::GitOid>() else {
-        return all_dirty();
-    };
-    // `None` means the stale set could not be computed. bn-27n7: the pure
-    // filter fails closed by returning every dirty path so the caller never
-    // advances a dirty worktree it cannot prove safe.
-    maw_core::merge::ff_plan::stale_dirty_filter(
-        ff_own_stale_paths(&ws_repo, ws_name, target_git),
-        dirty,
-    )
-}
-
-/// bn-2fto: record an FF-absorb fast-forward of a sibling in its op log so
-/// `maw ws history <ws>` shows the advance.
-///
-/// The advance moves the sibling's epoch ref, HEAD and index while the agent is
-/// working in it. Nothing recorded it before, so history jumped from `[create]`
-/// straight to the agent's own later operations and the epoch transition was
-/// untraceable (field-report Expected item 3).
-///
-/// Reuses `OpPayload::Rebase` with zero replayed commits — the payload already
-/// documents that shape as "fast-forward path" — and the same `absorb:ff(..)`
-/// trigger string the FF-absorb *replay* path passes down to the rebase engine,
-/// so both halves of an absorb read identically in history.
-///
-/// Best-effort: a failure is logged and never aborts an absorb that already
-/// completed.
-fn record_ff_absorb_advance_op(
-    root: &Path,
-    ws_name: &str,
-    old_epoch: &str,
-    new_epoch: &str,
-    old_head: &str,
-    new_head: &str,
-    trigger: &str,
-) {
-    let Ok(ws_id) = WorkspaceId::new(ws_name) else {
-        return;
-    };
-    super::sync::rebase::record_rebase_op(
-        root, ws_name, &ws_id, old_epoch, new_epoch, old_head, new_head, 0, 0, trigger,
-    );
-}
-
-/// bn-2fto: record an FF-absorb sibling that was deliberately LEFT STALE
-/// (bn-mq3b's `SkipStaleDirty`) in its op log.
-///
-/// A skip is as important to see as an advance: the agent's workspace stayed
-/// behind the epoch on purpose, and `maw ws history <ws>` is where it should be
-/// able to find out why. `Annotate` (rather than a new `OpPayload` variant)
-/// keeps the oplog schema additive — an older maw reading a newer log still
-/// deserializes the entry, the same rationale
-/// [`super::materialize_verify`] uses for its repair records.
-///
-/// Best-effort: every failure is logged and none abort the absorb.
-fn record_ff_absorb_skip_op(
-    root: &Path,
-    ws_name: &str,
-    old_epoch: &str,
-    new_epoch: &GitOid,
-    stale_paths: &[PathBuf],
-    trigger: &str,
-) {
-    let Ok(ws_id) = WorkspaceId::new(ws_name) else {
-        return;
-    };
-    let previous_head = match read_head(root, &ws_id) {
-        Ok(h) => h,
-        Err(e) => {
-            tracing::warn!(
-                workspace = %ws_name,
-                error = %e,
-                "FF absorb: oplog head unreadable; skip annotation not recorded"
-            );
-            return;
-        }
-    };
-
-    let sample: Vec<String> = stale_paths
-        .iter()
-        .take(5)
-        .map(|p| p.display().to_string())
-        .collect();
-
-    let mut data: BTreeMap<String, serde_json::Value> = BTreeMap::new();
-    data.insert("bone".to_owned(), "bn-2fto".into());
-    data.insert("reason".to_owned(), "dirty-stale".into());
-    data.insert("old_epoch".to_owned(), old_epoch.into());
-    data.insert("new_epoch".to_owned(), new_epoch.as_str().into());
-    data.insert("trigger".to_owned(), trigger.into());
-    data.insert("stale_path_count".to_owned(), stale_paths.len().into());
-    data.insert(
-        "stale_paths".to_owned(),
-        serde_json::Value::from(
-            stale_paths
-                .iter()
-                .map(|p| serde_json::Value::from(p.display().to_string()))
-                .collect::<Vec<_>>(),
-        ),
-    );
-    data.insert(
-        "summary".to_owned(),
-        format!(
-            "left stale at {} (not fast-forwarded to {}): {} uncommitted path(s) also changed in \
-             the absorbed epoch(s): {}",
-            &old_epoch[..old_epoch.len().min(8)],
-            &new_epoch.as_str()[..new_epoch.as_str().len().min(8)],
-            stale_paths.len(),
-            sample.join(", ")
-        )
-        .into(),
-    );
-
-    let op = Operation {
-        parent_ids: previous_head.iter().cloned().collect(),
-        workspace_id: ws_id.clone(),
-        timestamp: super::now_timestamp_iso8601(),
-        payload: OpPayload::Annotate {
-            key: "ff-absorb-skipped".to_owned(),
-            data,
-        },
-    };
-
-    if let Err(e) =
-        append_operation_with_runtime_checkpoint(root, &ws_id, &op, previous_head.as_ref())
-    {
-        tracing::warn!(
-            workspace = %ws_name,
-            error = %e,
-            "FF absorb: failed to append skip annotation (non-fatal)"
-        );
-    }
-}
-
-/// bn-p3m9: paths whose blob differs between the workspace's own `HEAD` tree
-/// and `target_git`'s tree — the set that actually has to be materialised to
-/// make the worktree match the HEAD this absorb is about to install.
-///
-/// Returns `None` (rather than an empty set) when HEAD or the diff cannot be
-/// read, so the caller can fall back to the global FF path set instead of
-/// silently materialising nothing.
-fn ff_own_stale_paths(
-    ws_repo: &maw_git::GixRepo,
-    ws_name: &str,
-    target_git: maw_git::GitOid,
-) -> Option<Vec<PathBuf>> {
-    let head = match ws_repo.rev_parse_opt("HEAD") {
-        Ok(Some(h)) => h,
-        Ok(None) => return None,
-        Err(e) => {
-            tracing::warn!(
-                workspace = %ws_name,
-                error = %e,
-                "FF absorb: rev-parse HEAD failed; falling back to global FF path set"
-            );
-            return None;
-        }
-    };
-    let head_tree = match ws_repo.read_commit(head) {
-        Ok(c) => c.tree_oid,
-        Err(e) => {
-            tracing::warn!(
-                workspace = %ws_name,
-                error = %e,
-                "FF absorb: read HEAD commit failed; falling back to global FF path set"
-            );
-            return None;
-        }
-    };
-    let target_tree = match ws_repo.read_commit(target_git) {
-        Ok(c) => c.tree_oid,
-        Err(e) => {
-            tracing::warn!(
-                workspace = %ws_name,
-                error = %e,
-                "FF absorb: read target commit failed; falling back to global FF path set"
-            );
-            return None;
-        }
-    };
-    match ws_repo.diff_trees(Some(head_tree), target_tree) {
-        Ok(diff) => Some(diff.into_iter().map(|e| PathBuf::from(e.path)).collect()),
-        Err(e) => {
-            tracing::warn!(
-                workspace = %ws_name,
-                error = %e,
-                "FF absorb: diff_trees failed; falling back to global FF path set"
-            );
-            None
-        }
-    }
-}
-
+/// proven disjoint from the FF range. Write only the absorbed paths, then move
+/// HEAD to the new commit so the workspace tracks the absorbed tip. Failures
+/// are logged but non-fatal: the merge can still proceed because the merge
+/// engine re-snapshots the target before BUILD.
 #[allow(clippy::too_many_lines)]
 fn sync_target_worktree_to_epoch(
     target_ws_path: &Path,
@@ -5129,7 +4248,9 @@ fn sync_target_worktree_to_epoch(
     // untracked content (or an empty one) where the target has a file, and
     // an ignored or untracked file where the target needs a directory; the
     // target's entries there are committed and reported below.
-    // bn-k8848: recorded before HEAD moves, as in `sync_ff_paths_in_worktree`.
+    // bn-k8848: recorded before HEAD moves. From then on the index holds
+    // the target's entries there, and without the record the next capture
+    // would read the user's entry as their deletion.
     let kept = ws_repo
         .directories_checkout_would_keep(target_git, target_ws_path)
         .and_then(|all| {
@@ -5158,7 +4279,7 @@ fn sync_target_worktree_to_epoch(
         // symlinks and drops the executable bit (see `ff_materialize_blob`).
         match ws_repo.read_blob_at_path(target_git, &entry.path) {
             // bn-k8848 (finding 5): only the WRITES at and under a kept path
-            // are skipped, as in `sync_ff_paths_in_worktree`. A deletion of
+            // are skipped. A deletion of
             // an old committed file under a kept directory still runs (the
             // file is tracked and committed; left behind it would linger as
             // an untracked file nobody made).
@@ -5213,8 +4334,9 @@ fn sync_target_worktree_to_epoch(
                 // symlink_metadata().is_ok() (not exists(), which follows
                 // symlinks and is false for a *dangling* link) so a stale
                 // broken symlink at an epoch-deleted path is removed, as
-                // the replaced `git reset --keep` did. See the matching
-                // comment in `ff_apply_one_path`.
+                // the replaced `git reset --keep` did. Leaving one behind
+                // lets the next merge snapshot re-inject it as an untracked
+                // add, undoing the epoch deletion.
                 if full.symlink_metadata().is_ok()
                     && let Err(e) = std::fs::remove_file(&full)
                 {
@@ -5273,74 +4395,6 @@ fn sync_target_worktree_to_epoch(
     );
 }
 
-/// Diagnostic classification of a post-PREPARE branch divergence.
-///
-/// Runs the same predicate as [`reconcile_epoch_with_branch`] but never
-/// modifies state — by the time PREPARE has completed, the merge candidate's
-/// parent is pinned to the pre-PREPARE epoch and a mid-flight FF absorb
-/// would invalidate it. Returns a suffix to append to the existing
-/// "diverged since PREPARE" error message:
-///
-/// * empty string when the divergence is a fork or a safe FF with nothing
-///   useful to add,
-/// * a `\n  Affected workspace(s): …` line when a retry would be blocked
-///   by in-flight workspaces.
-fn classify_post_prepare_divergence(
-    root: &Path,
-    target_workspace_name: &str,
-    epoch_oid: &GitOid,
-    branch_oid: &GitOid,
-) -> Result<String> {
-    if epoch_oid.as_str() == branch_oid.as_str() {
-        return Ok(String::new());
-    }
-
-    let repo = super::ff_absorb::open_repo(root)?;
-    let epoch_git: maw_git::GitOid = epoch_oid
-        .as_str()
-        .parse()
-        .map_err(|e| anyhow::anyhow!("invalid epoch OID '{}': {e}", epoch_oid.as_str()))?;
-    let branch_git: maw_git::GitOid = branch_oid
-        .as_str()
-        .parse()
-        .map_err(|e| anyhow::anyhow!("invalid branch OID '{}': {e}", branch_oid.as_str()))?;
-
-    if !super::ff_absorb::is_strict_ancestor(&repo, &epoch_git, &branch_git)? {
-        return Ok(String::new());
-    }
-
-    let ff_paths = super::ff_absorb::compute_ff_changed_paths(&repo, &epoch_git, &branch_git)?;
-    let backend = get_backend()?;
-    let workspaces_info = backend
-        .list()
-        .map_err(|e| anyhow::anyhow!("failed to list workspaces: {e}"))?;
-
-    let mut ws_touched: Vec<super::ff_absorb::WorkspaceTouchedPaths> = Vec::new();
-    for info in workspaces_info {
-        let name = info.id.as_str();
-        if name == target_workspace_name {
-            continue;
-        }
-        let touched = super::touched::collect_touched_workspace(&backend, &info.id)?;
-        ws_touched.push(super::ff_absorb::WorkspaceTouchedPaths {
-            name: touched.workspace,
-            paths: touched.touched_paths.into_iter().collect(),
-        });
-    }
-
-    Ok(
-        match super::ff_absorb::evaluate_ff_safety(&ff_paths, &ws_touched) {
-            super::ff_absorb::FfAbsorbDecision::Safe => String::new(),
-            super::ff_absorb::FfAbsorbDecision::Blocked {
-                affected_workspaces,
-            } => format!(
-                "\n  Affected workspace(s): {}",
-                affected_workspaces.join(", ")
-            ),
-        },
-    )
-}
-
 // ---------------------------------------------------------------------------
 // Main merge function
 // ---------------------------------------------------------------------------
@@ -5396,12 +4450,11 @@ pub fn merge(workspaces: &[String], opts: &MergeOptions<'_>) -> Result<()> {
     // bn-39cwb: so does one that defines commands where they are not allowed.
     load_validation_config(&root)?;
     // bn-13rc: hold the repo-level epoch lock for the WHOLE merge — the
-    // FF-absorb reconcile below, PREPARE→BUILD→COMMIT, sibling auto-rebase, and
-    // cleanup all read-modify-write shared epoch state. Acquired here (before
-    // reconcile_epoch_with_branch, which mutates the epoch even under
-    // --dry-run's FF-absorb path) and held via RAII until the function returns.
-    // Epoch lock FIRST; the sibling auto-rebase takes per-workspace locks under
-    // it (see epoch_lock ordering rule). `--check`/`--plan` never reach here.
+    // FF-absorb, the update of the sources, PREPARE→BUILD→COMMIT and cleanup
+    // all read-modify-write shared epoch state. Held via RAII until the
+    // function returns. Epoch lock FIRST; the sources' own locks are taken
+    // under it (see epoch_lock ordering rule). `--check`/`--plan` never reach
+    // here.
     let _epoch_lock = crate::epoch_lock::EpochLock::acquire(&root, "ws merge")?;
     // bn-1fcox: under the epoch lock a COMMIT/CLEANUP journal is provably
     // orphaned (a live merge holds this lock for its whole run). Finish it if
@@ -5412,8 +4465,8 @@ pub fn merge(workspaces: &[String], opts: &MergeOptions<'_>) -> Result<()> {
         recover::before_merge(&root)?;
     }
     // bn-2rnq: snapshot every sibling's committed HEAD BEFORE any epoch mutation
-    // (FF-absorb reconcile, PREPARE→COMMIT, sibling auto-rebase). We are inside
-    // the epoch lock, so no sibling can move under us between here and the audit.
+    // (FF-absorb, PREPARE→COMMIT). We are inside the epoch lock, so no sibling
+    // can move under us between here and the audit.
     let invariant_pre = super::invariant_audit::capture(&root);
     let maw_config = MawConfig::load(&root)?;
     let default_ws = target_workspace;
@@ -5427,36 +4480,8 @@ pub fn merge(workspaces: &[String], opts: &MergeOptions<'_>) -> Result<()> {
         )
     })?;
 
-    // Reconcile epoch with branch when they have diverged. If the branch is
-    // strictly ahead of the epoch (a fast-forward) and no in-flight workspace
-    // touches a file in the FF range, transparently absorb the upstream
-    // commits into the epoch (bn-11ip). Otherwise bail with the legacy
-    // "diverged" error, augmented with the affected workspace list when the
-    // FF was a candidate but blocked.
-    if target_updates_epoch && let Ok(Some(epoch_oid)) = maw_core::refs::read_epoch_current(&root) {
-        let reconcile = reconcile_epoch_with_branch(
-            &root,
-            branch,
-            default_ws,
-            &epoch_oid,
-            &branch_before_oid,
-            manifold_config_preflight.merge.auto_absorb_ff,
-        )?;
-
-        // FF-absorb is a distinct epoch mutation that happens before the merge
-        // sources become direct operands. Audit it at this boundary so a
-        // source whose committed work was lost during absorb is not hidden by
-        // the final merge audit's source exclusions. This also covers later
-        // early returns such as --dry-run and an empty merge.
-        if matches!(reconcile, FfReconcile::Absorbed { .. }) {
-            super::invariant_audit::finish(
-                &root,
-                &invariant_pre,
-                &[default_ws],
-                "ws merge FF-absorb",
-            )?;
-        }
-    }
+    // Everything that can refuse this merge because of its inputs comes before
+    // the first thing that moves (bn-1gy5s).
 
     // Reject merging the default workspace
     if ws_to_merge.iter().any(|ws| ws == default_ws) {
@@ -5481,17 +4506,92 @@ pub fn merge(workspaces: &[String], opts: &MergeOptions<'_>) -> Result<()> {
         }
     }
 
-    let stale_sources = stale_merge_sources(&ws_to_merge)?;
-    if !stale_sources.is_empty() {
-        bail!("{}", stale_merge_block_message(&stale_sources));
-    }
-
     let backend = get_backend()?;
+    // Commits made directly on the branch, without maw, are taken into the
+    // epoch first (bn-11ip).
+    let to_absorb = match maw_core::refs::read_epoch_current(&root) {
+        Ok(Some(epoch_oid)) if target_updates_epoch => plan_absorb(
+            &root,
+            branch,
+            default_ws,
+            &epoch_oid,
+            &branch_before_oid,
+            manifold_config_preflight.merge.auto_absorb_ff,
+        )?,
+        _ => None,
+    };
+
     let sources = parse_workspace_ids(&ws_to_merge)?;
     validate_workspace_dirs(&sources, &backend)?;
+    let workspace_dirs = workspace_dirs_map(&sources, &backend);
+    let build_on = epoch_to_build_on(
+        &root,
+        &branch_before_oid,
+        target_updates_epoch,
+        to_absorb.is_some(),
+    )?;
+    let behind = match judge_sources(
+        &root,
+        &workspace_dirs,
+        &build_on,
+        !dry_run,
+        opts.force,
+        into_target,
+    ) {
+        Ok(behind) => behind,
+        Err(err) => {
+            if format == OutputFormat::Json
+                && let Some(conflict) = err.downcast_ref::<ConflictsWithMain>()
+            {
+                let output = conflict.to_json(ws_to_merge);
+                println!("{}", serde_json::to_string_pretty(&output)?);
+            }
+            return Err(err);
+        }
+    };
+    if target_updates_epoch {
+        guard_unbound_sources_against_active_change_ancestry(
+            &root,
+            branch,
+            &ws_to_merge,
+            &workspace_dirs,
+        )?;
+    }
+    // PREPARE refuses under such a journal; do not move the sources first.
+    if !behind.is_empty()
+        && let Some(phase) = unfinished_merge(&root)
+    {
+        bail!(
+            "A previous `maw ws merge` did not finish (merge-state phase: {phase}). Nothing was changed.\n  \
+             To fix: {}, then retry.",
+            maw::merge::prepare::MERGE_RECOVER_CMD
+        );
+    }
 
     if dry_run {
         return preview_merge(&ws_to_merge, &root, into_target, format);
+    }
+
+    let preview_others =
+        auto_rebase_override.unwrap_or(manifold_config_preflight.merge.auto_rebase_siblings);
+    if let Some(plan) = &to_absorb {
+        absorb(&root, default_ws, plan)?;
+        // FF-absorb is a distinct epoch mutation that happens before the merge
+        // sources become direct operands. Audit it at this boundary so a
+        // source whose committed work was lost during absorb is not hidden by
+        // the final merge audit's source exclusions. This also covers later
+        // early returns such as an empty merge.
+        super::invariant_audit::finish(&root, &invariant_pre, &[default_ws], "ws merge FF-absorb")?;
+        if preview_others {
+            // Only for the records: the merge below reports the outcome.
+            let _ = super::sync::preview::preview_siblings(
+                &root,
+                &backend,
+                target_workspace,
+                &ws_to_merge,
+                plan.branch.as_str(),
+            );
+        }
     }
 
     if ws_to_merge.len() == 1 {
@@ -5499,6 +4599,11 @@ pub fn merge(workspaces: &[String], opts: &MergeOptions<'_>) -> Result<()> {
     } else {
         textln!("Merging workspaces: {}", ws_to_merge.join(", "));
     }
+    let behind_notes: Vec<String> = behind.iter().map(BehindSource::note).collect();
+    for note in &behind_notes {
+        textln!("  {note}");
+    }
+    update_sources(&root, behind)?;
     textln!();
 
     // Set up paths (layout-aware: v2 → `<root>/ws/default`, consolidated → root).
@@ -5547,32 +4652,6 @@ pub fn merge(workspaces: &[String], opts: &MergeOptions<'_>) -> Result<()> {
     } else {
         None
     };
-    let workspace_dirs = workspace_dirs_map(&sources, &backend);
-
-    // Refuse merge if any source workspace has unresolved rebase conflicts.
-    //
-    // The two gates (sidecar + HEAD-tree placeholder tripwire) are extracted
-    // into `assert_sources_clean_for_merge` so `--check` (bn-qw4i) and the
-    // real merge agree on what "ready to merge" means. See that helper's
-    // doc comment for the per-gate rationale (bn-m6ad/bn-3pgl/bn-3oau for
-    // the sidecar; bn-28d1 for the tripwire).
-    assert_sources_clean_for_merge(
-        &root,
-        &ws_to_merge,
-        &workspace_dirs,
-        opts.force,
-        into_target,
-    )?;
-
-    if target_updates_epoch {
-        guard_unbound_sources_against_active_change_ancestry(
-            &root,
-            branch,
-            &ws_to_merge,
-            &workspace_dirs,
-        )?;
-    }
-
     // -----------------------------------------------------------------------
     // Phase 1: PREPARE — freeze inputs
     // -----------------------------------------------------------------------
@@ -6193,18 +5272,9 @@ pub fn merge(workspaces: &[String], opts: &MergeOptions<'_>) -> Result<()> {
     if let Ok(Some(current_branch)) = maw_core::refs::read_ref(&root, &branch_ref)
         && current_branch != branch_before_oid
     {
-        // Re-evaluate the FF safety predicate purely as a diagnostic: even
-        // when the new advance is a strict FF, the merge candidate's parent
-        // is already pinned to the pre-PREPARE epoch, so we can't absorb
-        // mid-flight. Surface the affected workspaces (if any) so the user
-        // understands what a retry would have to drain.
-        let ff_diagnostic = classify_post_prepare_divergence(
-            &root,
-            default_ws,
-            &branch_before_oid,
-            &current_branch,
-        )
-        .unwrap_or_default();
+        // Even when the new advance is a strict FF, the merge candidate's
+        // parent is already pinned to the pre-PREPARE epoch, so we can't
+        // absorb mid-flight.
         abort_merge(
             &manifold_dir,
             "branch diverged from target head since PREPARE (direct commits detected)",
@@ -6215,10 +5285,9 @@ pub fn merge(workspaces: &[String], opts: &MergeOptions<'_>) -> Result<()> {
                  Actual:   {}\n  \
                  Cause: commits were made directly to '{branch}' outside of maw.\n  \
                  Fix: retry after synchronizing target branch state, then rerun maw ws merge.\n  \
-                 For change branches, `maw changes sync <change-id>` can help before retry.{}",
+                 For change branches, `maw changes sync <change-id>` can help before retry.",
             &branch_before_oid.as_str()[..12],
             &current_branch.as_str()[..12],
-            ff_diagnostic,
         );
     }
 
@@ -6332,59 +5401,62 @@ pub fn merge(workspaces: &[String], opts: &MergeOptions<'_>) -> Result<()> {
     }
 
     // -----------------------------------------------------------------------
-    // bn-3vf5: auto-rebase sibling workspaces onto the new epoch.
+    // bn-1gy5s: tell how the other workspaces stand against the new epoch.
     //
-    // Default-on; opt-out via config (`merge.auto_rebase_siblings = false`)
-    // or per-invocation via `--no-auto-rebase`. Each sibling: try-lock →
-    // skip-rules → call the rebase core (no worktree mutation) → record a
-    // result line.
+    // None of them is written to. Their commits are replayed without moving
+    // anything; the result is recorded, and `maw exec` repeats a conflict until
+    // it is resolved. Default-on; opt-out via config
+    // (`merge.auto_rebase_siblings = false`) or per invocation via
+    // `--no-auto-rebase`.
     // -----------------------------------------------------------------------
-    // bn-mq6j: names of siblings that ended this auto-rebase pass in a
-    // conflicted state, surfaced again in the merge's own final summary
-    // (text NOTE line + JSON `sibling_conflicts`) so it isn't buried in the
-    // middle of the merge output.
-    let mut sibling_conflict_names: Vec<String> = Vec::new();
-    // bn-20fp: rich per-sibling rows for the merge JSON's `siblings[]`.
-    let mut sibling_json: Vec<SiblingMergeJson> = Vec::new();
-    if target_updates_epoch {
-        let auto_rebase_enabled =
-            auto_rebase_override.unwrap_or(manifold_config_preflight.merge.auto_rebase_siblings);
-        if auto_rebase_enabled {
-            let reports = super::sync::auto_rebase::auto_rebase_siblings(
-                &root,
-                &backend,
-                target_workspace,
-                &ws_to_merge,
-                build_output.candidate.as_str(),
+    let reports: Vec<SiblingReport> = if target_updates_epoch && preview_others {
+        super::sync::preview::preview_siblings(
+            &root,
+            &backend,
+            target_workspace,
+            &ws_to_merge,
+            build_output.candidate.as_str(),
+        )
+    } else {
+        Vec::new()
+    };
+    let others: Vec<&SiblingReport> = reports
+        .iter()
+        .filter(|r| r.result != SiblingResult::SkippedInProgress)
+        .collect();
+    if !others.is_empty() {
+        textln!();
+        textln!("OTHER WORKSPACES: none was changed. Against the new main:");
+        for report in others {
+            textln!(
+                "  {} — {}",
+                report.name,
+                report.result.describe(&report.name)
             );
-            if !reports.is_empty() && text_mode {
-                textln!();
-                textln!("AUTO-REBASE: replaying sibling workspaces onto new epoch...");
-                for report in &reports {
-                    textln!(
-                        "  {} — {}",
-                        report.name,
-                        report.result.describe(&report.name)
-                    );
-                }
-            }
-            for report in &reports {
-                sibling_json.push(sibling_report_to_json(&root, report));
-                match &report.result {
-                    super::sync::auto_rebase::SiblingResult::Failed { reason } => {
-                        tracing::warn!(workspace = %report.name, error = %reason, "sibling auto-rebase failed");
-                    }
-                    super::sync::auto_rebase::SiblingResult::RebasedWithConflicts { .. }
-                    | super::sync::auto_rebase::SiblingResult::RebasedWithConflictsRefsOnly {
-                        ..
-                    } => {
-                        sibling_conflict_names.push(report.name.clone());
-                    }
-                    _ => {}
-                }
-            }
         }
     }
+    // bn-mq6j: the conflicts again in the merge's own final summary (text NOTE
+    // line + JSON `sibling_conflicts`), so they aren't buried in the middle.
+    let mut sibling_conflict_names: Vec<String> = Vec::new();
+    let mut sibling_conflict_notes: Vec<String> = Vec::new();
+    for report in &reports {
+        match &report.result {
+            SiblingResult::Failed { reason } => {
+                tracing::warn!(workspace = %report.name, error = %reason, "could not replay onto the new epoch");
+            }
+            SiblingResult::Conflicted { conflict, .. } => {
+                sibling_conflict_names.push(report.name.clone());
+                sibling_conflict_notes.push(format!(
+                    "{} ({})",
+                    report.name,
+                    super::sync::preview::name_some(&conflict.paths)
+                ));
+            }
+            _ => {}
+        }
+    }
+    // bn-20fp: rich per-workspace rows for the merge JSON's `siblings[]`.
+    let sibling_json: Vec<SiblingMergeJson> = reports.iter().map(sibling_report_to_json).collect();
 
     // -----------------------------------------------------------------------
     // Phase 5: CLEANUP — destroy workspaces (if requested), remove merge-state
@@ -6499,7 +5571,7 @@ pub fn merge(workspaces: &[String], opts: &MergeOptions<'_>) -> Result<()> {
     // bn-20fp: assemble the machine-readable `warnings[]` — the same NOTE/
     // WARNING signals the text path prints, so an orchestrator that reads the
     // JSON never loses them by grepping for `[OK]`.
-    let mut warnings: Vec<String> = Vec::new();
+    let mut warnings: Vec<String> = behind_notes;
     if !dirty_trunk_preserved.is_empty() {
         warnings.push(format!(
             "{} uncommitted tracked trunk file(s) preserved and replayed across the merge (recovery snapshot pinned): {}",
@@ -6509,9 +5581,9 @@ pub fn merge(workspaces: &[String], opts: &MergeOptions<'_>) -> Result<()> {
     }
     if !sibling_conflict_names.is_empty() {
         warnings.push(format!(
-            "{} sibling workspace(s) now have conflicts: {}",
+            "{} other workspace(s) conflict with main: {}",
             sibling_conflict_names.len(),
-            sibling_conflict_names.join(", ")
+            sibling_conflict_notes.join(", ")
         ));
     }
     // bn-39zu: pure-rewind detections — a source's "new" content for a path
@@ -9533,85 +8605,43 @@ fn lfs_post_checkout(ws_path: &std::path::Path, target_commit: &str) {
 #[cfg(not(feature = "lfs"))]
 fn lfs_post_checkout(_ws_path: &std::path::Path, _target_commit: &str) {}
 
-/// bn-20fp: convert an auto-rebase [`SiblingReport`] into its rich merge-JSON
-/// row. Conflict-file names are derived best-effort for conflicted siblings via
-/// the same effective-conflict-state helper `ws sync` uses.
-///
-/// [`SiblingReport`]: super::sync::auto_rebase::SiblingReport
-fn sibling_report_to_json(
-    root: &Path,
-    report: &super::sync::auto_rebase::SiblingReport,
-) -> SiblingMergeJson {
-    use super::sync::auto_rebase::SiblingResult;
-
-    let (action, replayed_commits, conflicted, overlap_hint, reason): (
-        &'static str,
-        usize,
-        bool,
-        Option<super::sync::auto_rebase::OverlapHint>,
-        Option<String>,
-    ) = match &report.result {
-        SiblingResult::UpToDate => ("up_to_date", 0, false, None, None),
-        SiblingResult::SkippedInUse => ("skipped_in_use", 0, false, None, None),
-        SiblingResult::SkippedDirty => ("skipped_dirty", 0, false, None, None),
-        SiblingResult::SkippedInProgress => ("skipped_in_progress", 0, false, None, None),
-        SiblingResult::SkippedQuarantine => ("skipped_quarantine", 0, false, None, None),
-        SiblingResult::RebasedClean { replayed, overlap } => {
-            ("replayed", *replayed, false, overlap.clone(), None)
-        }
-        SiblingResult::RebasedCleanRefsOnly {
-            replayed,
-            reason,
-            overlap,
-        } => (
-            "replayed",
-            *replayed,
-            false,
-            overlap.clone(),
-            Some(reason.clone()),
-        ),
-        SiblingResult::RebasedWithConflicts {
-            replayed, overlap, ..
-        } => ("conflicted", *replayed, true, overlap.clone(), None),
-        SiblingResult::RebasedWithConflictsRefsOnly {
-            replayed,
-            reason,
-            overlap,
-            ..
-        } => (
-            "conflicted",
-            *replayed,
-            true,
-            overlap.clone(),
-            Some(reason.clone()),
-        ),
-        SiblingResult::Failed { reason } => ("failed", 0, false, None, Some(reason.clone())),
-    };
-
-    let conflict_files = if conflicted {
-        let ws_path = maw_core::model::layout::LayoutFlavor::detect_with_env(root)
-            .workspace_path(root, &report.name);
-        super::conflict_state::effective_conflict_state(root, &report.name, &ws_path)
-            .ok()
-            .map(|s| {
-                s.unresolved_paths()
-                    .iter()
-                    .map(|p| p.display().to_string())
-                    .collect::<Vec<String>>()
-            })
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-
-    SiblingMergeJson {
+/// bn-20fp: convert a [`SiblingReport`] into its rich merge-JSON row.
+fn sibling_report_to_json(report: &SiblingReport) -> SiblingMergeJson {
+    let row = |action: &'static str| SiblingMergeJson {
         name: report.name.clone(),
         action,
-        replayed_commits,
-        conflicted,
-        conflict_files,
-        overlap_hint,
-        reason,
+        replayed_commits: 0,
+        conflicted: false,
+        conflict_files: Vec::new(),
+        overlap_hint: None,
+        reason: None,
+    };
+    match &report.result {
+        SiblingResult::UpToDate => row("up_to_date"),
+        SiblingResult::SkippedInProgress => row("skipped_in_progress"),
+        SiblingResult::SkippedQuarantine => row("skipped_quarantine"),
+        SiblingResult::Behind {
+            replayed, overlap, ..
+        } => SiblingMergeJson {
+            replayed_commits: *replayed,
+            overlap_hint: overlap.clone(),
+            ..row("behind")
+        },
+        SiblingResult::Conflicted {
+            replayed,
+            conflict,
+            overlap,
+        } => SiblingMergeJson {
+            replayed_commits: *replayed,
+            conflicted: true,
+            conflict_files: conflict.paths.clone(),
+            overlap_hint: overlap.clone(),
+            ..row("conflicted")
+        },
+        SiblingResult::Failed { reason } => SiblingMergeJson {
+            reason: Some(reason.clone()),
+            ..row("failed")
+        },
     }
 }
 
@@ -10471,7 +9501,7 @@ mod tests {
                 replayed_commits: 2,
                 conflicted: true,
                 conflict_files: vec!["src/engine.rs".to_string()],
-                overlap_hint: Some(crate::workspace::sync::auto_rebase::OverlapHint {
+                overlap_hint: Some(crate::workspace::sync::preview::OverlapHint {
                     count: 1,
                     sample_paths: vec!["src/engine.rs".to_string()],
                 }),
@@ -10914,28 +9944,37 @@ mod tests {
         );
     }
 
+    /// A commit on top of HEAD with one edit, for the FF-absorb tests.
+    fn commit_with(repo: &maw_git::GixRepo, edit: maw_git::TreeEdit) -> maw_git::GitOid {
+        let base = repo.rev_parse("HEAD").expect("resolve HEAD");
+        let base_tree = repo.read_commit(base).expect("read HEAD").tree_oid;
+        let tree = repo.edit_tree(base_tree, &[edit]).expect("edit tree");
+        repo.create_commit(tree, &[base], "target", None)
+            .expect("create commit")
+    }
+
+    fn absorb_into(root: &std::path::Path, target: maw_git::GitOid) {
+        let target = GitOid::new(&target.to_string()).expect("core oid");
+        sync_target_worktree_to_epoch(root, "default", &target);
+    }
+
     /// bn-35mr (Prime-Invariant adjacent): when an FF-absorbed path no
-    /// longer exists at the target epoch, `ff_apply_one_path` must remove
-    /// it from the worktree even when it is currently a *dangling*
-    /// symlink. The pre-fix `Path::exists()` guard follows symlinks and
-    /// reports `false` for a broken link, leaving a stale symlink that the
-    /// next merge snapshot re-injects as an untracked add — undoing the
-    /// epoch deletion. `git reset --keep` / `git checkout` (the commands
-    /// the gix migration replaced) removed it; `symlink_metadata().is_ok()`
-    /// restores that behaviour.
+    /// longer exists at the target epoch, it must be removed from the
+    /// worktree even when it is a *dangling* symlink. The pre-fix
+    /// `Path::exists()` guard follows symlinks and reports `false` for a
+    /// broken link, leaving a stale symlink that the next merge snapshot
+    /// re-injects as an untracked add — undoing the epoch deletion.
+    /// `git reset --keep` / `git checkout` (the commands the gix migration
+    /// replaced) removed it; `symlink_metadata().is_ok()` restores that
+    /// behaviour.
     #[cfg(unix)]
     #[test]
-    fn ff_apply_one_path_removes_dangling_symlink_for_deleted_path() {
-        // Seeded commit contains README.md but NOT `gone.txt`, so
-        // read_blob_at_path(target, "gone.txt") => Ok(None) (deleted at
-        // target), exercising the Ok(None) deletion branch.
-        let (_dir, root, oid) = maw_git::test_support::init_test_repo_with_commit();
-        let repo = maw_git::GixRepo::open(&root).expect("open repo");
-        let target_git: maw_git::GitOid = oid.parse().expect("parse oid");
-
+    fn ff_absorb_removes_dangling_symlink_for_deleted_path() {
+        let (_dir, root, _oid) = maw_git::test_support::init_test_repo_with_commit();
         let link = root.join("gone.txt");
         std::os::unix::fs::symlink("does-not-exist-target", &link)
             .expect("create dangling symlink");
+        let _ = maw_git::test_support::commit_all(&root, "a dangling symlink");
         // Precondition: the link is dangling — exists() (the old guard)
         // sees nothing, but symlink_metadata() (the fix) sees the link.
         assert!(!link.exists(), "symlink target must be absent (dangling)");
@@ -10944,13 +9983,11 @@ mod tests {
             "the symlink itself must exist"
         );
 
-        ff_apply_one_path(
-            &repo,
-            None,
-            "test-ws",
+        let repo = maw_git::GixRepo::open(&root).expect("open repo");
+        let path = "gone.txt".to_owned();
+        absorb_into(
             &root,
-            target_git,
-            std::path::Path::new("gone.txt"),
+            commit_with(&repo, maw_git::TreeEdit::Remove { path }),
         );
 
         assert!(
@@ -10963,114 +10000,22 @@ mod tests {
     /// `checkout_tree`'s LFS post-pass. It must smudge a target-commit pointer
     /// before materializing the path.
     #[test]
-    fn ff_apply_one_path_smudges_lfs_pointer() {
-        use maw_git::GitRepo as _;
-
+    fn ff_absorb_smudges_lfs_pointer() {
         let (_dir, root, repo) = repo_with_lfs_attrs();
-        let base = repo.rev_parse("HEAD").expect("resolve HEAD");
-        let base_tree = repo.read_commit(base).expect("read HEAD").tree_oid;
         let real_content = b"FF absorb should materialize real LFS bytes\n".to_vec();
         let pointer = repo
             .write_blob_with_path(&real_content, "data.bin")
             .expect("write LFS pointer");
-        let tree = repo
-            .edit_tree(
-                base_tree,
-                &[maw_git::TreeEdit::Upsert {
-                    path: "data.bin".to_owned(),
-                    mode: maw_git::EntryMode::Blob,
-                    oid: pointer,
-                }],
-            )
-            .expect("edit target tree");
-        let target = repo
-            .create_commit(tree, &[base], "target", None)
-            .expect("create target commit");
-        let attrs = repo.load_gitattributes_at_commit(&target.to_string());
-
-        ff_apply_one_path(
-            &repo,
-            attrs.as_ref(),
-            "test-ws",
-            &root,
-            target,
-            std::path::Path::new("data.bin"),
-        );
+        let edit = maw_git::TreeEdit::Upsert {
+            path: "data.bin".to_owned(),
+            mode: maw_git::EntryMode::Blob,
+            oid: pointer,
+        };
+        absorb_into(&root, commit_with(&repo, edit));
 
         assert_eq!(
             std::fs::read(root.join("data.bin")).expect("read materialized path"),
             real_content
-        );
-    }
-
-    /// A dirty file or symlink at an ancestor path conflicts with a stale
-    /// descendant even though their path strings are not equal. Advancing the
-    /// sibling would otherwise write through the ancestor or strand its bytes
-    /// behind a HEAD that claims the descendant exists.
-    #[cfg(unix)]
-    #[test]
-    fn ff_dirty_stale_conflict_detects_directory_file_prefix_collision() {
-        use maw_git::GitRepo as _;
-
-        let (dir, root, base_text) = maw_git::test_support::init_test_repo_with_commit();
-        let repo = maw_git::GixRepo::open(&root).expect("open repo");
-        let base: maw_git::GitOid = base_text.parse().expect("parse base");
-        let base_tree = repo.read_commit(base).expect("read base").tree_oid;
-        let blob = repo.write_blob(b"incoming\n").expect("write blob");
-        let target_tree = repo
-            .edit_tree(
-                base_tree,
-                &[maw_git::TreeEdit::Upsert {
-                    path: "shape/file.txt".to_owned(),
-                    mode: maw_git::EntryMode::Blob,
-                    oid: blob,
-                }],
-            )
-            .expect("edit target tree");
-        let target = repo
-            .create_commit(target_tree, &[base], "target", None)
-            .expect("create target commit");
-
-        let outside = dir.path().join("outside");
-        std::fs::create_dir(&outside).expect("create outside directory");
-        std::os::unix::fs::symlink(&outside, root.join("shape"))
-            .expect("create dirty ancestor symlink");
-        assert!(
-            dirty_paths_in_workspace(&root)
-                .expect("inspect dirty paths")
-                .contains(Path::new("shape")),
-            "fixture must expose the ancestor symlink as a dirty path"
-        );
-
-        let target_core = GitOid::new(&target.to_string()).expect("core target oid");
-        let dirty = dirty_paths_in_workspace(&root).expect("inspect dirty paths");
-        assert_eq!(
-            ff_dirty_stale_conflict(&root, "test-ws", &target_core, &dirty),
-            vec![PathBuf::from("shape/file.txt")],
-            "a dirty ancestor must block a stale descendant path"
-        );
-        assert!(
-            std::fs::read_dir(&outside)
-                .expect("read outside")
-                .next()
-                .is_none(),
-            "classification must not materialize through the symlink"
-        );
-    }
-
-    /// Dirty-path inspection is a safety proof, not a best-effort diagnostic.
-    /// An unreadable workspace must stop FF absorb instead of looking clean.
-    #[test]
-    fn dirty_paths_in_workspace_fails_closed_when_repo_cannot_open() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let missing = dir.path().join("missing-workspace");
-
-        let error = dirty_paths_in_workspace(&missing)
-            .expect_err("an unreadable workspace must not be classified as clean");
-
-        assert!(
-            error.to_string().contains("failed to open workspace"),
-            "unexpected error: {error}"
         );
     }
 

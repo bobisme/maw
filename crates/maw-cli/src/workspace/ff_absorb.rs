@@ -1,95 +1,168 @@
 //! Fast-forward absorb safety predicate for `maw ws merge`.
 //!
 //! When the configured target branch has advanced past the epoch (typically
-//! because someone ran `git commit` + `git push` directly), the existing
-//! merge gate refuses to proceed and asks the user to run `maw epoch sync`.
+//! because someone ran `git commit` directly), a merge takes these commits
+//! into the epoch first. That is safe if the divergence is a pure fast-forward
+//! and the target's worktree has no uncommitted edit where the commits changed
+//! something: the worktree is brought to them. Collisions include exact paths
+//! and directory/file prefixes.
 //!
-//! For a strict subset of those cases — where the divergence is a pure
-//! fast-forward AND no in-flight workspace path conflicts with a file changed
-//! in the FF range — advancing the epoch is provably safe. Conflicts include
-//! exact paths and directory/file prefix collisions. The diff3 base for every
-//! in-flight workspace's patches is unchanged for the paths each workspace
-//! has touched, so absorbing the FF leaves their merge interpretation
-//! identical.
-//!
-//! This module exposes the pure-function safety predicate
-//! [`evaluate_ff_safety`] together with the I/O helper
-//! [`compute_ff_changed_paths`] that builds its `ff_paths` argument from
-//! commit OIDs.
+//! The other workspaces do not matter (bn-1gy5s): nothing is written to them,
+//! each keeps its own base epoch, and what the commits mean for its work is
+//! judged by a replay ([`super::sync::preview`]).
 
 use std::collections::BTreeSet;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
-use anyhow::{Result, anyhow};
-use maw_git::{ChangeType, GitOid as MawGitOid, GitRepo as _, GixRepo};
-
-/// Outcome of the FF-absorb safety predicate.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum FfAbsorbDecision {
-    /// Safe to absorb: no in-flight workspace path conflicts with an FF path.
-    Safe,
-    /// Unsafe: each listed workspace has a path conflict with the FF range.
-    ///
-    /// Names are sorted, deduplicated, and stable across calls.
-    Blocked { affected_workspaces: Vec<String> },
-}
-
-/// Touched-path summary for one in-flight workspace.
-///
-/// `ws_paths` MUST be the workspace's touched-path set computed against its
-/// actual `base_epoch` (e.g. from
-/// [`super::touched::collect_touched_workspace`]). The predicate does not
-/// recompute it; callers are responsible for computing it at decision time
-/// (no caching across phases).
-#[derive(Debug, Clone)]
-pub struct WorkspaceTouchedPaths {
-    pub name: String,
-    pub paths: BTreeSet<PathBuf>,
-}
-
-/// Pure-function safety predicate.
-///
-/// Returns [`FfAbsorbDecision::Safe`] iff no FF path has a component-prefix
-/// collision with a workspace path. Exact equality is not sufficient here:
-/// `shape` and `shape/file.txt` cannot coexist in one Git tree, so either
-/// direction is a directory/file conflict. Otherwise returns
-/// [`FfAbsorbDecision::Blocked`] with the names of the workspaces that have
-/// at least one conflicting path.
-///
-/// A workspace with an empty touched-path set is trivially safe.
-#[must_use]
-pub fn evaluate_ff_safety(
-    ff_paths: &BTreeSet<PathBuf>,
-    workspaces: &[WorkspaceTouchedPaths],
-) -> FfAbsorbDecision {
-    if ff_paths.is_empty() {
-        return FfAbsorbDecision::Safe;
-    }
-
-    let mut affected: BTreeSet<String> = BTreeSet::new();
-    for ws in workspaces {
-        if ws.paths.iter().any(|ws_path| {
-            ff_paths
-                .iter()
-                .any(|ff_path| paths_conflict(ff_path, ws_path))
-        }) {
-            affected.insert(ws.name.clone());
-        }
-    }
-
-    if affected.is_empty() {
-        FfAbsorbDecision::Safe
-    } else {
-        FfAbsorbDecision::Blocked {
-            affected_workspaces: affected.into_iter().collect(),
-        }
-    }
-}
+use anyhow::{Context as _, Result, anyhow};
+use maw_git::{ChangeType, EntryMode, GitOid as MawGitOid, GitRepo as _, GixRepo};
 
 /// Whether two Git paths conflict by equality or directory/file ancestry.
 ///
 /// bn-27n7: lives in `maw-core` as a pure function verified by Kani.
-pub use maw_core::merge::ff_plan::paths_conflict;
+use maw_core::merge::ff_plan::paths_conflict;
+
+/// The edited paths that writing `written` would write over.
+///
+/// Exact equality is not sufficient here: `shape` and `shape/file.txt` cannot
+/// coexist in one Git tree, so either direction is a directory/file conflict.
+#[must_use]
+fn edits_in_the_way(written: &BTreeSet<PathBuf>, dirty: &BTreeSet<PathBuf>) -> Vec<String> {
+    dirty
+        .iter()
+        .filter(|edited| written.iter().any(|path| paths_conflict(path, edited)))
+        .map(|p| p.display().to_string())
+        .collect()
+}
+
+/// The uncommitted changes in the merge target that absorbing the branch at
+/// `branch` would write over.
+///
+/// What it writes is the difference between the target's HEAD and the branch,
+/// not the absorbed commits: HEAD can be further behind than the epoch. If HEAD
+/// is on the branch, that is nothing, whatever is uncommitted.
+///
+/// # Errors
+///
+/// Returns an error if the target cannot be inspected; nothing may be absorbed
+/// then.
+pub fn target_edits_in_the_way(
+    root: &Path,
+    target: &str,
+    branch: &MawGitOid,
+) -> Result<Vec<String>> {
+    let path = maw_core::model::layout::LayoutFlavor::detect_with_env(root)
+        .default_target_path(root, target);
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let inspect = || -> Result<Vec<String>> {
+        let repo = GixRepo::open(&path).map_err(|e| anyhow!("failed to open it: {e}"))?;
+        let head = repo
+            .rev_parse("HEAD")
+            .map_err(|e| anyhow!("failed to read its HEAD: {e}"))?;
+        let written = compute_ff_changed_paths(&repo, &head, branch)?;
+        if written.is_empty() {
+            return Ok(Vec::new());
+        }
+        // A path that is not in the first list has the same content in the index
+        // and on disk; if it is not in the second either, that is HEAD's. Each
+        // alone omits something: a staged file is equal on disk, and one that
+        // was staged and then deleted is, on balance, as in HEAD.
+        let edited = [repo.status(), repo.status_head_to_worktree()]
+            .into_iter()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| anyhow!("failed to read its status: {e}"))?
+            .into_iter()
+            .flatten()
+            .map(|entry| PathBuf::from(entry.path))
+            .chain(files_unlike_head(&repo, &path, &head, branch)?)
+            .collect();
+        Ok(edits_in_the_way(&written, &edited))
+    };
+    inspect().with_context(|| {
+        format!(
+            "cannot inspect target workspace '{target}' at {} for local edits; \
+             refusing automatic FF absorb",
+            path.display()
+        )
+    })
+}
+
+/// The files on disk that differ from `head`, among those that differ between
+/// `head` and `branch`.
+///
+/// Compares the content, with an index of its own. The status leaves out what
+/// the user's index says not to look at (`git update-index --assume-unchanged`
+/// or `--skip-worktree`), and an edit there is lost like any other.
+fn files_unlike_head(
+    repo: &GixRepo,
+    ws_path: &Path,
+    head: &MawGitOid,
+    branch: &MawGitOid,
+) -> Result<Vec<PathBuf>> {
+    let tree_of = |commit: &MawGitOid| {
+        let commit = repo.read_commit(*commit);
+        commit.map(|c| c.tree_oid).map_err(|e| anyhow!("{e}"))
+    };
+    let mut entries = Vec::new();
+    for entry in repo
+        .diff_trees(Some(tree_of(head)?), tree_of(branch)?)
+        .map_err(|e| anyhow!("{e}"))?
+    {
+        let mode = match entry.old_mode {
+            Some(EntryMode::Blob) => "100644",
+            Some(EntryMode::BlobExecutable) => "100755",
+            Some(EntryMode::Link) => "120000",
+            Some(EntryMode::Tree | EntryMode::Commit) | None => continue,
+        };
+        entries.extend(format!("{mode} {}\t{}\0", entry.old_oid, entry.path).into_bytes());
+    }
+    if entries.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let dir = tempfile::tempdir().context("create a temporary index")?;
+    let git = |args: &[&str], input: &[u8]| -> Result<std::process::Output> {
+        let mut command = Command::new("git");
+        for variable in crate::git_env::VARIABLES {
+            command.env_remove(variable);
+        }
+        let mut child = command
+            .current_dir(ws_path)
+            .env("GIT_INDEX_FILE", dir.path().join("index"))
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("run git")?;
+        // A closed pipe shows up as a failed exit.
+        let _ = child.stdin.take().map(|mut i| i.write_all(input));
+        child.wait_with_output().context("wait for git")
+    };
+    let checked = |args: &[&str], input: &[u8]| -> Result<Vec<u8>> {
+        let out = git(args, input)?;
+        if !out.status.success() {
+            let said = String::from_utf8_lossy(&out.stderr);
+            return Err(anyhow!("git {args:?}: {}", said.trim()));
+        }
+        Ok(out.stdout)
+    };
+    checked(&["update-index", "-z", "--index-info"], &entries)?;
+    // Reads the files. Exits non-zero if some differ, which comes next.
+    git(&["update-index", "-q", "--refresh"], &[])?;
+    // Not the ones that are gone: the status has these, unless the user keeps
+    // them off the disk on purpose (a sparse checkout).
+    let args = ["diff-files", "-z", "--name-only", "--diff-filter=d"];
+    checked(&args, &[])?
+        .split(|b| *b == 0)
+        .filter(|name| !name.is_empty())
+        .map(|name| Ok(PathBuf::from(std::str::from_utf8(name)?)))
+        .collect()
+}
 
 /// Strict-ancestor predicate: returns `true` iff `epoch != branch` AND
 /// `epoch` is reachable from `branch` via parent links.
@@ -162,7 +235,6 @@ pub fn open_repo(root: &Path) -> Result<GixRepo> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
@@ -170,127 +242,63 @@ mod tests {
         items.into_iter().map(PathBuf::from).collect()
     }
 
-    fn ws(name: &str, paths_iter: &[&'static str]) -> WorkspaceTouchedPaths {
-        WorkspaceTouchedPaths {
-            name: name.to_owned(),
-            paths: paths_iter.iter().copied().map(PathBuf::from).collect(),
-        }
-    }
-
     #[test]
-    fn empty_ff_range_is_trivially_safe() {
-        let workspaces = vec![ws("alice", &["src/lib.rs"])];
-        assert_eq!(
-            evaluate_ff_safety(&BTreeSet::new(), &workspaces),
-            FfAbsorbDecision::Safe
-        );
-    }
-
-    #[test]
-    fn no_workspaces_is_trivially_safe() {
-        let ff = paths(["docs/README.md"]);
-        assert_eq!(evaluate_ff_safety(&ff, &[]), FfAbsorbDecision::Safe);
-    }
-
-    #[test]
-    fn workspace_with_empty_touched_set_does_not_block() {
-        let ff = paths(["docs/README.md"]);
-        let workspaces = vec![ws("alice", &[])];
-        assert_eq!(evaluate_ff_safety(&ff, &workspaces), FfAbsorbDecision::Safe);
+    fn nothing_absorbed_or_nothing_edited_is_trivially_safe() {
+        let some = paths(["src/lib.rs"]);
+        assert!(edits_in_the_way(&BTreeSet::new(), &some).is_empty());
+        assert!(edits_in_the_way(&some, &BTreeSet::new()).is_empty());
     }
 
     #[test]
     fn disjoint_paths_are_safe() {
         let ff = paths(["docs/README.md", "docs/HOWTO.md"]);
-        let workspaces = vec![ws("alice", &["src/lib.rs", "src/main.rs"])];
-        assert_eq!(evaluate_ff_safety(&ff, &workspaces), FfAbsorbDecision::Safe);
+        let dirty = paths(["src/lib.rs", "src/main.rs"]);
+        assert!(edits_in_the_way(&ff, &dirty).is_empty());
     }
 
     #[test]
-    fn directory_file_prefix_collisions_are_blocked() {
+    fn directory_file_prefix_collisions_are_in_the_way() {
         let ff = paths(["shape/file.txt", "other"]);
-        let workspaces = vec![
-            ws("ancestor", &["shape"]),
-            ws("descendant", &["other/nested.txt"]),
-        ];
-
+        let dirty = paths(["shape", "other/nested.txt", "free"]);
         assert_eq!(
-            evaluate_ff_safety(&ff, &workspaces),
-            FfAbsorbDecision::Blocked {
-                affected_workspaces: vec!["ancestor".to_owned(), "descendant".to_owned()]
-            }
+            edits_in_the_way(&ff, &dirty),
+            vec!["other/nested.txt".to_owned(), "shape".to_owned()]
         );
     }
 
     #[test]
     fn similar_component_names_do_not_conflict() {
         let ff = paths(["shape/file.txt"]);
-        let workspaces = vec![ws("alice", &["shapely/file.txt"]), ws("bob", &["shapes"])];
-
-        assert_eq!(evaluate_ff_safety(&ff, &workspaces), FfAbsorbDecision::Safe);
+        let dirty = paths(["shapely/file.txt", "shapes"]);
+        assert!(edits_in_the_way(&ff, &dirty).is_empty());
     }
 
     #[test]
-    fn single_overlapping_workspace_is_blocked() {
-        let ff = paths(["src/lib.rs"]);
-        let workspaces = vec![ws("alice", &["src/lib.rs"]), ws("bob", &["docs/README.md"])];
-        let decision = evaluate_ff_safety(&ff, &workspaces);
-        assert_eq!(
-            decision,
-            FfAbsorbDecision::Blocked {
-                affected_workspaces: vec!["alice".to_owned()]
-            }
+    fn a_target_that_cannot_be_inspected_is_an_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let branch = "a".repeat(40).parse().expect("oid");
+        let error = target_edits_in_the_way(dir.path(), "default", &branch)
+            .map(|edits| assert!(edits.is_empty()));
+        // No v2 target there: nothing to write over.
+        assert!(error.is_ok(), "{error:?}");
+        std::fs::create_dir_all(dir.path().join("ws/default")).expect("mkdir");
+        let error = target_edits_in_the_way(dir.path(), "default", &branch)
+            .expect_err("must not read as clean");
+        assert!(
+            format!("{error:#}").contains("failed to open it"),
+            "{error:#}"
         );
     }
 
     #[test]
-    fn multiple_overlapping_workspaces_are_all_listed() {
-        let ff = paths(["src/lib.rs", "Cargo.toml"]);
-        let workspaces = vec![
-            ws("alice", &["src/lib.rs"]),
-            ws("bob", &["docs/README.md"]),
-            ws("carol", &["Cargo.toml"]),
-        ];
-        let decision = evaluate_ff_safety(&ff, &workspaces);
-        assert_eq!(
-            decision,
-            FfAbsorbDecision::Blocked {
-                affected_workspaces: vec!["alice".to_owned(), "carol".to_owned()]
-            }
-        );
-    }
-
-    #[test]
-    fn affected_list_is_sorted_and_deduplicated() {
-        let ff = paths(["src/lib.rs"]);
-        // Workspaces deliberately listed in non-sorted order; "alice" only
-        // intersects once even though `paths` set has only one entry.
-        let workspaces = vec![
-            ws("zelda", &["src/lib.rs"]),
-            ws("alice", &["src/lib.rs"]),
-            ws("mike", &["docs/x.md"]),
-        ];
-        let decision = evaluate_ff_safety(&ff, &workspaces);
-        assert_eq!(
-            decision,
-            FfAbsorbDecision::Blocked {
-                affected_workspaces: vec!["alice".to_owned(), "zelda".to_owned()]
-            }
-        );
-    }
-
-    #[test]
-    fn intersection_via_rename_source() {
-        // Models the case where the FF range deletes/renames a file the
-        // workspace also touches via the original (pre-rename) path.
+    fn a_rename_source_is_in_the_way() {
+        // The FF range deletes/renames a file that is edited under its
+        // original (pre-rename) path.
         let ff = paths(["old/name.rs", "new/name.rs"]);
-        let workspaces = vec![ws("alice", &["old/name.rs"])];
-        let decision = evaluate_ff_safety(&ff, &workspaces);
+        let dirty = paths(["old/name.rs"]);
         assert_eq!(
-            decision,
-            FfAbsorbDecision::Blocked {
-                affected_workspaces: vec!["alice".to_owned()]
-            }
+            edits_in_the_way(&ff, &dirty),
+            vec!["old/name.rs".to_owned()]
         );
     }
 }
