@@ -75,6 +75,8 @@ fn dirty_union_journal_untouched_by_workspace_keeps_uncommitted_append() {
     // Out-of-maw trunk commit advances the journal's committed content to L2
     // (the merge will absorb this, so the snapshot anchor differs from the
     // post-checkout tree — the exact mode-(b) trigger).
+    // The default workspace starts detached: without this the commit is not on main.
+    repo.git_in_workspace("default", &["switch", "-q", "main"]);
     repo.modify_file(
         "default",
         ".bones/events/2026-07.events",

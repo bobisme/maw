@@ -221,6 +221,8 @@ fn fork_divergence_is_not_absorbed() {
     // No in-flight workspaces. The blocker here is structural: epoch and
     // branch have unique commits, so absorbing would lose the epoch's work.
     force_branch_to_divergent(&repo, "fork.txt", "fork\n", "fork: divergent commit");
+    // Else the merge refuses because of the commit that the target is on.
+    repo.git_in_workspace("default", &["switch", "-q", "main"]);
 
     // Create a clean workspace so we have something to merge.
     repo.maw_ok(&["ws", "create", "alice"]);

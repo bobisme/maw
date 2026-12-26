@@ -1483,6 +1483,23 @@ const fn refusal_info(reason: String) -> ConflictInfo {
     }
 }
 
+/// Refuse if the target has commits that its branch at `tip` does not: the
+/// merge moves it there (bn-1ltm7).
+fn refuse_off_branch(
+    root: &Path,
+    target: &str,
+    config: &MawConfig,
+    branch: &str,
+    tip: &GitOid,
+) -> Result<()> {
+    let path = maw_core::model::layout::LayoutFlavor::detect_with_env(root).target_workspace_path(
+        root,
+        target,
+        config.default_workspace(),
+    );
+    super::off_branch::refuse(&path, target, branch, tip.as_str())
+}
+
 /// The config the VALIDATE phase uses. Refuses commands from a file that can be
 /// committed (bn-39cwb).
 fn load_validation_config(root: &Path) -> Result<ManifoldConfig> {
@@ -1770,6 +1787,19 @@ fn check_merge_result_for_target(
         behind: Vec::new(),
     };
 
+    if let Err(err) = refuse_off_branch(
+        &root,
+        target_workspace,
+        &maw_config,
+        target_branch,
+        &branch_before_oid,
+    ) {
+        return Ok(CheckResult {
+            conflicts: vec![refusal_info(format!("{err:#}"))],
+            ..not_ready
+        });
+    }
+
     // bn-qw4i: judge the sources as the real merge does. Without this,
     // `--check` would report "Ready to merge" for a workspace whose HEAD
     // still carries unresolved structured conflicts, and the actual merge
@@ -2055,6 +2085,14 @@ pub fn plan_merge(
             "Cannot plan target workspace '{target_workspace}' as a source — it is the merge destination."
         );
     }
+
+    refuse_off_branch(
+        &root,
+        target_workspace,
+        &maw_config,
+        target_branch,
+        &branch_before_oid,
+    )?;
 
     let manifold_dir =
         maw_core::model::layout::LayoutFlavor::detect_with_env(&root).manifold_dir(&root);
@@ -4506,6 +4544,8 @@ pub fn merge(workspaces: &[String], opts: &MergeOptions<'_>) -> Result<()> {
         }
     }
 
+    refuse_off_branch(&root, default_ws, &maw_config, branch, &branch_before_oid)?;
+
     let backend = get_backend()?;
     // Commits made directly on the branch, without maw, are taken into the
     // epoch first (bn-11ip).
@@ -6448,6 +6488,23 @@ pub fn update_default_workspace(
             }
             _ => fallback_anchor,
         }
+    };
+
+    // The merge has refused such commits; somebody can have added one since, or
+    // after the merge was interrupted.
+    super::off_branch::pin(repo_root, default_ws_path, ws_name, epoch_after)?;
+    // bn-1ltm7: if the target is not on its branch, its files are those of its
+    // HEAD, whatever the recorded base says: `maw epoch sync` moves that record
+    // without the files. Measured against the record, they looked like edits
+    // that take back what main has changed since.
+    let anchor_epoch = match super::off_branch::head(default_ws_path)? {
+        Some(head)
+            if head.branch.as_deref() != Some(branch)
+                && is_ancestor_commit(default_ws_path, &head.commit.to_string(), epoch_after)? =>
+        {
+            head.commit.to_string()
+        }
+        _ => anchor_epoch,
     };
 
     // bn-15fzo: resuming, the anchor is the one the snapshot was taken against.

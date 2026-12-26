@@ -197,7 +197,19 @@ fn promote(merge_id: &str) -> Result<()> {
     promote_locked(&root, merge_id)
 }
 
+/// Promoting brings the default workspace to the branch: refuse if it has commits
+/// that the branch does not (bn-1ltm7).
+fn refuse_default_off_branch(root: &std::path::Path, branch: &str) -> Result<()> {
+    let Some(tip) = maw_core::refs::read_ref(root, &format!("refs/heads/{branch}"))? else {
+        return Ok(());
+    };
+    let path = maw_core::model::layout::LayoutFlavor::detect_with_env(root)
+        .default_target_path(root, "default");
+    crate::workspace::off_branch::refuse(&path, "default", branch, tip.as_str())
+}
+
 /// [`promote`] body; the caller holds the epoch lock.
+#[expect(clippy::too_many_lines, reason = "one sequence, most of it output")]
 fn promote_locked(root: &std::path::Path, merge_id: &str) -> Result<()> {
     let root = root.to_path_buf();
     let manifold_dir =
@@ -242,6 +254,8 @@ fn promote_locked(root: &std::path::Path, merge_id: &str) -> Result<()> {
             ws_path.display()
         );
     }
+
+    refuse_default_off_branch(&root, &state.branch)?;
 
     // Load validation config: manifold config.toml, layered over `.maw.toml`
     // (bn-ila3) — the same resolution `ws merge` VALIDATE uses.
@@ -477,9 +491,14 @@ fn refresh_default_after_promote(
             epoch_before.get(..12).unwrap_or(epoch_before)
         );
         eprintln!("  Recover manually (preserves dirty state):");
-        eprintln!("    git -C {} stash push -u", default_ws_path.display());
-        eprintln!("    git -C {} switch {branch}", default_ws_path.display());
-        eprintln!("    git -C {} stash pop", default_ws_path.display());
+        for args in [
+            &["stash", "push", "-u"][..],
+            &["switch", branch],
+            &["stash", "pop"],
+        ] {
+            let command = crate::workspace::off_branch::git_command(&default_ws_path, args);
+            eprintln!("    {command}");
+        }
     }
 }
 

@@ -281,6 +281,20 @@ fn phase_a(root: &Path, journal: &mut Journal, allow_dirty: bool) -> Result<()> 
         refuse_if_default_dirty(&entries, default_name)?;
     }
 
+    // The root is checked out on the branch and ws/default removed (bn-1ltm7).
+    let config = crate::workspace::MawConfig::require(root, "maw migrate")?;
+    let tip = maw_core::refs::read_ref(root, &format!("refs/heads/{}", config.branch()))?;
+    if let Some(tip) = tip
+        && let Some(entry) = entries.iter().find(|e| e.name == default_name)
+    {
+        crate::workspace::off_branch::refuse(
+            &entry.old_path,
+            default_name,
+            config.branch(),
+            tip.as_str(),
+        )?;
+    }
+
     let manifold_refs = list_all_manifold_refs(&repo)?;
 
     journal.root = root.to_path_buf();
@@ -489,6 +503,73 @@ fn phase_c(root: &Path, journal: &mut Journal) -> Result<()> {
     Ok(())
 }
 
+/// Pin what `ws/default` holds that is on neither the branch nor in the snapshot
+/// of Phase B, right before it is removed (bn-1ltm7). It could be used until
+/// now: a migration that was interrupted and is resumed does not go through the
+/// checks of Phase A and the snapshot of Phase B again.
+fn pin_late_work_of_default(
+    root: &Path,
+    default_old: &Path,
+    branch: &str,
+    journal: &Journal,
+) -> Result<()> {
+    use crate::workspace::off_branch;
+    let kept = || {
+        format!(
+            "{} was not removed: what it holds could not be saved.\n  \
+             To fix: move it out of the way, then re-run: maw migrate --resume",
+            default_old.display()
+        )
+    };
+    // Without a commit there is nothing to measure its files against.
+    let head = off_branch::head(default_old)
+        .and_then(|head| head.ok_or_else(|| anyhow::anyhow!("its HEAD has no commit")))
+        .with_context(kept)?;
+    let tip = maw_core::refs::read_ref(root, &format!("refs/heads/{branch}"))?
+        .ok_or_else(|| anyhow::anyhow!("branch '{branch}' does not exist"))
+        .with_context(kept)?;
+    // A commit of the branch needs no pin, wherever the branch is.
+    let off = off_branch::find(default_old, tip.as_str()).with_context(kept)?;
+    let base = if off.is_some() {
+        tip
+    } else {
+        maw_core::model::types::GitOid::new(&head.commit.to_string())?
+    };
+    let Some(late) =
+        crate::workspace::capture::capture_before_destroy(default_old, "default", &base)
+            .with_context(kept)?
+    else {
+        return Ok(());
+    };
+    // Uncommitted files that Phase B has pinned are there again.
+    let repo = maw_git::GixRepo::open(root)?;
+    let content = |oid: maw_git::GitOid| -> Result<_> {
+        let commit = repo.read_commit(oid)?;
+        Ok((commit.tree_oid, commit.parents.first().copied()))
+    };
+    let earlier = journal
+        .worktrees
+        .iter()
+        .find(|e| e.name == "default")
+        .and_then(|e| e.recovery_ref.as_deref())
+        .and_then(|name| repo.rev_parse_opt(name).ok().flatten());
+    let late_oid = repo.rev_parse(&late.pinned_ref)?;
+    if let Some(earlier) = earlier
+        && content(earlier)? == content(late_oid)?
+    {
+        return Ok(());
+    }
+    println!(
+        "[INFO] ws/default has changed since the migration began, pinned at: {}",
+        late.pinned_ref
+    );
+    println!(
+        "       Recover with: maw ws recover --ref {} --to default-late",
+        late.pinned_ref
+    );
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Phase D: un-bare root + materialize branch (steps 7–11)
 // ---------------------------------------------------------------------------
@@ -597,6 +678,7 @@ fn phase_d(root: &Path, journal: &mut Journal) -> Result<()> {
     // copy. The repo root IS the privileged target now.
     let default_old = root.join(V2_WORKSPACES_DIR).join("default");
     if default_old.is_dir() {
+        pin_late_work_of_default(root, &default_old, &branch, journal)?;
         // Use `git worktree remove --force` so git's internal bookkeeping
         // matches. Fall back to a manual rmdir on failure.
         let remove = Command::new("git")

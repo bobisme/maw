@@ -903,7 +903,52 @@ fn check_epoch_drift(root: Option<&Path>) -> DoctorCheck {
     }
 }
 
+/// What to do about a default workspace that is not on its branch: `None` if it
+/// is (bn-1ltm7). `git symbolic-ref` or a reset there would drop its commits and
+/// leave its files as edits that take back what the branch has.
+fn default_workspace_off_branch(root: &Path) -> Option<DoctorCheck> {
+    use crate::workspace::off_branch;
+    let config = crate::workspace::MawConfig::load(root).ok()?;
+    let branch = config.branch();
+    let name = config.default_workspace();
+    let layout = maw_core::model::layout::LayoutFlavor::detect_with_env(root);
+    let path = layout.default_target_path(root, name);
+    let tip = maw_core::refs::read_ref(root, &format!("refs/heads/{branch}")).ok()??;
+    let head = off_branch::head(&path).ok()??;
+    if head.branch.as_deref() == Some(branch) {
+        return None;
+    }
+    let check = |status: &str, message: String, fix: Option<String>| {
+        Some(DoctorCheck {
+            name: "git HEAD".to_string(),
+            status: status.to_string(),
+            message: format!("git HEAD: {message}"),
+            fix,
+        })
+    };
+    match off_branch::find(&path, tip.as_str()) {
+        Ok(Some(off)) => check("fail", off.describe(&path, name, branch), None),
+        // Normal in the old layout before the first merge.
+        Ok(None) if path != root => None,
+        // The next merge brings it to the branch.
+        Ok(None) => check(
+            "warn",
+            format!("workspace '{name}' is not on '{branch}'"),
+            Some(format!(
+                "Fix: {}",
+                off_branch::git_command(&path, &["switch", branch])
+            )),
+        ),
+        Err(e) => check("fail", format!("{e:#}"), None),
+    }
+}
+
 fn check_git_head() -> DoctorCheck {
+    if let Ok(root) = crate::workspace::repo_root()
+        && let Some(check) = default_workspace_off_branch(&root)
+    {
+        return check;
+    }
     // Read the HEAD file directly to determine if it's symbolic. A symbolic
     // HEAD has the form "ref: refs/heads/<branch>\n"; a detached HEAD contains
     // only an OID. We read the common-dir HEAD because that's the canonical

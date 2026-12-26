@@ -40,6 +40,7 @@ use crate::format::OutputFormat;
 use crate::ops_log::{RepoOp, collect_repo_ops};
 use crate::workspace::capture::{capture_before_destroy, recovery_ref};
 use crate::workspace::destroy_record::{DestroyReason, read_latest_record, write_destroy_record};
+use crate::workspace::off_branch;
 use crate::workspace::oplog_runtime::append_operation_with_runtime_checkpoint;
 use crate::workspace::{
     MawConfig, get_backend, now_timestamp_iso8601, now_timestamp_iso8601_precise, recover,
@@ -374,6 +375,27 @@ fn gather_refusals(root: &Path, plan: &Plan) -> Result<Refusals> {
             short(expected.as_str()),
             plan.branch,
         ));
+    }
+
+    // The undo moves the branch and rewrites the files of the default
+    // workspace, but not a HEAD that is somewhere else (bn-1ltm7).
+    let default_path = LayoutFlavor::detect_with_env(root).default_target_path(root, DEFAULT_WS);
+    if let Some(tip) = branch_tip.as_deref()
+        && default_path.exists()
+        && let Some(head) = off_branch::head(&default_path)?
+        && head.branch.as_deref() != Some(plan.branch.as_str())
+    {
+        r.hard
+            .push(off_branch::find(&default_path, tip)?.map_or_else(
+                || {
+                    format!(
+                        "the default workspace is not on '{}'.\n  To fix: {}",
+                        plan.branch,
+                        off_branch::git_command(&default_path, &["switch", &plan.branch])
+                    )
+                },
+                |off| off.describe(&default_path, DEFAULT_WS, &plan.branch),
+            ));
     }
 
     // Rail 3: pushed-since — undoing rewinds local history below what the

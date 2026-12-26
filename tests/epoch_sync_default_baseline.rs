@@ -38,6 +38,8 @@ fn epoch_sync_advances_default_baseline_so_merge_does_not_duplicate() {
 
     // Direct commit on default's branch (advances main, leaves
     // refs/manifold/epoch/ws/default at the old epoch in the buggy version).
+    // The default workspace starts detached: without this the commit is not on main.
+    repo.git_in_workspace("default", &["switch", "-q", "main"]);
     let default_path = repo.default_workspace();
     std::fs::write(
         default_path.join("payload.txt"),

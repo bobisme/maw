@@ -1113,7 +1113,7 @@ fn print_changed_files(ws_path: &Path, before: &str, after: &str) {
 
 /// Whether git is in the middle of an operation that goes over several
 /// commands. It has HEAD where it needs it, often with a clean worktree.
-fn git_operation_in_progress(ws_path: &Path) -> bool {
+pub(crate) fn git_operation_in_progress(ws_path: &Path) -> bool {
     const STATE: [&str; 6] = [
         "MERGE_HEAD",
         "CHERRY_PICK_HEAD",

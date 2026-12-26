@@ -1964,6 +1964,11 @@ fn bf_align_default_workspace_to_configured_branch(
         return Ok(());
     }
 
+    if let Some(tip) = bf_get_ref_oid(root, &branch_ref)? {
+        crate::workspace::off_branch::refuse(ws_path, "default", &branch, tip.as_str())
+            .map_err(|e| BrownfieldInitError::Config(format!("{e:#}")))?;
+    }
+
     if bf_workspace_branch(ws_path).is_none() {
         // Detached default workspace: move detached HEAD/index to the
         // configured branch tip without touching worktree files, then attach.

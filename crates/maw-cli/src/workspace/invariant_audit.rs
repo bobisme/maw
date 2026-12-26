@@ -39,6 +39,10 @@
 //! command, and the caller exits nonzero. No automatic rollback (v1): pin +
 //! report is the safe primitive.
 //!
+//! The default workspace is checked too, although it is usually an operand
+//! (bn-1ltm7): the commit it was on must be on a branch, at its HEAD or on a
+//! recovery ref. It is not counted as a sibling.
+//!
 //! # Cost
 //!
 //! All reachability decisions use merge-base / ahead-count checks (bounded to the
@@ -75,6 +79,10 @@ struct CapturedWorkspace {
     /// The workspace's recorded base epoch OID (hex) at capture time. Its
     /// committed work is the range `base_epoch..head`.
     base_epoch: String,
+    /// The default workspace. Usually an operand of the mutation, but its HEAD
+    /// only ever goes to its branch: a commit that was on neither is lost
+    /// (bn-1ltm7).
+    trunk: bool,
 }
 
 /// Pre-mutation snapshot of every workspace's committed state.
@@ -248,9 +256,23 @@ pub fn capture(root: &Path) -> PreCapture {
     };
 
     let flavor = LayoutFlavor::detect_with_env(root);
-    let mut entries = Vec::with_capacity(workspaces.len());
+    let config = MawConfig::load_or_warn(root);
+    let trunk = config.default_workspace();
+    let mut entries = Vec::with_capacity(workspaces.len() + 1);
+    // The backend does not list it in the consolidated layout.
+    if let Some(head) = resolve_head(&flavor.default_target_path(root, trunk)) {
+        entries.push(CapturedWorkspace {
+            name: trunk.to_owned(),
+            base_epoch: head.clone(),
+            head,
+            trunk: true,
+        });
+    }
     for info in &workspaces {
         let name = info.id.as_str();
+        if name == trunk {
+            continue;
+        }
         let ws_path = flavor.workspace_path(root, name);
         let Some(head) = resolve_head(&ws_path) else {
             // Unborn / unreadable HEAD — nothing committed to lose.
@@ -264,6 +286,7 @@ pub fn capture(root: &Path) -> PreCapture {
             name: name.to_owned(),
             head,
             base_epoch,
+            trunk: false,
         });
     }
 
@@ -322,15 +345,22 @@ pub fn audit(root: &Path, pre: &PreCapture, subjects: &[&str], op_label: &str) -
         }
     }
 
+    let branches: Vec<GitOid> = repo
+        .list_refs("refs/heads/")
+        .map(|refs| refs.into_iter().map(|(_name, oid)| oid).collect())
+        .unwrap_or_default();
+
     let flavor = LayoutFlavor::detect_with_env(root);
     let mut siblings_checked = 0usize;
     let mut orphaned: Vec<Orphan> = Vec::new();
 
     for entry in &pre.entries {
-        if subjects.contains(&entry.name.as_str()) {
-            continue;
+        if !entry.trunk {
+            if subjects.contains(&entry.name.as_str()) {
+                continue;
+            }
+            siblings_checked += 1;
         }
-        siblings_checked += 1;
 
         let Some(head) = parse_oid(&entry.head) else {
             continue;
@@ -338,16 +368,22 @@ pub fn audit(root: &Path, pre: &PreCapture, subjects: &[&str], op_label: &str) -
         let base = parse_oid(&entry.base_epoch);
 
         // No committed-ahead work → nothing to orphan.
-        if base == Some(head) {
+        if base == Some(head) && !entry.trunk {
             continue;
         }
 
         // Per-sibling anchors: the shared set plus the sibling's CURRENT HEAD
         // (an untouched sibling still holds its own work).
-        let ws_path = flavor.workspace_path(root, &entry.name);
+        let ws_path = if entry.trunk {
+            flavor.default_target_path(root, &entry.name)
+        } else {
+            flavor.workspace_path(root, &entry.name)
+        };
         let current = resolve_head(&ws_path).and_then(|h| parse_oid(&h));
 
-        if is_preserved(&repo, head, base, current, new_epoch, &shared_anchors) {
+        if is_preserved(&repo, head, base, current, new_epoch, &shared_anchors)
+            || (entry.trunk && branches.iter().any(|tip| is_ancestor(&repo, head, *tip)))
+        {
             continue;
         }
 
@@ -554,6 +590,52 @@ mod tests {
             v["orphaned"][0]["recovery_ref"],
             "refs/manifold/recovery/bob/invariant-x"
         );
+    }
+
+    /// The default workspace is an operand of a merge, and still must not lose
+    /// the commit it was on.
+    #[test]
+    fn a_commit_of_the_default_workspace_on_no_ref_is_a_violation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+                .args(args)
+                .current_dir(root)
+                .output()
+                .expect("git");
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        git(&["init", "-q", "-b", "main"]);
+        std::fs::create_dir_all(root.join(".maw/manifold")).expect("mkdir");
+        git(&["commit", "-q", "--allow-empty", "-m", "base"]);
+        git(&["checkout", "-q", "--detach"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "own"]);
+        let own = git(&["rev-parse", "HEAD"]);
+        let pre = PreCapture {
+            enabled: true,
+            entries: vec![CapturedWorkspace {
+                name: "default".to_owned(),
+                head: own.clone(),
+                base_epoch: own.clone(),
+                trunk: true,
+            }],
+        };
+        let audit = || audit(root, &pre, &["default"], "ws merge");
+
+        assert!(!audit().is_violation(), "still at it");
+        git(&["switch", "-q", "main"]);
+        git(&["branch", "kept", &own]);
+        assert!(!audit().is_violation(), "on a branch");
+        git(&["branch", "-D", "kept"]);
+        let report = audit();
+        assert_eq!(report.orphaned.len(), 1);
+        assert_eq!(report.siblings_checked, 0);
+        let pinned = report.orphaned[0].recovery_ref.clone().expect("pinned");
+        assert_eq!(git(&["rev-parse", &pinned]), own);
+        assert!(!audit().is_violation(), "on a recovery ref");
     }
 
     #[test]

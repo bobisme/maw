@@ -18,6 +18,7 @@ What this means in practice:
 2. **`maw ws sync` replays committed work ahead of the epoch onto the new epoch by default** (rebase is the default; the old `--rebase` flag is deprecated/no-op). If a replayed commit conflicts, nothing is discarded: conflict markers are committed into the workspace and it is marked "conflicted" (see Operating Model below). Pass `--no-rebase` to opt into the old refusal behavior instead — the workspace is left untouched, no destructive reset. **`maw ws sync` always refuses if the workspace is dirty** (uncommitted changes would be lost by the checkout), and the refusal lists the offending paths.
 3. **Every destroyed workspace gets a destroy record** with the final HEAD commit, snapshot OID, and pinned recovery ref under `refs/manifold/recovery/<workspace>/`.
 4. **`maw ws recover`** can list, inspect, search, and restore any destroyed workspace's contents.
+5. **`maw ws merge` refuses if the default workspace has commits that main does not have**, because its HEAD is detached or on another branch. Nothing is changed; the refusal lists the commands that put them on main.
 
 **If you think work was lost, it almost certainly wasn't.** Before reopening a bone or starting over:
 

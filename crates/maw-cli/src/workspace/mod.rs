@@ -47,6 +47,7 @@ mod maw_toml_keys;
 pub(crate) mod merge;
 pub(crate) mod metadata;
 mod names;
+pub(crate) mod off_branch;
 pub(crate) mod oplog_runtime;
 mod overlap;
 #[cfg(test)]

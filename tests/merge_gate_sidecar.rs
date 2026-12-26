@@ -187,6 +187,8 @@ fn merge_gate_refuses_binary_conflict_without_manual_resolve() {
     let repo = TestRepo::new();
 
     // Seed a small binary file.
+    // The default workspace starts detached: without this the commit is not on main.
+    repo.git_in_workspace("default", &["switch", "-q", "main"]);
     let binary_bytes: Vec<u8> = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR".to_vec();
     std::fs::write(
         repo.root().join("ws").join("default").join("logo.png"),

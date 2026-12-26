@@ -391,6 +391,8 @@ fn t8_symlink_in_default_not_corrupted_by_merge_cleanup() {
         .expect("operation should succeed");
 
     // Commit the symlink setup.
+    // The default workspace starts detached: without this the commit is not on main.
+    repo.git_in_workspace("default", &["switch", "-q", "main"]);
     repo.git_in_workspace("default", &["add", "-A"]);
     repo.git_in_workspace("default", &["commit", "-m", "add symlink"]);
 
