@@ -2,6 +2,23 @@
 
 All notable changes to maw.
 
+## v1.0.0-pre.22 (2026-12-25)
+
+Twenty-second dogfood pre-release. It fixes data-loss bugs in every rebase maw does (`maw ws sync`, `maw ws advance` and the automatic rebase after a merge): a rebase could silently drop newer changes of main and report success, and merging the workspace then removed them from main. They are in pre.21 and earlier. **Upgrading is strongly recommended.** Two behaviour changes: `maw ws merge` can refuse a workspace that would undo changes on main, and renaming plus editing a file main also changed now merges when the edits do not overlap.
+
+**Data loss fixed**
+- **A rebase no longer puts old file versions over newer changes of main (bn-1f3ga).** This happened if the workspace had merged main itself (`git merge main`), had edited a file and taken the edit back, or had only changed a file's permissions. A file the workspace did not change now always has main's version, and a permission change goes on top of it.
+- **main's change follows a file the workspace renamed, through every later commit (bn-1f3ga).** If the workspace renamed a file and edited it again in a later commit, main's change under the old name was dropped. So was a permission change on main, even for a plain rename. Edits that do not overlap are now merged; the same lines are a conflict; and a file that was renamed and then deleted is a conflict under main's name for it.
+- **A file the workspace added where main renamed another file to is a conflict (bn-1f3ga).** Before, the workspace's file could disappear without one.
+
+**Merge check for workspaces that are already damaged**
+- **`maw ws merge` and `--check` refuse a workspace that would undo changes on main which only a merge commit in the workspace made (bn-1f3ga).** That covers an old version of a file, a deleted file, a file main had deleted, and changed permissions. The message lists the paths and the commands that take main's version. If the change is intended, `--force` merges it and prints a warning.
+- **What the check cannot tell (bn-1f3ga).** If an earlier version damaged a workspace after an edit was taken back or permissions were changed, the result looks like a deliberate revert. The merge then goes through, with at most a "rewinds" warning: compare the files it lists with main. The lost version is still in main's git history.
+
+**Verification**
+- **A new check compares every rebase with git's own result (bn-1f3ga).** It runs in both simulation tiers and over random histories with renames, permission changes, reverts and merges of main, and it fails on pre.21. For a file that already contained unresolved conflict markers it can raise a false alarm (follow-up: bn-3bskp).
+- **maw passes its lints on Rust 1.101 (bn-3pk8k).**
+
 ## v1.0.0-pre.21 (2026-12-24)
 
 Twenty-first dogfood pre-release. It fixes a data-loss bug in `maw ws merge` and `maw ws advance` that is in pre.20 and earlier: a write that another program made to an uncommitted file during the update was silently lost. **Upgrading is recommended**, above all for repositories where other tools or agents write to the merge target while maw runs.
