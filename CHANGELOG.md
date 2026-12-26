@@ -2,6 +2,43 @@
 
 All notable changes to maw.
 
+## v1.0.0-pre.23 (2026-12-26)
+
+Twenty-third dogfood pre-release. It changes what a merge does to other people's workspaces: nothing. Conflicts with main are reported until they are resolved, instead of being written into workspaces that nobody is looking at. It also removes the commands that a repository could run on your machine through `.maw.toml`, and fixes several ways to lose commits or files that are in pre.22 and earlier. **Upgrading is strongly recommended.**
+
+**Breaking: commands only from your local config**
+- **The hooks `pre_merge`, `post_merge` and `post_sync` are gone, and `[merge.validation]` in `.maw.toml` is refused (bn-39cwb).** `.maw.toml` is committed, so anyone whose commit you merged could run commands on your machine. maw now runs commands only from `.maw/manifold/config.toml`, and only if git does not track that file. To keep a validation command, move `[merge.validation]` there; the error message says how. (If it already has one of its own, that is used, and the one in `.maw.toml` is no error.) `[hooks]` with commands is an error too: call what you need after `maw ws merge` yourself.
+
+**Behaviour changes in merges**
+- **A merge never writes to a workspace that is not part of it (bn-1gy5s).** Until now every `maw ws merge` rebased all other workspaces, and on a conflict committed markers into their commits; the next merge could nest them. Now their HEAD, index and files stay exactly as they are. A workspace takes main's changes with `maw ws sync`, with its next `maw exec <ws> -- git ...` if that is clean, or when it is merged.
+- **A conflict with main is repeated until it is resolved (bn-1gy5s).** The merge that causes one names it, and every `maw exec` in that workspace prints one line, `CONFLICT: 1 file(s) conflict with main since 2 merges ago: ...`, with the commands. `maw ws conflicts <ws>` and `maw ws merge <ws> --check` show it without changing anything, and it is in the JSON output. `maw ws sync <ws>` writes the markers when you are ready.
+- **A workspace that is behind main can be merged directly (bn-1gy5s).** The merge replays its commits onto main first and says so. It refuses, with nothing changed, if that conflicts or if the workspace has uncommitted changes: commit first. `--force` does not skip a conflict with main.
+- **`maw ws merge` refuses if the default workspace has commits that main does not have (bn-1ltm7).** See below. `maw undo` refuses if the default workspace is not on main, and `maw init` and `maw migrate` refuse to drop such commits.
+- **maw ignores git's own variables, such as `GIT_DIR` and `GIT_INDEX_FILE` (bn-1gy5s).** Git sets them for its hooks; a `maw ws merge` run from a hook wrote the index of the repository root into the workspace that was committing. Commands run by `maw exec` do not get them either: `maw exec <ws> -- env GIT_INDEX_FILE=... <cmd>` (bn-baun9).
+
+**Data loss fixed**
+- **Commits made in the repository root while its HEAD was detached, or on another branch (bn-1ltm7).** The next merge moved the root to main and left them on no branch, with their changes as uncommitted ones. The merge now refuses and prints the commands that put them on main. If the root was only behind, after `maw epoch sync`, its old files no longer show up as edits that undo what main has.
+- **The last commit of a workspace always stays on a ref (bn-2rwzt).** Commits could be lost when a workspace directory was deleted by hand and any workspace was then created or destroyed, when commits undid each other, or when a workspace was made with `maw ws create --from <commit>` from a commit that main does not have. maw now keeps such commits (`maw ws recover`). `maw ws create` and `maw ws merge` also say which commits a workspace started from that the merge does not bring.
+- **`maw ws recover --gc` keeps every snapshot with commits that nothing else has (bn-2rwzt).** It went by age only. An old snapshot of uncommitted files stays as well now; `maw gc --recovery-snapshots` removes those by age (follow-up: bn-3hiqb).
+- **`maw migrate` moves ignored files to the repository root instead of deleting them (bn-2sbz1).** That covers files such as `.env`, and git repositories inside `ws/default`. What cannot go to the root goes to `ws/default.old`. It refuses while submodules are checked out in `ws/default` (the message has the commands to move them), and removes the directory only if a snapshot has every file left in it. An interrupted migration keeps what was done in between (bn-1ltm7).
+- **Taking in direct commits on main no longer overwrites uncommitted files in the root (bn-1gy5s).** With a detached root, staged and unstaged edits were replaced without a word.
+- **A workspace is never moved onto the commits of an active change it does not belong to (bn-1gy5s).** `maw ws sync` and `maw ws advance` did that if the workspace had commits.
+
+**Smaller fixes**
+- **Commands that these messages print can be pasted as they are (bn-1ltm7).** Branch names and paths are quoted. Other messages follow (bn-3ipze).
+- **`maw ws create --from main~1` works (bn-2rwzt).** It failed on anything that is not a name for a ref.
+- **`maw doctor` no longer suggests `git symbolic-ref HEAD`, which dropped commits of a detached root (bn-1ltm7).**
+
+**Known limits**
+- If maw is killed during a `maw ws sync` that conflicts, you may have to resolve the conflict twice.
+- A workspace with open conflict markers from its own sync does not take newer changes of main until they are resolved (follow-up: bn-1c0yx).
+- If git's record of a workspace is damaged and does not say what its last commit is, maw keeps the record and refuses to destroy the workspace or to create one of that name (bn-2rwzt). A `maw ws create` that is killed at once can leave such a record. The message says which directory to repair or to move away.
+- Workspaces that pre.21 or earlier rebased can still contain damage from then: check them with `maw ws merge <ws> --check` (see pre.22).
+- Commits made inside a submodule of a workspace and not pushed may be lost with the workspace (not confirmed, bn-2950w).
+
+**Verification**
+- **The simulation tiers check after every step that no other workspace has changed (bn-1gy5s).** Random histories also compare merges of workspaces that are behind with git's own result and with `--check`.
+
 ## v1.0.0-pre.22 (2026-12-25)
 
 Twenty-second dogfood pre-release. It fixes data-loss bugs in every rebase maw does (`maw ws sync`, `maw ws advance` and the automatic rebase after a merge): a rebase could silently drop newer changes of main and report success, and merging the workspace then removed them from main. They are in pre.21 and earlier. **Upgrading is strongly recommended.** Two behaviour changes: `maw ws merge` can refuse a workspace that would undo changes on main, and renaming plus editing a file main also changed now merges when the edits do not overlap.
