@@ -686,9 +686,8 @@ impl ManifoldConfig {
 /// `[merge]` in `.maw.toml` is ignored and warned about.
 const MAW_TOML_MERGE_KEYS: &[&str] = &["validation", "auto_resolve_from_main"];
 
-/// A [`ManifoldConfig`] with `[merge.validation]` resolved across the
-/// manifold `config.toml` and the user-editable `.maw.toml`, plus warnings
-/// about `.maw.toml` settings that have no effect.
+/// A [`ManifoldConfig`] plus warnings about `.maw.toml` settings that have no
+/// effect.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LayeredConfig {
     /// The effective configuration.
@@ -706,17 +705,19 @@ impl ManifoldConfig {
     ///    `config.toml` (`.manifold/config.toml`, or
     ///    `.maw/manifold/config.toml` in the consolidated layout) — the
     ///    long-standing location, kept authoritative for compatibility;
-    /// 2. otherwise `[merge.validation]` in `.maw.toml` (the tracked,
-    ///    user-editable config the bootstrap comment points users at);
-    /// 3. otherwise the defaults (no validation).
+    /// 2. otherwise the defaults (no validation).
     ///
-    /// A `.maw.toml` `[merge.validation]` shadowed by (1) and any other
+    /// `[merge.validation]` in `.maw.toml` alone is an error (bn-39cwb): that
+    /// file can be committed, and maw runs no commands from such a file.
+    /// Ignoring it silently would drop a check somebody relies on.
+    ///
+    /// A `.maw.toml` `[merge.validation]` next to (1), and any other
     /// `.maw.toml` `[merge]` key maw does not read (e.g. `drivers`,
     /// `append_only`) produce a warning instead of being silently ignored.
     ///
     /// # Errors
     /// Returns [`ConfigError`] if either file cannot be read or parsed, or
-    /// if `.maw.toml`'s `[merge.validation]` is invalid.
+    /// if `[merge.validation]` is only in `.maw.toml`.
     pub fn load_layered(
         manifold_config_path: &Path,
         maw_toml_path: Option<&Path>,
@@ -736,11 +737,9 @@ impl ManifoldConfig {
     ) -> Result<LayeredConfig, ConfigError> {
         let flavor = crate::model::layout::LayoutFlavor::detect_with_env(root);
         let legacy = flavor.legacy_manifold_config_path(root);
-        Self::load_layered_with_legacy(
-            &flavor.manifold_config_path(root),
-            legacy.as_deref(),
-            maw_toml_path,
-        )
+        let canonical = flavor.manifold_config_path(root);
+        refuse_committed_commands(root, [Some(canonical.as_path()), legacy.as_deref()])?;
+        Self::load_layered_with_legacy(&canonical, legacy.as_deref(), maw_toml_path)
     }
 
     fn load_layered_with_legacy(
@@ -749,7 +748,7 @@ impl ManifoldConfig {
         maw_toml_path: Option<&Path>,
     ) -> Result<LayeredConfig, ConfigError> {
         let base = Self::load_with_legacy(manifold_config_path, legacy_path)?;
-        let mut config = base.config;
+        let config = base.config;
         let mut warnings = base.warnings;
 
         // In the consolidated layout `.maw/config.toml` doubles as the
@@ -779,7 +778,7 @@ impl ManifoldConfig {
             }
         }
 
-        if let Some(v) = maw_merge.get("validation") {
+        if maw_merge.contains_key("validation") {
             let manifold_has_validation = read_toml_table(manifold_config_path)?
                 .as_ref()
                 .and_then(|t| t.get("merge"))
@@ -789,20 +788,20 @@ impl ManifoldConfig {
                     .adopted_legacy_keys
                     .iter()
                     .any(|k| k == "merge.validation");
-            if manifold_has_validation {
-                warnings.push(format!(
-                    "{shown}: [merge.validation] is shadowed by [merge.validation] in \
-                     {manifold_shown} (that one is used)"
-                ));
-            } else {
-                config.merge.validation =
-                    v.clone()
-                        .try_into()
-                        .map_err(|e: toml::de::Error| ConfigError {
-                            path: Some(maw_toml_path.to_owned()),
-                            message: format!("[merge.validation]: {}", e.message()),
-                        })?;
+            if !manifold_has_validation {
+                return Err(ConfigError {
+                    path: Some(maw_toml_path.to_owned()),
+                    message: format!(
+                        "[merge.validation] is not read from this file. maw does not run commands \
+                         from a file that can be committed: whoever can change it would decide \
+                         what runs on your next merge.\n  \
+                         To fix: move [merge.validation] to {manifold_shown}"
+                    ),
+                });
             }
+            warnings.push(format!(
+                "{shown}: [merge.validation] is not used; the one in {manifold_shown} is"
+            ));
         }
         Ok(LayeredConfig { config, warnings })
     }
@@ -844,7 +843,9 @@ impl ManifoldConfig {
     pub fn load_for_root(root: &Path) -> Result<ResolvedConfig, ConfigError> {
         let flavor = crate::model::layout::LayoutFlavor::detect_with_env(root);
         let legacy = flavor.legacy_manifold_config_path(root);
-        Self::load_with_legacy(&flavor.manifold_config_path(root), legacy.as_deref())
+        let canonical = flavor.manifold_config_path(root);
+        refuse_committed_commands(root, [Some(canonical.as_path()), legacy.as_deref()])?;
+        Self::load_with_legacy(&canonical, legacy.as_deref())
     }
 
     /// [`Self::load_for_root`] for callers that were handed an explicit
@@ -863,10 +864,9 @@ impl ManifoldConfig {
         } else {
             None
         };
-        Self::load_with_legacy(
-            &manifold_dir.join(crate::model::layout::CONFIG_FILE),
-            legacy.as_deref(),
-        )
+        let canonical = manifold_dir.join(crate::model::layout::CONFIG_FILE);
+        refuse_committed_commands(root, [Some(canonical.as_path()), legacy.as_deref()])?;
+        Self::load_with_legacy(&canonical, legacy.as_deref())
     }
 
     /// Load `canonical`, then adopt `[merge]` / `[workspace]` keys that are
@@ -955,6 +955,139 @@ impl ManifoldConfig {
         }
         Ok(resolved)
     }
+}
+
+/// Refuse config files that define commands and are committed (bn-39cwb).
+///
+/// maw runs commands only from a config that is local to this checkout. Git
+/// ignores the manifold config, but it can be added by force, and then comes
+/// with every clone and merge. A symlink or a nested repository on the way to
+/// the file can bring in committed content too, so neither is followed.
+///
+/// # Errors
+/// Returns [`ConfigError`] naming the file, or if git cannot be asked.
+pub fn refuse_committed_commands<'a>(
+    root: &Path,
+    files: impl IntoIterator<Item = Option<&'a Path>>,
+) -> Result<(), ConfigError> {
+    for file in files.into_iter().flatten() {
+        // An unreadable file is reported by whoever loads it.
+        let Ok(Some(table)) = read_toml_table(file) else {
+            continue;
+        };
+        if !defines_commands(&table) {
+            continue;
+        }
+        if let Some(detour) = detour(root, file) {
+            return Err(ConfigError {
+                path: Some(file.to_owned()),
+                message: format!(
+                    "this file defines commands, but {detour}. maw runs commands only from a \
+                     local file, and cannot tell who can change this one.\n  \
+                     To fix: put a plain file there. Read the commands before you copy them."
+                ),
+            });
+        }
+        let committed = committed_part(root, file).map_err(|e| ConfigError {
+            path: Some(file.to_owned()),
+            message: format!("could not check whether git tracks this file: {e}"),
+        })?;
+        if let Some(part) = committed {
+            let part = part.display();
+            return Err(ConfigError {
+                path: Some(file.to_owned()),
+                message: format!(
+                    "this file defines commands and is committed ({part}). maw does not run \
+                     commands from a file that can be committed: whoever can change it would \
+                     decide what runs on your next merge.\n  \
+                     To fix: read its commands; if you want them, keep the file but take it out \
+                     of git: git rm -r --cached {part} && git commit -m \"chore: untrack the local maw config\""
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Does a manifold config make maw run something?
+fn defines_commands(config: &toml::Table) -> bool {
+    let Some(merge) = config.get("merge") else {
+        return false;
+    };
+    let validation = merge.get("validation").is_some_and(|v| {
+        ["command", "commands", "preset"]
+            .iter()
+            .any(|key| v.get(key).is_some())
+    });
+    let drivers = merge
+        .get("drivers")
+        .and_then(toml::Value::as_array)
+        .is_some_and(|drivers| drivers.iter().any(|d| d.get("command").is_some()));
+    validation || drivers
+}
+
+/// Why the bytes read from `file` may not be those of a plain file below
+/// `root`: a symlink, or another repository, on the way there.
+fn detour(root: &Path, file: &Path) -> Option<String> {
+    let Ok(relative) = file.strip_prefix(root) else {
+        return Some(format!("it is not below {}", root.display()));
+    };
+    let mut at = root.to_owned();
+    for part in relative.components() {
+        if !matches!(part, std::path::Component::Normal(_)) {
+            return Some(format!("its path has a '{}'", part.as_os_str().display()));
+        }
+        at.push(part);
+        let shown = at.strip_prefix(root).unwrap_or(&at).display().to_string();
+        match std::fs::symlink_metadata(&at) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Some(format!("{shown} is a symlink"));
+            }
+            Ok(_) => {}
+            Err(e) => return Some(format!("{shown} cannot be checked: {e}")),
+        }
+        if at != file && std::fs::symlink_metadata(at.join(".git")).is_ok() {
+            return Some(format!("{shown} is a git repository of its own"));
+        }
+    }
+    None
+}
+
+/// The part of `file`'s path below `root` that git tracks in the checkout at
+/// `root`: the file itself, or a parent of it.
+fn committed_part(
+    root: &Path,
+    file: &Path,
+) -> Result<Option<std::path::PathBuf>, maw_git::GitError> {
+    use maw_git::GitRepo as _;
+
+    // No repository, or a bare one (the v2 layout): nothing here is a checkout.
+    if !root.join(".git").exists() {
+        return Ok(None);
+    }
+    let repo = maw_git::GixRepo::open(root)?;
+    if repo.workdir().is_none() {
+        return Ok(None);
+    }
+    let Ok(relative) = file.strip_prefix(root) else {
+        return Ok(None);
+    };
+    let index = repo.read_index()?;
+    let head = repo.rev_parse_opt("HEAD")?;
+    for part in relative.ancestors().filter(|p| !p.as_os_str().is_empty()) {
+        // Without case: `.MAW` is `.maw` on some file systems.
+        let name = part.to_string_lossy();
+        let in_index = index.iter().any(|e| e.path.eq_ignore_ascii_case(&name));
+        // The index can be out of step with the last commit.
+        let in_head = match head {
+            Some(head) => repo.blob_oid_at_commit(head, part)?.is_some(),
+            None => false,
+        };
+        if in_index || in_head {
+            return Ok(Some(part.to_owned()));
+        }
+    }
+    Ok(None)
 }
 
 /// Read a TOML file as a raw table; `Ok(None)` if it does not exist.
@@ -1222,29 +1355,40 @@ on_failure = "explode"
     }
 
     #[test]
-    fn layered_maw_toml_validation_used_when_manifold_has_none() {
+    fn layered_maw_toml_validation_alone_is_an_error() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let manifold = write(dir.path(), "config.toml", "[repo]\nbranch = \"main\"\n");
         let maw = write(
             dir.path(),
             ".maw.toml",
-            "[merge.validation]\ncommand = \"cargo test\"\non_failure = \"block\"\n",
+            "[merge.validation]\ncommand = \"cargo test\"\n",
         );
-        let l = ManifoldConfig::load_layered(&manifold, Some(&maw)).expect("load");
-        assert_eq!(
-            l.config.merge.validation.command.as_deref(),
-            Some("cargo test")
-        );
-        assert_eq!(l.config.merge.validation.on_failure, OnFailure::Block);
-        assert!(l.warnings.is_empty(), "{:?}", l.warnings);
-
-        // Missing manifold config file behaves the same.
+        let manifold = write(dir.path(), "config.toml", "[repo]\nbranch = \"main\"\n");
         let missing = dir.path().join("nope.toml");
-        let l = ManifoldConfig::load_layered(&missing, Some(&maw)).expect("load");
-        assert_eq!(
-            l.config.merge.validation.command.as_deref(),
-            Some("cargo test")
-        );
+        for path in [&manifold, &missing] {
+            let err = ManifoldConfig::load_layered(path, Some(&maw)).expect_err("refused");
+            let text = err.to_string();
+            assert!(text.contains(".maw.toml"), "{text}");
+            assert!(text.contains(&path.display().to_string()), "{text}");
+        }
+    }
+
+    #[test]
+    fn defines_commands_finds_every_kind() {
+        let yes = [
+            "[merge.validation]\ncommand = \"x\"",
+            "[merge.validation]\ncommands = [\"x\"]",
+            "[merge.validation]\npreset = \"auto\"",
+            "[[merge.drivers]]\nmatch = \"a\"\nkind = \"regenerate\"\ncommand = \"x\"",
+        ];
+        let no = [
+            "",
+            "[merge]\nauto_absorb_ff = false",
+            "[merge.validation]\ntimeout_seconds = 5",
+            "[[merge.drivers]]\nmatch = \"a\"\nkind = \"ours\"",
+        ];
+        let has = |src: &str| defines_commands(&src.parse().expect("toml"));
+        assert!(yes.into_iter().all(has));
+        assert!(!no.into_iter().any(has));
     }
 
     #[test]
@@ -1266,7 +1410,7 @@ on_failure = "explode"
             Some("make check")
         );
         assert_eq!(l.warnings.len(), 1);
-        assert!(l.warnings[0].contains("shadowed"), "{:?}", l.warnings);
+        assert!(l.warnings[0].contains("not used"), "{:?}", l.warnings);
     }
 
     #[test]
@@ -1283,19 +1427,6 @@ on_failure = "explode"
         assert!(l.warnings[0].contains("append_only"));
         assert!(l.config.merge.append_only.is_empty());
         assert!(!l.config.merge.validation.has_commands());
-    }
-
-    #[test]
-    fn layered_invalid_maw_toml_validation_is_an_error() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let manifold = dir.path().join("config.toml");
-        let maw = write(
-            dir.path(),
-            ".maw.toml",
-            "[merge.validation]\ncommand = \"x\"\nbogus = 1\n",
-        );
-        let err = ManifoldConfig::load_layered(&manifold, Some(&maw)).expect_err("invalid");
-        assert!(err.to_string().contains(".maw.toml"), "{err}");
     }
 
     #[test]

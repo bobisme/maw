@@ -215,7 +215,7 @@ impl LayoutFlavor {
     }
 
     /// Where the user-editable `.maw.toml` lives (the file that contains
-    /// `[repo]`, `[hooks]`, etc.).
+    /// `[repo]`, `[lock]`, etc.).
     ///
     /// - V2: `<root>/.maw.toml` then `<root>/ws/default/.maw.toml`.
     /// - Consolidated: `<root>/.maw.toml` at the live root checkout (and

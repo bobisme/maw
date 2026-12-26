@@ -176,16 +176,14 @@ fn kill9_mid_merge_releases_the_lock() {
     let td = tempfile::tempdir().expect("tempdir");
     let root = setup_repo(td.path());
 
-    // A pre-merge hook that sleeps: `ws merge` acquires the epoch lock, then
-    // pauses inside the hook — a real maw process holding the lock, killable
+    // A validation command that sleeps: `ws merge` acquires the epoch lock,
+    // then pauses in VALIDATE — a real maw process holding the lock, killable
     // mid-merge.
     std::fs::write(
-        root.join(".maw.toml"),
-        "[hooks]\npre_merge = [\"sleep 30\"]\n",
+        root.join(".maw/manifold/config.toml"),
+        "[merge.validation]\ncommand = \"sleep 30\"\n",
     )
-    .expect("write .maw.toml");
-    run_git(&root, &["add", "-A"]);
-    run_git(&root, &["commit", "-m", "cfg"]);
+    .expect("write the manifold config");
 
     // A workspace with a committed change so the merge has something to do.
     let out = maw(&root)
@@ -217,7 +215,7 @@ fn kill9_mid_merge_releases_the_lock() {
         .spawn()
         .expect("spawn merge");
 
-    // Wait until the merge is inside the hook holding the lock.
+    // Wait until the merge holds the lock.
     wait_for_held(&root, true, Duration::from_secs(20));
 
     // kill -9 the merge mid-flight.

@@ -206,16 +206,6 @@ pub struct MergeSuccessOutput {
     /// Omitted when the audit is disabled (`invariant.audit = false`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub invariant: Option<super::invariant_audit::AuditReport>,
-    /// bn-1lhb: per-sibling `post_sync` hook outcomes for siblings replayed by
-    /// this merge's auto-rebase pass. Empty when no `post_sync` hook is
-    /// configured or no sibling was replayed.
-    ///
-    /// bn-20fp: RETAINED for backward compatibility (a flat, sibling-agnostic
-    /// list). The authoritative per-sibling location is `siblings[].post_sync_hook`
-    /// — this top-level field carries the same entries, folded up, so existing
-    /// consumers keep working.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub post_sync_hooks: Vec<SiblingPostSyncHook>,
     /// bn-20fp: the new-epoch commit OID this merge produced. Same value as
     /// `epoch` / `epoch_after`; named `merged_sha` for orchestrators that key
     /// on the merge commit rather than the epoch concept.
@@ -281,7 +271,7 @@ impl From<&maw::merge::build_phase::DriverRewrite> for DriverRewriteJson {
 }
 
 /// bn-20fp: one sibling's full auto-rebase outcome in `maw ws merge --format
-/// json`. Nests the bn-1lhb `post_sync_hook` and the bn-2cvx `overlap_hint`.
+/// json`. Nests the bn-2cvx `overlap_hint`.
 #[derive(Debug, Clone, Serialize)]
 pub struct SiblingMergeJson {
     /// Sibling workspace name.
@@ -304,10 +294,6 @@ pub struct SiblingMergeJson {
     /// overlap or the sibling was not replayed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub overlap_hint: Option<super::sync::auto_rebase::OverlapHint>,
-    /// bn-1lhb post-sync hook result for this sibling, present only when a hook
-    /// was configured AND this sibling was replayed. `{ran, exit_code, timed_out}`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub post_sync_hook: Option<SiblingPostSyncHook>,
     /// Short diagnostic for `failed` / refs-only outcomes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
@@ -319,22 +305,6 @@ pub struct MergeRecoveryJson {
     /// Recovery refs pinned during this merge (destroy snapshots, etc.).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pinned_refs: Vec<String>,
-}
-
-/// bn-1lhb: one sibling's post-sync hook result in `maw ws merge --format
-/// json`. `{workspace, ran, exit_code, timed_out}` — deliberately simple and
-/// additive so the bn-20fp merge-JSON completeness bone can fold it in.
-#[derive(Debug, Clone, Serialize)]
-pub struct SiblingPostSyncHook {
-    /// Sibling workspace the hook ran in.
-    pub workspace: String,
-    /// Always `true` — an entry is only emitted when the hook actually ran.
-    pub ran: bool,
-    /// Exit code of the determining command (`-1` on timeout / no code).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub exit_code: Option<i32>,
-    /// Whether the hook timed out.
-    pub timed_out: bool,
 }
 
 /// Structured advice entry for merge JSON output.
@@ -1371,52 +1341,6 @@ fn conflict_retry_message(into_target: &str) -> String {
     format!("fix:resolve-merge-conflicts-into-{sanitized}")
 }
 
-/// Run pre-merge or post-merge hook commands from .maw.toml.
-fn run_hooks(hooks: &[String], hook_type: &str, root: &Path, abort_on_failure: bool) -> Result<()> {
-    if hooks.is_empty() {
-        return Ok(());
-    }
-
-    println!("Running {hook_type} hooks...");
-
-    for (i, cmd) in hooks.iter().enumerate() {
-        println!("  [{}/{}] {cmd}", i + 1, hooks.len());
-
-        let output = std::process::Command::new("sh")
-            .args(["-c", cmd])
-            .current_dir(root)
-            .output()
-            .with_context(|| format!("Failed to execute hook command: {cmd}"))?;
-
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        if !stdout.trim().is_empty() {
-            for line in stdout.lines() {
-                println!("      {line}");
-            }
-        }
-        if !stderr.trim().is_empty() {
-            for line in stderr.lines() {
-                eprintln!("      {line}");
-            }
-        }
-
-        if !output.status.success() {
-            let exit_code = output.status.code().unwrap_or(-1);
-            if abort_on_failure {
-                bail!(
-                    "{hook_type} hook failed (exit code {exit_code}): {cmd}\n  \
-                     Merge aborted. Fix the issue and try again."
-                );
-            }
-            eprintln!("  WARNING: {hook_type} hook failed (exit code {exit_code}): {cmd}");
-        }
-    }
-
-    println!("{hook_type} hooks complete.");
-    Ok(())
-}
-
 // ---------------------------------------------------------------------------
 // Merge check (pre-flight)
 // ---------------------------------------------------------------------------
@@ -1571,6 +1495,14 @@ fn stale_merge_block_message(stale_sources: &[String]) -> String {
         "Stale workspaces cannot be merged/planned: {list}.\n  \
          To fix: run `maw ws sync <workspace>` for each stale workspace (or `maw ws advance <workspace>` for persistent workspaces), then retry."
     )
+}
+
+/// The config the VALIDATE phase uses. Refuses commands from a file that can be
+/// committed (bn-39cwb).
+fn load_validation_config(root: &Path) -> Result<ManifoldConfig> {
+    let manifold_dir =
+        maw_core::model::layout::LayoutFlavor::detect_with_env(root).manifold_dir(root);
+    super::load_manifold_config_layered(root, &manifold_dir)
 }
 
 /// Pre-flight merge check using the new merge engine.
@@ -1755,6 +1687,7 @@ fn check_merge_result_for_target(
 
     let root = repo_root()?;
     let maw_config = MawConfig::load(&root)?;
+    load_validation_config(&root)?;
     let default_ws = maw_config.default_workspace();
     let backend = get_backend()?;
     let branch_ref = format!("refs/heads/{target_branch}");
@@ -2197,7 +2130,6 @@ pub fn plan_merge(
 
     let manifold_dir =
         maw_core::model::layout::LayoutFlavor::detect_with_env(&root).manifold_dir(&root);
-    // bn-ila3: `[merge.validation]` may also come from `.maw.toml`.
     let manifold_config = super::load_manifold_config_layered(&root, &manifold_dir)?;
     let sources = parse_workspace_ids(workspaces)?;
     validate_workspace_dirs(&sources, &backend)?;
@@ -4061,27 +3993,6 @@ fn reconcile_epoch_with_branch(
                                     super::materialize_verify::MaterializeOp::FfAbsorbReplay,
                                 );
                             }
-                            // bn-1lhb: run the post-sync hook for this
-                            // FF-absorbed sibling. Signal only — a failure never
-                            // aborts the absorb (the replay already succeeded);
-                            // it's persisted and reported as a NOTE.
-                            if let Some(hook) = super::post_sync_hook::run_post_sync_hooks(
-                                root,
-                                &c.name,
-                                &c.ws_path,
-                                branch_oid.as_str(),
-                            ) && hook.failed()
-                            {
-                                let detail = if hook.timed_out {
-                                    "timed out".to_string()
-                                } else {
-                                    format!("exit {}", hook.exit_code.unwrap_or(-1))
-                                };
-                                notes.push(format!(
-                                    "  {}: post-sync hook failed ({detail}) — see maw ws status {}",
-                                    c.name, c.name
-                                ));
-                            }
                         }
                         Err(e) => {
                             tracing::warn!(
@@ -5482,6 +5393,8 @@ pub fn merge(workspaces: &[String], opts: &MergeOptions<'_>) -> Result<()> {
     // bn-hcbc8: an unparseable config refuses the merge BEFORE the lock, the
     // FF-absorb reconcile, or PREPARE — never silently run on defaults.
     let manifold_config_preflight = super::require_manifold_config(&root, "maw ws merge")?;
+    // bn-39cwb: so does one that defines commands where they are not allowed.
+    load_validation_config(&root)?;
     // bn-13rc: hold the repo-level epoch lock for the WHOLE merge — the
     // FF-absorb reconcile below, PREPARE→BUILD→COMMIT, sibling auto-rebase, and
     // cleanup all read-modify-write shared epoch state. Acquired here (before
@@ -5580,8 +5493,6 @@ pub fn merge(workspaces: &[String], opts: &MergeOptions<'_>) -> Result<()> {
     if dry_run {
         return preview_merge(&ws_to_merge, &root, into_target, format);
     }
-
-    run_hooks(&maw_config.hooks.pre_merge, "pre-merge", &root, true)?;
 
     if ws_to_merge.len() == 1 {
         textln!("Adopting workspace: {}", ws_to_merge[0]);
@@ -6051,7 +5962,6 @@ pub fn merge(workspaces: &[String], opts: &MergeOptions<'_>) -> Result<()> {
     // -----------------------------------------------------------------------
     // Phase 3: VALIDATE — run post-merge validation commands
     // -----------------------------------------------------------------------
-    // bn-ila3: `[merge.validation]` may also come from `.maw.toml`.
     let manifold_config = super::load_manifold_config_layered(&root, &manifold_dir)?;
     let validation_config = &manifold_config.merge.validation;
 
@@ -6434,11 +6344,6 @@ pub fn merge(workspaces: &[String], opts: &MergeOptions<'_>) -> Result<()> {
     // (text NOTE line + JSON `sibling_conflicts`) so it isn't buried in the
     // middle of the merge output.
     let mut sibling_conflict_names: Vec<String> = Vec::new();
-    // bn-1lhb: per-sibling post-sync hook outcomes from this auto-rebase pass,
-    // surfaced in the final merge summary (text NOTE lines + JSON
-    // `post_sync_hooks`) so a compile break at rebase time is flagged here, not
-    // minutes later at pre-merge test time.
-    let mut sibling_hook_results: Vec<SiblingPostSyncHook> = Vec::new();
     // bn-20fp: rich per-sibling rows for the merge JSON's `siblings[]`.
     let mut sibling_json: Vec<SiblingMergeJson> = Vec::new();
     if target_updates_epoch {
@@ -6476,14 +6381,6 @@ pub fn merge(workspaces: &[String], opts: &MergeOptions<'_>) -> Result<()> {
                         sibling_conflict_names.push(report.name.clone());
                     }
                     _ => {}
-                }
-                if let Some(hook) = &report.post_sync_hook {
-                    sibling_hook_results.push(SiblingPostSyncHook {
-                        workspace: report.name.clone(),
-                        ran: hook.ran,
-                        exit_code: hook.exit_code,
-                        timed_out: hook.timed_out,
-                    });
                 }
             }
         }
@@ -6560,8 +6457,6 @@ pub fn merge(workspaces: &[String], opts: &MergeOptions<'_>) -> Result<()> {
     maw_core::merge_state::clear_merge_journal(&manifold_dir)
         .map_err(|e| anyhow::anyhow!("cleanup failed: {e}"))?;
 
-    run_hooks(&maw_config.hooks.post_merge, "post-merge", &root, false)?;
-
     // Message is always provided by the caller (enforced in mod.rs dispatch).
     let msg = message.expect("merge message must be provided by caller");
     let next_command = target_change_id.map_or_else(
@@ -6619,20 +6514,6 @@ pub fn merge(workspaces: &[String], opts: &MergeOptions<'_>) -> Result<()> {
             sibling_conflict_names.join(", ")
         ));
     }
-    for hook in &sibling_hook_results {
-        if hook.timed_out || hook.exit_code.is_some_and(|c| c != 0) {
-            let detail = if hook.timed_out {
-                "timed out".to_string()
-            } else {
-                format!("exit {}", hook.exit_code.unwrap_or(-1))
-            };
-            warnings.push(format!(
-                "{}: post-sync hook failed ({detail}) — see maw ws status {}",
-                hook.workspace, hook.workspace
-            ));
-        }
-    }
-
     // bn-39zu: pure-rewind detections — a source's "new" content for a path
     // is byte-identical to an already-superseded older blob. These get the
     // louder `WARNING:` prefix in text mode (not folded into the generic
@@ -6666,7 +6547,6 @@ pub fn merge(workspaces: &[String], opts: &MergeOptions<'_>) -> Result<()> {
             invariant: invariant_report
                 .is_enabled()
                 .then(|| invariant_report.clone()),
-            post_sync_hooks: sibling_hook_results.clone(),
             merged_sha: candidate.clone(),
             epoch_before: epoch_before_oid.as_str().to_string(),
             epoch_after: candidate,
@@ -6690,7 +6570,7 @@ pub fn merge(workspaces: &[String], opts: &MergeOptions<'_>) -> Result<()> {
         textln!("Merged to {branch}: {msg} from {}", ws_to_merge.join(", "));
         // bn-20fp: surface the machine-parseable warnings as NOTE lines so text
         // and JSON stay in lockstep (dirty-trunk preservation, sibling
-        // conflicts, failed post-sync hooks).
+        // conflicts).
         for warning in &warnings {
             textln!("NOTE: {warning}");
         }
@@ -9724,13 +9604,6 @@ fn sibling_report_to_json(
         Vec::new()
     };
 
-    let post_sync_hook = report.post_sync_hook.as_ref().map(|h| SiblingPostSyncHook {
-        workspace: report.name.clone(),
-        ran: h.ran,
-        exit_code: h.exit_code,
-        timed_out: h.timed_out,
-    });
-
     SiblingMergeJson {
         name: report.name.clone(),
         action,
@@ -9738,7 +9611,6 @@ fn sibling_report_to_json(
         conflicted,
         conflict_files,
         overlap_hint,
-        post_sync_hook,
         reason,
     }
 }
@@ -10527,7 +10399,6 @@ mod tests {
             advice: vec![],
             sibling_conflicts: vec![],
             invariant: None,
-            post_sync_hooks: vec![],
             merged_sha: "a".repeat(40),
             epoch_before: "b".repeat(40),
             epoch_after: "a".repeat(40),
@@ -10589,7 +10460,6 @@ mod tests {
             advice: vec![],
             sibling_conflicts: vec!["bob".to_string()],
             invariant: None,
-            post_sync_hooks: vec![],
             merged_sha: "a".repeat(40),
             epoch_before: "b".repeat(40),
             epoch_after: "a".repeat(40),
@@ -10605,7 +10475,6 @@ mod tests {
                     count: 1,
                     sample_paths: vec!["src/engine.rs".to_string()],
                 }),
-                post_sync_hook: None,
                 reason: None,
             }],
             warnings: vec!["1 sibling workspace(s) now have conflicts: bob".to_string()],

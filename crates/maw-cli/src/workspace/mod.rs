@@ -51,7 +51,6 @@ pub(crate) mod oplog_runtime;
 mod overlap;
 #[cfg(test)]
 mod path_domain;
-pub(crate) mod post_sync_hook;
 mod prune;
 pub(crate) mod recover;
 pub(crate) mod resolve;
@@ -97,13 +96,14 @@ pub struct MawConfig {
     #[allow(dead_code)]
     merge: MergeConfig,
     #[serde(default)]
-    hooks: HooksConfig,
-    #[serde(default)]
     repo: RepoConfig,
     #[serde(default)]
     lock: LockConfig,
     #[serde(default)]
     invariant: InvariantConfig,
+    /// The refusal if the file still has `[hooks]` commands (bn-39cwb).
+    #[serde(skip)]
+    removed_hooks: Option<String>,
 }
 
 /// Repo-level epoch lock configuration (bn-13rc, `[lock]` in `.maw.toml`).
@@ -189,48 +189,32 @@ impl RepoConfig {
     }
 }
 
-/// Hook configuration for running commands before/after operations
-#[derive(Debug, Deserialize)]
-pub struct HooksConfig {
-    /// Commands to run before merge. Merge aborts if any command fails (non-zero exit).
-    #[serde(default)]
-    pub(crate) pre_merge: Vec<String>,
-    /// Commands to run after merge. Warnings are shown on failure but don't abort.
-    #[serde(default)]
-    pub(crate) post_merge: Vec<String>,
-    /// bn-1lhb: commands run inside a workspace after ANY successful sync/
-    /// auto-rebase replay (direct `ws sync --rebase`, merge-triggered sibling
-    /// auto-rebase, and FF-absorb sibling replays). jj model: a non-zero exit
-    /// is a SIGNAL only — it never blocks or rolls back the sync/merge and
-    /// never changes its exit code. The pass/fail is persisted per workspace
-    /// and surfaced in `ws list`/`ws status` and the triggering merge summary.
-    /// Example: `post_sync = ["cargo check --workspace"]`.
-    #[serde(default)]
-    pub(crate) post_sync: Vec<String>,
-    /// bn-1lhb: per-hook wall-clock timeout in seconds. A hook that exceeds it
-    /// is killed and recorded as failed (`timed_out`), so a hung hook can never
-    /// wedge a merge. Applies to `post_sync` hooks.
-    #[serde(default = "HooksConfig::default_hook_timeout_seconds")]
-    pub(crate) hook_timeout_seconds: u64,
-}
-
-impl Default for HooksConfig {
-    fn default() -> Self {
-        Self {
-            pre_merge: Vec::new(),
-            post_merge: Vec::new(),
-            post_sync: Vec::new(),
-            hook_timeout_seconds: Self::default_hook_timeout_seconds(),
-        }
-    }
-}
-
-impl HooksConfig {
-    /// Generous default so an ordinary `cargo check` never trips the timeout,
-    /// while still bounding a genuinely hung hook.
-    const fn default_hook_timeout_seconds() -> u64 {
-        300
-    }
+/// The message for a `.maw.toml` that still has commands under `[hooks]`
+/// (bn-39cwb). maw used to run them; ignoring them silently could drop a check
+/// somebody relies on.
+fn removed_hooks_message(table: &toml::Table, file: &Path, local: &Path) -> Option<String> {
+    let hooks = table.get("hooks")?;
+    let found: Vec<&str> = ["pre_merge", "post_merge", "post_sync"]
+        .into_iter()
+        .filter(|key| match hooks.get(key) {
+            None => false,
+            Some(toml::Value::Array(commands)) => !commands.is_empty(),
+            Some(_) => true,
+        })
+        .collect();
+    (!found.is_empty()).then(|| {
+        format!(
+            "{}: [hooks] is no longer supported (found {}). maw does not run commands from a \
+             file that can be committed: whoever can change it would decide what runs on your \
+             next merge.\n  \
+             To fix: remove [hooks]. A check that must pass before a merge lands goes into {}:\n    \
+             [merge.validation]\n    \
+             command = \"<command>\"",
+            file.display(),
+            found.join(", "),
+            local.display()
+        )
+    })
 }
 
 /// Merge-specific configuration
@@ -253,7 +237,9 @@ impl MawConfig {
     ///
     /// Returns an error if the config file cannot be read or parsed.
     pub fn load(repo_root: &Path) -> Result<Self> {
-        Self::try_load(repo_root).map_err(|e| anyhow::anyhow!("{e}\n  {}", e.fix_line()))
+        Self::try_load(repo_root)
+            .map_err(|e| anyhow::anyhow!("{e}\n  {}", e.fix_line()))?
+            .without_hooks()
     }
 
     /// Load `.maw.toml`, keeping the failure typed so callers can phrase the
@@ -266,7 +252,7 @@ impl MawConfig {
                     path: candidate.clone(),
                     detail: format!("cannot read: {e}"),
                 })?;
-                let config: Self = toml::from_str(&content).map_err(|e| InvalidMawToml {
+                let mut config: Self = toml::from_str(&content).map_err(|e| InvalidMawToml {
                     path: candidate.clone(),
                     detail: e.to_string().trim_end().to_owned(),
                 })?;
@@ -274,6 +260,11 @@ impl MawConfig {
                 // so maw would silently run on the default. Warn (never fail:
                 // a config written for a newer maw must keep working).
                 if let Ok(table) = content.parse::<toml::Table>() {
+                    config.removed_hooks = removed_hooks_message(
+                        &table,
+                        &candidate,
+                        &flavor.manifold_config_path(repo_root),
+                    );
                     // bn-15ebo: in the consolidated layout the `.maw.toml`
                     // fallback is the deprecated manifold location too; its
                     // `[merge]` / `[workspace]` sections are read (with a
@@ -289,6 +280,8 @@ impl MawConfig {
                         };
                     let warnings: Vec<String> = maw_toml_keys::unknown_keys(&table, adopted)
                         .iter()
+                        // Reported as removed, not as ignored.
+                        .filter(|k| k.path != "hooks" || config.removed_hooks.is_none())
                         .map(|k| format!("{}: {}", candidate.display(), k.describe()))
                         .collect();
                     emit_config_warnings(&warnings);
@@ -311,7 +304,9 @@ impl MawConfig {
     /// Returns an actionable refusal naming the file, the parse error (with its
     /// line) and the fix.
     pub fn require(repo_root: &Path, command: &str) -> Result<Self> {
-        Self::try_load(repo_root).map_err(|e| e.refusal(command))
+        Self::try_load(repo_root)
+            .map_err(|e| e.refusal(command))?
+            .without_hooks()
     }
 
     /// Load `.maw.toml` for a read-only command or a best-effort code path that
@@ -321,10 +316,12 @@ impl MawConfig {
     /// but warns loudly (once per process) with the file and the parse error.
     #[must_use]
     pub fn load_or_warn(repo_root: &Path) -> Self {
-        Self::try_load(repo_root).unwrap_or_else(|e| {
+        let config = Self::try_load(repo_root).unwrap_or_else(|e| {
             emit_config_warnings(&[e.warning()]);
             Self::default()
-        })
+        });
+        emit_config_warnings(config.removed_hooks.as_slice());
+        config
     }
 
     /// The configured branch name (default: "main").
@@ -357,14 +354,12 @@ impl MawConfig {
         self.invariant.audit
     }
 
-    /// bn-1lhb: configured post-sync hook commands (empty = feature off).
-    pub(crate) fn post_sync_hooks(&self) -> &[String] {
-        &self.hooks.post_sync
-    }
-
-    /// bn-1lhb: per-hook wall-clock timeout in seconds (default 300).
-    pub(crate) const fn hook_timeout_seconds(&self) -> u64 {
-        self.hooks.hook_timeout_seconds
+    /// Refuse a file that still has `[hooks]` commands.
+    fn without_hooks(self) -> Result<Self> {
+        match self.removed_hooks {
+            Some(message) => bail!("{message}"),
+            None => Ok(self),
+        }
     }
 }
 
@@ -388,7 +383,7 @@ impl InvalidMawToml {
         anyhow::anyhow!(
             "{self}\n  `{command}` refuses to run with default settings instead: a typo \
              there could silently operate on branch \"main\" and workspace \"default\" \
-             ([repo]), or change [lock] / [invariant] / [hooks] settings.\n  {}",
+             ([repo]), or change [lock] / [invariant] settings.\n  {}",
             self.fix_line()
         )
     }
@@ -1084,19 +1079,6 @@ pub enum WorkspaceCommands {
     ///
     /// Pass --no-rebase to refuse the sync if the workspace has commits
     /// ahead — the workspace is left untouched (no destructive reset).
-    ///
-    /// POST-SYNC HOOK: configure `post_sync` under the `hooks` table in
-    /// `.maw.toml` to run an optional per-workspace command inside the
-    /// workspace after any successful sync/auto-rebase replay — direct sync,
-    /// merge-triggered sibling auto-rebase, and FF-absorb replays. A
-    /// textually-clean replay can still fail to compile when a merged sibling
-    /// reworked an API; the hook catches that at rebase time. For example set
-    /// `post_sync` to run `cargo check --workspace`. A non-zero exit is a
-    /// SIGNAL only — it never blocks or changes the sync/merge exit code.
-    /// The last result is persisted per workspace and shown as a
-    /// `hook:FAIL` marker in `maw ws list` / `maw ws status` and as a NOTE in
-    /// the triggering merge summary. Tune the per-hook kill timeout with
-    /// `hook_timeout_seconds` (default 300).
     Sync {
         /// Name of the workspace to sync (defaults to current workspace)
         name: Option<String>,
@@ -1456,8 +1438,7 @@ pub enum WorkspaceCommands {
     ///                     skipped_in_progress|skipped_in_use|
     ///                     skipped_quarantine|failed),
     ///                     replayed_commits, conflicted, conflict_files[],
-    ///                     overlap_hint {count, sample_paths}, post_sync_hook
-    ///                     {ran, exit_code, timed_out}, reason}
+    ///                     overlap_hint {count, sample_paths}, reason}
     ///   warnings[]        every NOTE/WARNING the text path prints
     ///   invariant         Prime-Invariant audit {siblings_checked, orphaned[]}
     ///   cwd_destroyed      true if the caller's cwd was inside a destroyed workspace
@@ -2411,13 +2392,12 @@ pub fn resolve_workspace_path_for_cd(name: &str) -> Result<PathBuf> {
 
 /// Load the manifold `config.toml` layered with `.maw.toml` (bn-ila3).
 ///
-/// `[merge.validation]` may come from the user-editable `.maw.toml`
-/// (precedence in [`ManifoldConfig::load_layered`]). Warnings about shadowed
-/// or ignored `.maw.toml` settings go to stderr.
+/// Warnings about `.maw.toml` settings without effect go to stderr.
 ///
 /// # Errors
 ///
-/// Returns an error if either config file cannot be read or parsed.
+/// Returns an error if either config file cannot be read or parsed, or if one
+/// that can be committed defines commands (bn-39cwb).
 pub fn load_manifold_config_layered(root: &Path, manifold_dir: &Path) -> Result<ManifoldConfig> {
     let maw_toml = LayoutFlavor::detect_with_env(root)
         .maw_toml_search_paths(root, DEFAULT_WORKSPACE)
@@ -2426,7 +2406,9 @@ pub fn load_manifold_config_layered(root: &Path, manifold_dir: &Path) -> Result<
     let layered = if LayoutFlavor::detect_with_env(root).manifold_dir(root) == manifold_dir {
         ManifoldConfig::load_layered_for_root(root, maw_toml.as_deref())
     } else {
-        ManifoldConfig::load_layered(&manifold_dir.join("config.toml"), maw_toml.as_deref())
+        let config = manifold_dir.join("config.toml");
+        maw_core::config::refuse_committed_commands(root, [Some(config.as_path())])
+            .and_then(|()| ManifoldConfig::load_layered(&config, maw_toml.as_deref()))
     }
     .map_err(|e| anyhow::anyhow!("{e}"))?;
     emit_config_warnings(&layered.warnings);

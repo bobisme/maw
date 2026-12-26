@@ -1,6 +1,6 @@
-//! bn-28s78: gaps in the bn-1fcox crashed-merge recovery.
+//! bn-28s78: a gap in the bn-1fcox crashed-merge recovery.
 //!
-//! 1. Dirty-target replay: the live merge passed the merge engine's
+//! Dirty-target replay: the live merge passed the merge engine's
 //!    `resolved_paths` to the target checkout's snapshot replay; recovery
 //!    (which has no such list in the journal) passed `&[]`. The only paths
 //!    that list ever added to the replay's 3-way set were paths whose
@@ -12,11 +12,6 @@
 //!    user's version anyway, while a crash-recovered merge reported a clean
 //!    replay. Same bytes, different story. The replay now depends only on
 //!    (anchor, merged commit, snapshot), so both agree and neither lies.
-//!
-//! 2. Post-merge hooks: the live merge runs `[hooks] post_merge` as its very
-//!    last step (after clearing the journal), so a journal on disk proves
-//!    they never ran. Recovery deliberately does not run them late; it says
-//!    so and lists them.
 //!
 //! The crash tests need `--features failpoints` (`just sg1-faithful-test`).
 
@@ -275,93 +270,4 @@ fn recovered_merge_replays_target_exactly_like_live_merge() {
         );
         assert_eq!(recovered, expected_state(dirty), "{dirty:?}:\n{text}");
     }
-}
-
-/// Post-merge hooks: never run by recovery (a journal proves the merge never
-/// reached them), always reported with the commands to run; the live merge
-/// still runs them.
-#[cfg(feature = "failpoints")]
-#[test]
-fn recovery_reports_skipped_post_merge_hooks_and_does_not_run_them() {
-    let hook_dir = tempfile::tempdir().expect("tempdir");
-    let hook_log = hook_dir.path().join("hook.log");
-    let hook_cmd = format!("echo ran >> '{}'", hook_log.display());
-
-    let dir = tempfile::tempdir().expect("tempdir");
-    let root = dir.path();
-    init_repo(root, &[("f.txt", "base\n")]);
-    std::fs::write(
-        root.join(".maw.toml"),
-        format!(
-            "[hooks]\npost_merge = [\"{}\"]\n",
-            hook_cmd.replace('"', "\\\"")
-        ),
-    )
-    .expect("write .maw.toml");
-    commit_config_and_sync(root);
-    ws_commit(root, "a", "a.txt", "a\n");
-    ws_commit(root, "b", "b.txt", "b\n");
-
-    let merge = |ws: &str, fp: Option<&str>| {
-        maw_raw(
-            root,
-            &[
-                "ws",
-                "merge",
-                ws,
-                "--into",
-                "default",
-                "--destroy",
-                "--message",
-                &format!("merge {ws}"),
-            ],
-            fp,
-        )
-    };
-
-    // Explicit --recover (text).
-    let crash = merge("a", Some("FP_COMMIT_AFTER_EPOCH_CAS=abort"));
-    assert!(!crash.status.success(), "{}", combined(&crash));
-    let text = maw(root, &["ws", "merge", "--recover"]);
-    assert!(text.contains("already landed"), "{text}");
-    assert!(
-        text.contains("Post-merge hooks were NOT run") && text.contains(&hook_cmd),
-        "recovery must say the post-merge hooks were skipped and list them:\n{text}"
-    );
-    assert!(
-        !hook_log.exists(),
-        "recovery must not run post-merge hooks late:\n{text}"
-    );
-
-    // Auto-recovery at the next merge's start (stderr) + JSON via --recover
-    // are covered by the same Finalized report; check JSON explicitly.
-    let crash = merge("b", Some("FP_COMMIT_AFTER_EPOCH_CAS=abort"));
-    assert!(!crash.status.success(), "{}", combined(&crash));
-    let out = maw_raw(
-        root,
-        &["ws", "merge", "--recover", "--format", "json"],
-        None,
-    );
-    assert!(out.status.success(), "{}", combined(&out));
-    let json: serde_json::Value =
-        serde_json::from_slice(&out.stdout).expect("recover --format json is one JSON document");
-    assert_eq!(json["action"], "finalized", "{json}");
-    assert_eq!(
-        json["post_merge_hooks_skipped"],
-        serde_json::json!([hook_cmd]),
-        "{json}"
-    );
-    assert!(
-        !hook_log.exists(),
-        "JSON recovery must not run hooks either"
-    );
-
-    // The live merge still runs them (the hook config is live).
-    ws_commit(root, "c", "c.txt", "c\n");
-    let out = merge("c", None);
-    assert!(out.status.success(), "{}", combined(&out));
-    assert_eq!(
-        std::fs::read_to_string(&hook_log).expect("live merge ran the post-merge hook"),
-        "ran\n"
-    );
 }

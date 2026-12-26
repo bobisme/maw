@@ -2,8 +2,7 @@
 //!
 //! 1. VALIDATE hardcoded `<root>/.manifold/validate-tmp`, so every validation
 //!    run in a consolidated repo created a stray `.manifold/` at the root.
-//! 2. `[merge.validation]` in the user-editable `.maw.toml` was silently
-//!    ignored (only the manifold `config.toml` was read).
+//! 2. (Was: `[merge.validation]` in `.maw.toml`. Refused since bn-39cwb.)
 //! 3. Quarantine workspaces (`merge-quarantine-<id>`) live under
 //!    `.maw/workspaces/` and were treated as ordinary siblings by later
 //!    merges: sibling auto-rebase and FF-absorb would re-base the candidate
@@ -106,24 +105,24 @@ fn merge(root: &Path, name: &str) -> Output {
     )
 }
 
-/// Items 1 + 2: `[merge.validation]` in `.maw.toml` is honored (it blocks a
-/// broken merge) and running validation leaves no root `.manifold/`.
+/// Item 1: validation blocks a broken merge, and running it leaves no root
+/// `.manifold/`.
 #[test]
-fn maw_toml_validation_is_honored_without_stray_root_manifold_dir() {
+fn validation_leaves_no_stray_root_manifold_dir() {
     let dir = init_consolidated();
     let root = dir.path();
     std::fs::write(
-        root.join(".maw.toml"),
+        root.join(".maw").join("manifold").join("config.toml"),
         "[merge.validation]\ncommand = \"test ! -f BROKEN\"\non_failure = \"block\"\n",
     )
-    .expect("write .maw.toml");
+    .expect("write manifold config");
 
     commit_in_ws(root, "worker", "echo x > BROKEN");
     let out = merge(root, "worker");
     let text = combined(&out);
     assert!(
         !out.status.success() && text.contains("Validation FAILED"),
-        ".maw.toml [merge.validation] must run and block the merge:\n{text}"
+        "[merge.validation] must run and block the merge:\n{text}"
     );
     assert!(
         !root.join("BROKEN").exists(),

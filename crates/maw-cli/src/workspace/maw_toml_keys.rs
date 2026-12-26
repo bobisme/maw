@@ -17,15 +17,6 @@ const KNOWN_KEYS: &[(&str, Option<&[&str]>)] = &[
     ("repo", Some(&["branch", "default_workspace"])),
     ("lock", Some(&["no_wait", "wait_seconds"])),
     ("invariant", Some(&["audit"])),
-    (
-        "hooks",
-        Some(&[
-            "pre_merge",
-            "post_merge",
-            "post_sync",
-            "hook_timeout_seconds",
-        ]),
-    ),
     ("merge", None),
 ];
 
@@ -154,8 +145,7 @@ mod tests {
     #[test]
     fn known_keys_are_not_reported() {
         let src = "[repo]\nbranch='m'\ndefault_workspace='d'\n[lock]\nno_wait=true\n\
-                   wait_seconds=1\n[invariant]\naudit=false\n[hooks]\npre_merge=[]\n\
-                   post_merge=[]\npost_sync=[]\nhook_timeout_seconds=1\n\
+                   wait_seconds=1\n[invariant]\naudit=false\n\
                    [merge]\nanything=1\n";
         assert_eq!(unknown(src), vec![]);
     }

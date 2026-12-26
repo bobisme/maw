@@ -216,7 +216,7 @@ fn unknown_maw_toml_keys_warn_with_path_and_suggestion() {
     repo.seed_files(&[("src/lib.rs", "// lib\n")]);
     write_maw_toml(
         &repo,
-        "[repo]\nbrnach = \"trunk\"\n\n[lokc]\nno_wait = true\n\n[hooks]\npost_sycn = []\n",
+        "[repo]\nbrnach = \"trunk\"\n\n[lokc]\nno_wait = true\n\n[invariant]\nadit = true\n",
     );
 
     let out = repo.maw_raw(&["ws", "status"]);
@@ -228,7 +228,7 @@ fn unknown_maw_toml_keys_warn_with_path_and_suggestion() {
     for (key, nearest) in [
         ("repo.brnach", "repo.branch"),
         ("lokc", "lock"),
-        ("hooks.post_sycn", "hooks.post_sync"),
+        ("invariant.adit", "invariant.audit"),
     ] {
         assert!(
             stderr.contains(&format!("`{key}`")),
@@ -271,7 +271,6 @@ fn known_maw_toml_keys_do_not_warn() {
         "[repo]\nbranch = \"main\"\ndefault_workspace = \"default\"\n\n\
          [lock]\nno_wait = false\nwait_seconds = 10\n\n\
          [invariant]\naudit = true\n\n\
-         [hooks]\npre_merge = []\npost_merge = []\npost_sync = []\nhook_timeout_seconds = 300\n\n\
          [merge]\nauto_resolve_from_main = []\n",
     );
     let out = repo.maw_raw(&["ws", "status"]);
