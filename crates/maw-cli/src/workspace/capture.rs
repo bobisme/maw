@@ -41,7 +41,7 @@ use maw_core::refs;
 /// Ref namespace for recovery pins.
 ///
 /// Format: `refs/manifold/recovery/<workspace-name>/<timestamp>`
-pub const RECOVERY_PREFIX: &str = "refs/manifold/recovery/";
+pub use maw_git::RECOVERY_PREFIX;
 
 /// Build the recovery ref name for a workspace capture.
 #[must_use]
@@ -157,9 +157,9 @@ pub fn capture_before_destroy(
         // No dirty files — check if HEAD is ahead of base epoch
         let head_oid = resolve_head(ws_path)?;
         if head_oid.as_str() == base_epoch.as_str() {
-            // Workspace is clean and at epoch — nothing to capture
-            tracing::debug!("workspace is clean and at epoch, nothing to capture");
-            return Ok(None);
+            // Workspace is clean and at epoch — nothing to capture, unless it
+            // was made from a commit that is on no branch.
+            return keep_last_commit(ws_path, ws_name);
         }
         // HEAD is ahead of epoch but no dirty files — pin HEAD
         return pin_head_only(ws_path, ws_name, &head_oid);
@@ -215,10 +215,35 @@ pub fn capture_hidden_stale_before_destroy(
         );
     }
     if hidden.paths.is_empty() {
-        return Ok(None);
+        return keep_last_commit(ws_path, ws_name);
     }
     warn_hidden_divergence(ws_name, &hidden.paths);
     capture_paths_to_ref(ws_path, ws_name, &hidden.paths, RefKind::Destroy)
+}
+
+/// Pin HEAD of a workspace without changes if no branch has it (bn-2rwzt). It
+/// can be the commit the workspace was made from, or commits that undo each
+/// other.
+fn keep_last_commit(ws_path: &Path, ws_name: &str) -> Result<Option<CaptureResult>> {
+    let repo = maw_git::GixRepo::open(ws_path)
+        .with_context(|| format!("failed to open {}", ws_path.display()))?;
+    let Some(head) = repo.rev_parse_opt("HEAD")? else {
+        return Ok(None);
+    };
+    let kept = repo
+        .keep_commit(ws_name, head)
+        .with_context(|| format!("failed to pin the last commit of workspace '{ws_name}'"))?;
+    kept.map(|kept| {
+        // It can be a snapshot on top of HEAD.
+        let pinned = repo.rev_parse(&kept.ref_name)?;
+        Ok(CaptureResult {
+            commit_oid: GitOid::new(&pinned.to_string())?,
+            pinned_ref: kept.ref_name,
+            dirty_paths: Vec::new(),
+            mode: CaptureMode::HeadOnly,
+        })
+    })
+    .transpose()
 }
 
 /// Tracked paths whose on-disk bytes disagree with HEAD but which every
@@ -639,7 +664,8 @@ pub fn resolve_head(ws_path: &Path) -> Result<GitOid> {
 /// writes them, so writing one without the epoch lock (e.g. from the
 /// lock-free auto-sync pre-overwrite pin) cannot race a protocol ref. The only
 /// deleters are `maw gc --recovery-snapshots` (epoch lock held) and
-/// `maw ws recover --gc` (keeps the newest pin per workspace).
+/// `maw ws recover --gc` (keeps the newest pin per workspace, and every pin with
+/// commits that nothing else has).
 fn pin_head_only(
     ws_path: &Path,
     ws_name: &str,

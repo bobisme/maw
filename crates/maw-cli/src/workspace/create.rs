@@ -173,6 +173,16 @@ fn create_with_output(
     let ws_id = WorkspaceId::new_for_create(name)
         .map_err(|e| anyhow::anyhow!("Invalid workspace name: {e}"))?;
 
+    // The backend does this too, without saying what it kept.
+    let kept = manifold_refs::keep_last_commit(&root, name)
+        .map_err(|e| anyhow::anyhow!("An earlier workspace '{name}' left something behind: {e}"))?;
+    super::prune_worktree_records(&root, kept);
+    // Sooner or later the workspace moves on to the epoch and leaves the commit
+    // it started from behind (bn-2rwzt).
+    if from.is_some() {
+        note_source_off_branch(&root, name, epoch.as_str())?;
+    }
+
     // Create the workspace via backend
     let info = backend.create(&ws_id, &epoch)
         .map_err(|e| anyhow::anyhow!(
@@ -304,6 +314,34 @@ fn create_with_output(
     Ok(())
 }
 
+/// If the branch does not have the commit that a workspace starts from, make sure
+/// that it stays, and say that a merge will not bring it.
+fn note_source_off_branch(root: &std::path::Path, name: &str, start: &str) -> Result<()> {
+    let repo = maw_git::GixRepo::open(root)
+        .with_context(|| format!("Failed to open repo at {}", root.display()))?;
+    let commit = repo.rev_parse(start)?;
+    repo.keep_commit(name, commit)
+        .with_context(|| format!("Failed to keep commit {start} for workspace '{name}'"))?;
+    let config = MawConfig::require(root, "maw ws create")?;
+    let branch = config.branch();
+    let Some(tip) = manifold_refs::read_ref(root, &format!("refs/heads/{branch}"))? else {
+        return Ok(());
+    };
+    if let Some(left_out) = super::off_branch::left_out(root, start, tip.as_str())? {
+        let target = maw_core::model::layout::LayoutFlavor::detect_with_env(root)
+            .default_target_path(root, config.default_workspace());
+        eprintln!(
+            "NOTE: '{name}' starts from {}, and '{branch}' does not have {}\n  \
+             A merge brings what you commit in '{name}' from now on, not these.\n  \
+             To have them on '{branch}' as well: {}",
+            &start[..12],
+            left_out.list(),
+            super::off_branch::git_command(&target, &["merge", start])
+        );
+    }
+    Ok(())
+}
+
 fn resolve_workspace_source(
     root: &std::path::Path,
     from: Option<&str>,
@@ -359,9 +397,11 @@ fn resolve_from_source(root: &std::path::Path, from: &str) -> Result<String> {
     // a commit, so rev-parse would yield a blob OID and worktree creation
     // would fail with "expected commit or tree, got blob".
     let workspace_head_ref = manifold_refs::workspace_head_ref(from);
-    if manifold_refs::read_ref(root, &workspace_head_ref)
-        .map_err(|e| anyhow::anyhow!("Failed to read workspace source ref: {e}"))?
-        .is_some()
+    // `main~1` is no workspace, and no name for a ref either.
+    if WorkspaceId::new(from).is_ok()
+        && manifold_refs::read_ref(root, &workspace_head_ref)
+            .map_err(|e| anyhow::anyhow!("Failed to read workspace source ref: {e}"))?
+            .is_some()
     {
         let ws_path =
             maw_core::model::layout::LayoutFlavor::detect_with_env(root).workspace_path(root, from);
@@ -925,6 +965,8 @@ pub fn destroy(name: &str, confirm: bool, force: bool, format: Option<OutputForm
     // is gone, std::env::current_dir() can itself start failing.
     let cwd_was_inside = super::cwd_is_inside(&path);
 
+    // The backend does this too, without saying what it kept of others.
+    super::prune_worktree_records(&root, None);
     backend
         .destroy(&ws_id)
         .map_err(|e| anyhow::anyhow!("Failed to destroy workspace: {e}"))?;
@@ -1269,6 +1311,13 @@ fn destroy_consolidated_impostor_default(
         }
     }
 
+    super::capture::capture_before_destroy(
+        impostor_path,
+        DEFAULT_WORKSPACE,
+        &manifold_refs::read_epoch_current(root)?.context("no epoch: run maw init")?,
+    )
+    .context("cannot save what the impostor workspace holds; it was not removed")?;
+
     // Remove the worktree registration via git worktree remove --force so git's
     // own worktree book-keeping is cleaned up properly.
     let remove_result = Command::new("git")
@@ -1338,12 +1387,10 @@ fn workspace_has_residual_state(root: &std::path::Path, name: &str) -> bool {
 /// already gone (bn-3fhj). Used by `maw ws destroy --force <name>` when the
 /// normal destroy path's `path.exists()` precondition fails.
 fn destroy_residual_state(root: &std::path::Path, name: &str) -> Result<()> {
-    // Run `git worktree prune` to drop the stale worktree admin dir for the
-    // missing worktree. We run it from the repo root so git finds .git/repo.git.
-    let _ = Command::new("git")
-        .args(["worktree", "prune"])
-        .current_dir(root)
-        .output();
+    let kept = manifold_refs::keep_last_commit(root, name)
+        .map_err(|e| anyhow::anyhow!("Workspace '{name}' was not cleaned up: {e}"))?;
+    // Drop the stale worktree admin dir for the missing worktree.
+    super::prune_worktree_records(root, kept);
 
     // Best-effort cleanup of refs owned by this workspace.
     for ref_name in manifold_refs::workspace_owned_refs(name) {

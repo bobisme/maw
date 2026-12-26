@@ -127,6 +127,36 @@ pub fn workspace_owned_refs(workspace_name: &str) -> Vec<String> {
     ]
 }
 
+/// Keep the last commit of a workspace that goes away (bn-2rwzt).
+///
+/// Puts it on a recovery ref if nothing else has it. To be called before its git
+/// record or any of [`workspace_owned_refs`] is deleted or written over.
+///
+/// The commit is HEAD in git's record of the worktree. Without a record (the
+/// directory was deleted, and `git gc` or `git worktree prune` ran), what maw
+/// itself has last seen, in the state ref of the workspace.
+///
+/// # Errors
+/// Returns an error if the commit cannot be told or kept. Nothing of the
+/// workspace may be deleted then.
+pub fn keep_last_commit(
+    root: &Path,
+    workspace_name: &str,
+) -> Result<Option<maw_git::KeptCommit>, RefError> {
+    let repo = open_repo(root)?;
+    let state_ref = workspace_state_ref(workspace_name);
+    match repo.worktree_keep_last_commit(workspace_name) {
+        Err(maw_git::GitError::NotFound { .. }) => {
+            let state = repo
+                .read_ref(&to_ref_name(&state_ref)?)
+                .map_err(|e| map_git_error(&state_ref, &e))?;
+            state.map_or(Ok(None), |commit| repo.keep_commit(workspace_name, commit))
+        }
+        kept => kept,
+    }
+    .map_err(|e| map_git_error(&state_ref, &e))
+}
+
 /// Prefix for pinned recovery refs belonging to workspace `name`.
 ///
 /// Recovery refs are listed **separately** from [`workspace_owned_refs`]

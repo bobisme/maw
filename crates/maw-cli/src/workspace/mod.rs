@@ -829,7 +829,9 @@ pub enum WorkspaceCommands {
         ///
         /// A snapshot ref is "dangling" when the workspace was successfully
         /// destroyed or when newer recovery points supersede older ones.
-        /// By default only removes superseded refs (conservative).
+        /// By default only removes superseded refs (conservative): those that a
+        /// newer one or a branch contains. Old snapshots of uncommitted files
+        /// are removed by age: maw gc --recovery-snapshots
         /// Use --gc --all to also remove the last ref for destroyed workspaces.
         ///
         /// Combine with --dry-run to preview without deleting.
@@ -2655,7 +2657,7 @@ pub(crate) fn format_timestamp_millis_iso8601(total_millis: u64) -> String {
     let hour = (secs / 3_600) % 24;
     let days = secs / 86_400;
 
-    let (year, month, day) = days_to_ymd(days);
+    let (year, month, day) = maw_git::days_to_ymd(days);
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}.{millis:03}Z")
 }
 
@@ -2668,6 +2670,34 @@ pub(crate) fn now_timestamp_iso8601() -> String {
     format_timestamp_millis_iso8601(total_millis)
 }
 
+/// Drop the records of workspaces whose directory is gone. What only they had is
+/// kept, and named (bn-2rwzt), as is what the caller has `kept` before.
+fn prune_worktree_records(root: &Path, kept: Option<maw_git::KeptCommit>) {
+    use maw_git::GitRepo as _;
+    let pruned = maw_git::GixRepo::open(root).and_then(|repo| repo.worktree_prune());
+    match pruned {
+        Ok(mut pruned) => {
+            pruned.extend(kept);
+            pruned.sort_by(|a, b| a.ref_name.cmp(&b.ref_name));
+            pruned.dedup();
+            note_kept_commits(&pruned);
+        }
+        Err(e) => tracing::warn!(error = %e, "could not prune worktree records"),
+    }
+}
+
+/// Tell the user about commits that would have been lost with a worktree.
+pub(crate) fn note_kept_commits(kept: &[maw_git::KeptCommit]) {
+    for commit in kept {
+        eprintln!(
+            "NOTE: the directory of workspace '{ws}' was gone; its last commit {oid} is kept. \
+             See: maw ws recover {ws}",
+            ws = commit.worktree,
+            oid = &commit.commit.to_string()[..12]
+        );
+    }
+}
+
 /// Nanosecond-precision variant of `now_timestamp_iso8601`.
 ///
 /// Use this when the timestamp is embedded in a filename or git ref name
@@ -2676,34 +2706,11 @@ pub(crate) fn now_timestamp_iso8601() -> String {
 /// sufficient for tests or scripts that create two artifacts in quick
 /// succession (bn-2dy4).
 pub(crate) fn now_timestamp_iso8601_precise() -> String {
-    let dur = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default();
-
-    let total_secs = dur.as_secs();
-    let nanos = dur.subsec_nanos();
-
-    let sec = total_secs % 60;
-    let min = (total_secs / 60) % 60;
-    let hour = (total_secs / 3_600) % 24;
-    let days = total_secs / 86_400;
-
-    let (year, month, day) = days_to_ymd(days);
-    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}.{nanos:09}Z")
-}
-
-const fn days_to_ymd(days: u64) -> (u64, u64, u64) {
-    let z = days + 719_468;
-    let era = z / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = if m <= 2 { y + 1 } else { y };
-    (y, m, d)
+    maw_git::utc_timestamp(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default(),
+    )
 }
 
 /// Open `$EDITOR` / `$VISUAL` / `vi` to collect a merge commit message,

@@ -414,7 +414,11 @@ impl Invariant for DanglingSnapshots {
         true
     }
     fn check(&self, ctx: &Ctx) -> Result<Vec<Violation>> {
-        let dangling = recover::find_dangling_snapshots(&ctx.root)?;
+        // The others are the last ones with their commits, and stay.
+        let dangling: Vec<_> = recover::find_dangling_snapshots(&ctx.root)?
+            .into_iter()
+            .filter(|d| d.reason == recover::DanglingReason::SupersededByNewer)
+            .collect();
         if dangling.is_empty() {
             return Ok(vec![]);
         }

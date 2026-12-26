@@ -29,6 +29,7 @@ mod gix_repo;
 mod index_impl;
 mod init_impl;
 mod kept_impl;
+mod last_commit;
 #[cfg(feature = "lfs")]
 mod lfs_clean;
 mod objects_impl;
@@ -42,6 +43,7 @@ mod status_impl;
 mod worktree_impl;
 
 pub use gix_repo::GixRepo;
+pub use last_commit::{KeptCommit, RECOVERY_PREFIX, days_to_ymd, utc_timestamp};
 
 /// Run the LFS smudge post-pass on a worktree at `ws_path`, using
 /// `target_commit` as the tree to check for missing files (instead of HEAD,

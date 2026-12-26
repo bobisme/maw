@@ -246,7 +246,8 @@ enum Commands {
     ///   B. Preserve  (pin recovery refs for every workspace)
     ///   C. Relocate  (ws/<name>/ → .maw/workspaces/<name>/)
     ///   D. Un-bare   (core.bare=false, materialize branch at root,
-    ///                 decommission ws/default/, move .manifold/ → .maw/manifold/)
+    ///                 move ignored files of ws/default/ there, decommission
+    ///                 ws/default/, move .manifold/ → .maw/manifold/)
     ///   E. Finalize  (write/update root .gitignore, rmdir ws/, verify)
     ///
     /// Crash-safe via .manifold/migration/journal.json (then

@@ -390,6 +390,16 @@ fn prune_dangling_head_refs(
             // merge (and any subsequent destroy) settles.
             continue;
         }
+        // bn-2rwzt: one of these refs can be all that has its last commit.
+        if !dry_run {
+            match refs::keep_last_commit(root, ws_name) {
+                Ok(kept) => crate::workspace::note_kept_commits(kept.as_slice()),
+                Err(e) => {
+                    eprintln!("WARNING: the refs of workspace '{ws_name}' stay: {e}");
+                    continue;
+                }
+            }
+        }
         report.stale_head_names.push(ws_name.to_string());
         if !dry_run {
             // Delete every ref owned by this (gone) workspace. Iterates

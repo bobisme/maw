@@ -1814,12 +1814,15 @@ fn bf_prune_worktrees(root: &Path) -> Result<(), BrownfieldInitError> {
         stderr: format!("failed to open repo: {e}"),
         exit_code: None,
     })?;
-    repo.worktree_prune()
+    let kept = repo
+        .worktree_prune()
         .map_err(|e| BrownfieldInitError::GitCommand {
             command: "git worktree prune".to_owned(),
             stderr: e.to_string(),
             exit_code: None,
-        })
+        })?;
+    crate::workspace::note_kept_commits(&kept);
+    Ok(())
 }
 
 fn bf_is_registered_worktree(root: &Path, ws_path: &Path) -> Result<bool, BrownfieldInitError> {

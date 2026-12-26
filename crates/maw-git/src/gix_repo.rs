@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use crate::diff_impl::NameStatusPairs;
 use crate::error::GitError;
+use crate::last_commit::KeptCommit;
 use crate::repo::GitRepo;
 use crate::types::{
     CheckoutReport, CommitInfo, DiffEntry, EntryMode, GitOid, IndexEntry, RefEdit, RefName,
@@ -440,7 +441,7 @@ impl GitRepo for GixRepo {
         crate::worktree_impl::worktree_add(self, name, target, path)
     }
 
-    fn worktree_remove(&self, name: &str) -> Result<(), GitError> {
+    fn worktree_remove(&self, name: &str) -> Result<Option<KeptCommit>, GitError> {
         crate::worktree_impl::worktree_remove(self, name)
     }
 
@@ -448,7 +449,15 @@ impl GitRepo for GixRepo {
         crate::worktree_impl::worktree_list(self)
     }
 
-    fn worktree_prune(&self) -> Result<(), GitError> {
+    fn keep_commit(&self, name: &str, commit: GitOid) -> Result<Option<KeptCommit>, GitError> {
+        crate::last_commit::keep_commit(self, name, commit)
+    }
+
+    fn worktree_keep_last_commit(&self, name: &str) -> Result<Option<KeptCommit>, GitError> {
+        crate::worktree_impl::worktree_keep_last_commit(self, name)
+    }
+
+    fn worktree_prune(&self) -> Result<Vec<KeptCommit>, GitError> {
         crate::worktree_impl::worktree_prune(self)
     }
 
@@ -665,6 +674,13 @@ impl GixRepo {
     /// Returns a `GitError` if the HEAD file cannot be written.
     pub fn set_head_detached(&self, oid: GitOid) -> Result<(), GitError> {
         crate::checkout_impl::set_head(self, oid)
+    }
+
+    /// Whether a branch, a remote branch, a tag or the epoch contains `commit`.
+    /// `false` if that cannot be told.
+    #[must_use]
+    pub fn is_on_a_lasting_ref(&self, commit: GitOid) -> bool {
+        crate::last_commit::on_a_lasting_ref(self, commit)
     }
 
     /// Compare-and-swap variant of [`Self::set_head_detached`] (bn-302v):

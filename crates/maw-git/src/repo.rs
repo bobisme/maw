@@ -27,6 +27,7 @@ use std::path::Path;
 
 use crate::diff_impl::NameStatusPairs;
 use crate::error::GitError;
+use crate::last_commit::KeptCommit;
 use crate::types::{
     CommitInfo, DiffEntry, GitOid, IndexEntry, RefEdit, RefName, StatusEntry, TreeEdit, TreeEntry,
     WorktreeInfo,
@@ -481,11 +482,32 @@ pub trait GitRepo {
 
     /// Remove a linked worktree by name.
     ///
-    /// Replaces: `git worktree remove <name>`.
+    /// Replaces: `git worktree remove --force <name>`. If its HEAD is a commit
+    /// that nothing else has, that goes on a recovery ref first, which is
+    /// returned (bn-2rwzt).
     ///
     /// # Errors
-    /// Returns a `GitError` if the backend operation fails.
-    fn worktree_remove(&self, name: &str) -> Result<(), GitError>;
+    /// Returns a `GitError` if the backend operation fails, or the commit cannot
+    /// be kept; the worktree is still there then.
+    fn worktree_remove(&self, name: &str) -> Result<Option<KeptCommit>, GitError>;
+
+    /// Put the last commit of a worktree on a recovery ref if nothing else has
+    /// it, and return that. `None` if it needs none. [`Self::worktree_add`] (over
+    /// an older record of that name), [`Self::worktree_remove`] and
+    /// [`Self::worktree_prune`] do this themselves.
+    ///
+    /// # Errors
+    /// Returns [`GitError::NotFound`] if git has no record of such a worktree,
+    /// and another `GitError` if the commit is not known or cannot be kept. The
+    /// worktree must not be removed then.
+    fn worktree_keep_last_commit(&self, name: &str) -> Result<Option<KeptCommit>, GitError>;
+
+    /// Make sure that `commit` stays when the worktree `name` goes: returns the
+    /// recovery ref it is on, `None` if a branch or a tag has it.
+    ///
+    /// # Errors
+    /// Returns a `GitError` if the commit does not exist or cannot be kept.
+    fn keep_commit(&self, name: &str, commit: GitOid) -> Result<Option<KeptCommit>, GitError>;
 
     /// List all worktrees (main + linked).
     ///
@@ -501,12 +523,14 @@ pub trait GitRepo {
     /// directory whose `gitdir` file points to a `.git` link that no longer
     /// exists on disk (e.g., the linked worktree was deleted out of band).
     ///
-    /// Replaces: `git worktree prune`.
+    /// Replaces: `git worktree prune`. As in [`Self::worktree_remove`], commits
+    /// that nothing else has go on a recovery ref first; these are returned.
+    /// An entry whose commit cannot be kept stays.
     ///
     /// # Errors
     /// Returns a `GitError` if the worktrees directory cannot be enumerated.
     /// Individual prune failures are best-effort and do not abort the scan.
-    fn worktree_prune(&self) -> Result<(), GitError>;
+    fn worktree_prune(&self) -> Result<Vec<KeptCommit>, GitError>;
 
     // -----------------------------------------------------------------------
     // Stash (~15 call sites)

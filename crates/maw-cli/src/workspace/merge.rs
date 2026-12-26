@@ -1833,7 +1833,17 @@ fn check_merge_result_for_target(
     };
     let replayed = replayed_sources(&behind)?;
     let not_ready = CheckResult {
-        behind: behind.iter().map(BehindSource::note).collect(),
+        behind: behind
+            .iter()
+            .map(BehindSource::note)
+            .chain(left_out_notes(
+                &root,
+                workspaces,
+                target_workspace,
+                &maw_config,
+                target_branch,
+            ))
+            .collect(),
         ..not_ready
     };
 
@@ -3266,6 +3276,44 @@ fn behind_by(merges: Option<usize>) -> String {
     )
 }
 
+/// What a merge does not bring: commits that a source started from and that the
+/// branch does not have (bn-2rwzt). Only for information, so errors are logged.
+fn left_out_notes(
+    root: &Path,
+    sources: &[String],
+    target: &str,
+    config: &MawConfig,
+    branch: &str,
+) -> Vec<String> {
+    use super::off_branch;
+    let target_path = maw_core::model::layout::LayoutFlavor::detect_with_env(root)
+        .target_workspace_path(root, target, config.default_workspace());
+    let note = |ws: &String| -> Result<Option<String>> {
+        let base = maw_core::refs::read_ref(root, &maw_core::refs::workspace_epoch_ref(ws))?;
+        let tip = maw_core::refs::read_ref(root, &format!("refs/heads/{branch}"))?;
+        let (Some(base), Some(tip)) = (base, tip) else {
+            return Ok(None);
+        };
+        let left_out = off_branch::left_out(root, base.as_str(), tip.as_str())?;
+        Ok(left_out.map(|commits| {
+            format!(
+                "{ws}: started from {}. '{branch}' does not have {}. This merge does not bring \
+                 them. To have them on '{branch}' as well: {}",
+                &base.as_str()[..12],
+                commits.list(),
+                off_branch::git_command(&target_path, &["merge", base.as_str()])
+            )
+        }))
+    };
+    let notes = sources.iter().filter_map(|ws| {
+        note(ws)
+            .inspect_err(|e| tracing::warn!(workspace = %ws, error = %e, "cannot tell what the merge leaves out"))
+            .ok()
+            .flatten()
+    });
+    notes.collect()
+}
+
 /// The sources that are behind, for a preflight build.
 fn replayed_sources(behind: &[BehindSource]) -> Result<ReplayedSources> {
     behind
@@ -4597,6 +4645,9 @@ pub fn merge(workspaces: &[String], opts: &MergeOptions<'_>) -> Result<()> {
             &workspace_dirs,
         )?;
     }
+    // Before the sources move: then they have another base.
+    let left_out_notes = left_out_notes(&root, &ws_to_merge, default_ws, &maw_config, branch);
+
     // PREPARE refuses under such a journal; do not move the sources first.
     if !behind.is_empty()
         && let Some(phase) = unfinished_merge(&root)
@@ -4639,7 +4690,8 @@ pub fn merge(workspaces: &[String], opts: &MergeOptions<'_>) -> Result<()> {
     } else {
         textln!("Merging workspaces: {}", ws_to_merge.join(", "));
     }
-    let behind_notes: Vec<String> = behind.iter().map(BehindSource::note).collect();
+    let mut behind_notes: Vec<String> = behind.iter().map(BehindSource::note).collect();
+    behind_notes.extend(left_out_notes);
     for note in &behind_notes {
         textln!("  {note}");
     }
@@ -4828,6 +4880,7 @@ pub fn merge(workspaces: &[String], opts: &MergeOptions<'_>) -> Result<()> {
             if format == OutputFormat::Json {
                 let output = serde_json::json!({
                     "status": "empty",
+                    "warnings": behind_notes,
                     "workspaces": ws_to_merge,
                     "destroyed": true,
                     "cwd_destroyed": destroy_outcome.cwd_destroyed_ws.is_some(),
@@ -4848,6 +4901,7 @@ pub fn merge(workspaces: &[String], opts: &MergeOptions<'_>) -> Result<()> {
         if format == OutputFormat::Json {
             let output = serde_json::json!({
                 "status": "empty",
+                "warnings": behind_notes,
                 "workspaces": ws_to_merge,
                 "message": format!("No changes detected in workspace(s): {ws_list}"),
             });
@@ -8768,6 +8822,8 @@ fn handle_post_merge_destroy(
     // defends against a future caller passing the root path as a "source"
     // in the consolidated layout (where root IS the merge target).
     let canonical_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    // The backend does this too, without saying what it kept of others.
+    super::prune_worktree_records(root, None);
     for ws_name in &ws_to_destroy {
         if ws_name == default_ws {
             if text_mode {

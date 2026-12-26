@@ -11,7 +11,9 @@ use gix::bstr::ByteSlice;
 
 use crate::error::GitError;
 use crate::gix_repo::GixRepo;
-use crate::types::{GitOid, WorktreeInfo};
+use crate::last_commit::{KeptCommit, keep_commit};
+use crate::repo::GitRepo as _;
+use crate::types::{GitOid, RefName, WorktreeInfo};
 
 /// Name of git's per-worktree lock marker (`<admin>/locked`). While it
 /// exists, `git worktree prune` (and maw's [`worktree_prune`]) must leave the
@@ -194,6 +196,14 @@ pub fn worktree_add(
             message: format!("invalid worktree name: '{name}' (contains path separators or '..')"),
         });
     }
+    // Before anything is there: a failed create leaves its record behind.
+    repo.read_commit(target)?;
+    // An older record of this name is written over.
+    let is_new = match worktree_keep_last_commit(repo, name) {
+        Ok(_) => false,
+        Err(GitError::NotFound { .. }) => true,
+        Err(e) => return Err(e),
+    };
     let git_dir = repo.repo.git_dir().to_path_buf();
     let admin_dir = git_dir.join("worktrees").join(name);
 
@@ -220,8 +230,15 @@ pub fn worktree_add(
         path: admin_dir.join(LOCKED_FILE),
     };
 
+    #[cfg(test)]
+    tests::after_the_first_file();
+
     // 2. Write HEAD with target OID (detached HEAD)
     std::fs::write(admin_dir.join("HEAD"), format!("{target}\n")).map_err(|e| {
+        // Without HEAD it would be in the way of the next one.
+        if is_new {
+            let _ = std::fs::remove_dir_all(&admin_dir);
+        }
         GitError::BackendError {
             message: format!("failed to write worktree HEAD: {e}"),
         }
@@ -422,7 +439,52 @@ pub fn worktree_add(
     Ok(())
 }
 
-pub fn worktree_remove(repo: &GixRepo, name: &str) -> Result<(), GitError> {
+/// The commit HEAD of a worktree is at.
+///
+/// An error if it cannot be told, whatever else the record looks like. There is
+/// no way to see that a worktree never had a commit: files can have been
+/// deleted, a branch too, and a lock says what its author wanted.
+fn last_commit(repo: &GixRepo, name: &str, admin_dir: &Path) -> Result<GitOid, GitError> {
+    let unknown = |why: &dyn std::fmt::Display| GitError::BackendError {
+        message: format!(
+            "cannot tell which commit worktree '{name}' is at ({why}). Nothing else may have it, \
+             so its record stays.\n  \
+             To fix: repair {}, or move {} away if you do not need it.",
+            admin_dir.join("HEAD").display(),
+            admin_dir.display()
+        ),
+    };
+    let head = std::fs::read_to_string(admin_dir.join("HEAD")).map_err(|e| unknown(&e))?;
+    let commit = if let Some(target) = head.trim().strip_prefix("ref: ") {
+        let target = RefName::new(target).map_err(|e| unknown(&e))?;
+        crate::refs_impl::read_ref(repo, &target)
+            .map_err(|e| unknown(&e))?
+            .ok_or_else(|| unknown(&format!("{target} does not exist")))?
+    } else {
+        head.trim().parse().map_err(|e| unknown(&e))?
+    };
+    repo.read_commit(commit).map_err(|e| unknown(&e))?;
+    Ok(commit)
+}
+
+/// See [`crate::GitRepo::worktree_keep_last_commit`].
+pub fn worktree_keep_last_commit(
+    repo: &GixRepo,
+    name: &str,
+) -> Result<Option<KeptCommit>, GitError> {
+    let admin_dir = repo.repo.common_dir().join("worktrees").join(name);
+    match admin_dir.symlink_metadata() {
+        Ok(_) => keep_commit(repo, name, last_commit(repo, name, &admin_dir)?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(GitError::NotFound {
+            message: format!("worktree '{name}'"),
+        }),
+        Err(e) => Err(GitError::BackendError {
+            message: format!("cannot look at {}: {e}", admin_dir.display()),
+        }),
+    }
+}
+
+pub fn worktree_remove(repo: &GixRepo, name: &str) -> Result<Option<KeptCommit>, GitError> {
     let git_dir = repo.repo.git_dir().to_path_buf();
     let admin_dir = git_dir.join("worktrees").join(name);
 
@@ -431,6 +493,9 @@ pub fn worktree_remove(repo: &GixRepo, name: &str) -> Result<(), GitError> {
             message: format!("worktree '{name}' not found"),
         });
     }
+
+    let head = last_commit(repo, name, &admin_dir)?;
+    let mut kept = keep_commit(repo, name, head)?;
 
     // Read gitdir to find the worktree path
     let gitdir_file = admin_dir.join("gitdir");
@@ -451,6 +516,12 @@ pub fn worktree_remove(repo: &GixRepo, name: &str) -> Result<(), GitError> {
         }
     }
 
+    // Somebody can have committed until now.
+    let last = last_commit(repo, name, &admin_dir)?;
+    if last != head {
+        kept = keep_commit(repo, name, last)?.or(kept);
+    }
+
     // Remove the admin directory
     std::fs::remove_dir_all(&admin_dir).map_err(|e| GitError::BackendError {
         message: format!(
@@ -459,7 +530,7 @@ pub fn worktree_remove(repo: &GixRepo, name: &str) -> Result<(), GitError> {
         ),
     })?;
 
-    Ok(())
+    Ok(kept)
 }
 
 fn verify_worktree_gitfile_points_to_admin_dir(
@@ -544,11 +615,11 @@ fn canonicalize_existing(path: &Path) -> Result<PathBuf, GitError> {
 /// returned error only if the whole `worktrees/` directory cannot be read;
 /// individual prune failures are silently skipped so a corrupt admin dir
 /// does not block cleanup of healthy ones.
-pub fn worktree_prune(repo: &GixRepo) -> Result<(), GitError> {
+pub fn worktree_prune(repo: &GixRepo) -> Result<Vec<KeptCommit>, GitError> {
     let common_dir = repo.repo.common_dir().to_path_buf();
     let worktrees_dir = common_dir.join("worktrees");
     if !worktrees_dir.exists() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let entries = match std::fs::read_dir(&worktrees_dir) {
         Ok(e) => e,
@@ -561,6 +632,7 @@ pub fn worktree_prune(repo: &GixRepo) -> Result<(), GitError> {
             });
         }
     };
+    let mut kept = Vec::new();
     for entry in entries.flatten() {
         let admin_dir = entry.path();
         if !admin_dir.is_dir() {
@@ -594,10 +666,19 @@ pub fn worktree_prune(repo: &GixRepo) -> Result<(), GitError> {
             .map_or_else(|| gitdir_path.clone(), std::path::Path::to_path_buf);
         let is_stale = !gitdir_path.exists() && !worktree_root.exists();
         if is_stale {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let last = last_commit(repo, &name, &admin_dir);
+            match last.and_then(|commit| keep_commit(repo, &name, commit)) {
+                Ok(commit) => kept.extend(commit),
+                Err(e) => {
+                    tracing::warn!(worktree = %name, error = %e, "not pruned: its last commit cannot be kept");
+                    continue;
+                }
+            }
             let _ = std::fs::remove_dir_all(&admin_dir);
         }
     }
-    Ok(())
+    Ok(kept)
 }
 
 pub fn worktree_list(repo: &GixRepo) -> Result<Vec<WorktreeInfo>, GitError> {
@@ -694,7 +775,6 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::repo::GitRepo as _;
 
     fn setup_repo() -> (TempDir, GixRepo, GitOid) {
         // bn-5rdz: shared init + seed-commit helper.
@@ -702,6 +782,106 @@ mod tests {
         let repo = GixRepo::open(&root).expect("open repo");
         let head = repo.rev_parse("HEAD").expect("resolve HEAD");
         (dir, repo, head)
+    }
+
+    /// Without knowing the last commit, its record is not removed, pruned or
+    /// written over.
+    #[test]
+    fn a_record_whose_last_commit_is_unknown_stays() {
+        enum Head {
+            Is(&'static [u8]),
+            Unreadable,
+            Missing,
+            MissingWithGitdir,
+            MissingAndLocked(&'static str),
+        }
+        let cases = [
+            ("garbage", Head::Is(b"garbage\n")),
+            ("empty", Head::Is(b"")),
+            ("not UTF-8", Head::Is(b"\xff\xfe\n")),
+            (
+                "no such commit",
+                Head::Is(b"1234567890123456789012345678901234567890\n"),
+            ),
+            ("no name for a ref", Head::Is(b"ref: refs/heads/a..b\n")),
+            ("no such branch", Head::Is(b"ref: refs/heads/gone\n")),
+            ("cannot be read", Head::Unreadable),
+            ("is not there", Head::Missing),
+            ("nor is gitdir", Head::MissingWithGitdir),
+            (
+                "is not there, locked",
+                Head::MissingAndLocked(INITIALIZING_REASON),
+            ),
+        ];
+        for (what, content) in cases {
+            let (dir, repo, target) = setup_repo();
+            let path = dir.path().join("ws").join("w");
+            worktree_add(&repo, "w", target, &path).expect("add");
+            let admin = repo.repo.git_dir().join("worktrees").join("w");
+            let head = admin.join("HEAD");
+            std::fs::remove_file(&head).expect("remove HEAD");
+            match content {
+                Head::Is(content) => std::fs::write(&head, content).expect("write"),
+                Head::Unreadable => std::fs::create_dir(&head).expect("mkdir"),
+                Head::Missing => {}
+                Head::MissingAndLocked(reason) => {
+                    std::fs::write(admin.join(LOCKED_FILE), reason).expect("write");
+                }
+                Head::MissingWithGitdir => {
+                    std::fs::remove_file(admin.join("gitdir")).expect("remove");
+                }
+            }
+
+            let err = worktree_keep_last_commit(&repo, "w").expect_err(what);
+            assert!(err.to_string().contains("its record stays"), "{err}");
+            worktree_remove(&repo, "w").expect_err(what);
+            assert!(path.exists(), "{what}: nothing was removed");
+            std::fs::remove_dir_all(&path).expect("remove by hand");
+            worktree_remove(&repo, "w").expect_err(what);
+            assert_eq!(worktree_prune(&repo).expect("prune"), [], "{what}");
+            worktree_add(&repo, "w", target, &path).expect_err(what);
+            assert!(admin.join("commondir").exists(), "{what}: record is there");
+            assert!(!path.exists(), "{what}");
+
+            // Once it says something, the record can go.
+            let _ = std::fs::remove_dir(&head);
+            std::fs::write(&head, format!("{target}\n")).expect("write");
+            worktree_remove(&repo, "w").expect("remove");
+            assert!(!admin.exists(), "{what}");
+        }
+    }
+
+    /// What a create that was killed at once leaves: it is in the way, and the
+    /// message says how to go on.
+    #[test]
+    fn an_empty_record_stays_until_it_is_moved_away() {
+        let (dir, repo, target) = setup_repo();
+        let path = dir.path().join("ws").join("w");
+        let admin = repo.repo.git_dir().join("worktrees").join("w");
+        std::fs::create_dir_all(&admin).expect("mkdir");
+        let err = worktree_add(&repo, "w", target, &path).expect_err("no proof");
+        let advice = format!("move {} away", admin.display());
+        assert!(err.to_string().contains(&advice), "{err}");
+        std::fs::rename(&admin, dir.path().join("away")).expect("move away");
+        worktree_add(&repo, "w", target, &path).expect("add");
+    }
+
+    #[test]
+    fn worktree_add_keeps_the_commit_of_an_older_record() {
+        let (dir, repo, target) = setup_repo();
+        let path = dir.path().join("ws").join("w");
+        worktree_add(&repo, "w", target, &path).expect("add");
+        let tree = repo.read_commit(target).expect("read").tree_oid;
+        let own = repo
+            .create_commit(tree, &[target], "own", None)
+            .expect("commit");
+        let admin = repo.repo.git_dir().join("worktrees").join("w");
+        std::fs::write(admin.join("HEAD"), format!("{own}\n")).expect("write");
+        std::fs::remove_dir_all(&path).expect("remove by hand");
+        worktree_add(&repo, "w", target, &path).expect("add again");
+        let pins = repo.list_refs(crate::RECOVERY_PREFIX).expect("list");
+        assert_eq!(pins.len(), 1);
+        assert_eq!(pins[0].1, own);
     }
 
     #[test]
@@ -727,7 +907,7 @@ mod tests {
 
     #[test]
     fn worktree_remove_rejects_gitdir_that_does_not_point_back_to_admin_dir() {
-        let (dir, repo, _head) = setup_repo();
+        let (dir, repo, head) = setup_repo();
         let root = dir.path();
         let victim = root.join("victim");
         std::fs::create_dir_all(&victim).expect("create victim");
@@ -742,6 +922,7 @@ mod tests {
 
         let admin_dir = repo.repo.git_dir().join("worktrees").join("evil");
         std::fs::create_dir_all(&admin_dir).expect("create admin dir");
+        std::fs::write(admin_dir.join("HEAD"), format!("{head}\n")).expect("write HEAD");
         std::fs::write(
             admin_dir.join("gitdir"),
             format!("{}\n", victim.join(".git").display()),
@@ -785,6 +966,7 @@ mod tests {
         // worktree_add will contend on).
         let admin_dir = repo.repo.git_dir().join("worktrees").join(name);
         std::fs::create_dir_all(&admin_dir).expect("create admin dir");
+        std::fs::write(admin_dir.join("HEAD"), format!("{head}\n")).expect("write HEAD");
         let index_path = admin_dir.join("index");
 
         let lock = hold_index_lock(&index_path);
@@ -812,6 +994,7 @@ mod tests {
 
         let admin_dir = repo.repo.git_dir().join("worktrees").join(name);
         std::fs::create_dir_all(&admin_dir).expect("create admin dir");
+        std::fs::write(admin_dir.join("HEAD"), format!("{head}\n")).expect("write HEAD");
         let index_path = admin_dir.join("index");
 
         let lock = hold_index_lock(&index_path);
@@ -917,9 +1100,10 @@ mod tests {
     /// must leave it alone.
     #[test]
     fn prune_spares_locked_in_progress_admin_dir() {
-        let (dir, repo, _head) = setup_repo();
+        let (dir, repo, head) = setup_repo();
         let admin_dir = repo.repo.git_dir().join("worktrees").join("in-progress");
         std::fs::create_dir_all(&admin_dir).expect("create admin dir");
+        std::fs::write(admin_dir.join("HEAD"), format!("{head}\n")).expect("write HEAD");
         std::fs::write(admin_dir.join(LOCKED_FILE), INITIALIZING_REASON).expect("write locked");
         std::fs::write(
             admin_dir.join("gitdir"),
@@ -951,6 +1135,47 @@ mod tests {
             !admin_dir.exists(),
             "unlocked stale admin dir must be pruned"
         );
+    }
+
+    thread_local! {
+        /// What [`worktree_add`] does on this thread when its record has one
+        /// file.
+        static PAUSE: std::cell::RefCell<Option<Box<dyn Fn()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn after_the_first_file() {
+        PAUSE.with_borrow(|pause| {
+            if let Some(pause) = pause {
+                pause();
+            }
+        });
+    }
+
+    /// Git prunes a record that is not finished, unless it is locked. So the
+    /// lock has to be the first file.
+    #[test]
+    fn a_prune_at_the_start_of_a_create_leaves_it_alone() {
+        let (dir, repo, target) = setup_repo();
+        let common = repo.repo.common_dir().to_path_buf();
+        let runs = std::rc::Rc::new(std::cell::Cell::new(0));
+        let counted = runs.clone();
+        PAUSE.set(Some(Box::new(move || {
+            let out = std::process::Command::new("git")
+                .args(["worktree", "prune", "--expire", "now"])
+                .current_dir(&common)
+                .output()
+                .expect("run git");
+            assert!(out.status.success(), "{out:?}");
+            worktree_prune(&GixRepo::open(&common).expect("open")).expect("prune");
+            counted.set(counted.get() + 1);
+        })));
+        let path = dir.path().join("ws").join("w");
+        let added = worktree_add(&repo, "w", target, &path);
+        PAUSE.set(None);
+        added.expect("add");
+        assert_eq!(runs.get(), 1, "it was paused");
+        assert!(path.join(".git").exists());
     }
 
     #[test]

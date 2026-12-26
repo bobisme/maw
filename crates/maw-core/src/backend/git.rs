@@ -277,6 +277,17 @@ impl GitWorktreeBackend {
             }
         })
     }
+
+    /// See [`manifold_refs::keep_last_commit`].
+    fn keep_last_commit(&self, name: &WorkspaceId) -> Result<(), GitBackendError> {
+        manifold_refs::keep_last_commit(&self.root, name.as_str())
+            .map(|_| ())
+            .map_err(|e| GitBackendError::GitCommand {
+                command: format!("keep the last commit of '{name}'"),
+                stderr: e.to_string(),
+                exit_code: None,
+            })
+    }
 }
 
 impl WorkspaceBackend for GitWorktreeBackend {
@@ -296,6 +307,9 @@ impl WorkspaceBackend for GitWorktreeBackend {
                 commits_ahead: 0,
             });
         }
+
+        // An earlier workspace of this name can have left something.
+        self.keep_last_commit(name)?;
 
         // Cleanup: if directory exists but not a valid workspace, remove it
         if path.exists() {
@@ -368,6 +382,10 @@ impl WorkspaceBackend for GitWorktreeBackend {
     /// retried safely.
     fn destroy(&self, name: &WorkspaceId) -> Result<(), Self::Error> {
         let path = self.workspace_path(name);
+
+        // Step 0 (bn-2rwzt): the last commit stays on a ref, or nothing goes.
+        // The steps below carry on whatever fails.
+        self.keep_last_commit(name)?;
 
         // Step 1: Try to remove via GitRepo trait
         if path.exists()

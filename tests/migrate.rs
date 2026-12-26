@@ -399,3 +399,346 @@ fn migrate_dry_run_does_not_mutate() {
         "dry-run must not create .maw/"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Files that no snapshot has (bn-2sbz1)
+// ---------------------------------------------------------------------------
+
+/// Everything below `dir` except `.git`, with its content.
+fn tree(dir: &std::path::Path) -> std::collections::BTreeMap<String, String> {
+    fn walk(top: &std::path::Path, dir: &std::path::Path, into: &mut Vec<std::path::PathBuf>) {
+        for entry in fs::read_dir(dir).expect("list") {
+            let path = entry.expect("entry").path();
+            if path == top.join(".git") {
+                continue;
+            }
+            if path.is_dir() && !path.is_symlink() {
+                walk(top, &path, into);
+            } else {
+                into.push(path);
+            }
+        }
+    }
+    let mut paths = Vec::new();
+    walk(dir, dir, &mut paths);
+    let content = |p: &std::path::Path| {
+        fs::read_link(p).map_or_else(
+            |_| fs::read_to_string(p).expect("read"),
+            |to| format!("-> {}", to.display()),
+        )
+    };
+    paths
+        .iter()
+        .map(|p| {
+            let name = p.strip_prefix(dir).expect("below").display().to_string();
+            (name, content(p))
+        })
+        .collect()
+}
+
+fn write(path: &std::path::Path, content: &str) {
+    fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+    fs::write(path, content).expect("write");
+}
+
+const IGNORED: &str = "ws/\n.env*\ntarget/\n*.local\nlink\ncache\n";
+
+#[cfg(unix)]
+#[test]
+fn migrate_moves_ignored_files_to_the_root() {
+    let repo = TestRepo::new();
+    repo.seed_files(&[(".gitignore", IGNORED), ("src/a.rs", "a\n")]);
+    let default = repo.workspace_path("default");
+    for (name, content) in [
+        (".env", "secret\n"),
+        ("target/debug/app", "binary\n"),
+        ("target/debug/deps/x.local", "dep\n"),
+        ("src/a.local", "beside a tracked file\n"),
+        ("new\nline.local", "a name\n"),
+        ("not-in-git/deep/b.local", "alone in a directory\n"),
+        ("with space/\u{e4}'\"\nb.local", "a name\n"),
+    ] {
+        write(&default.join(name), content);
+    }
+    std::os::unix::fs::symlink("/nowhere", default.join("link")).expect("symlink");
+    let before = tree(&default);
+
+    let said = run_migrate(&repo, &[]);
+    assert!(
+        said.contains("- .env\n") && said.contains("- target\n"),
+        "{said}"
+    );
+    assert!(!said.contains("[WARN]"), "{said}");
+    assert!(
+        said.contains("- new\\nline.local\n"),
+        "a newline in a name: {said}"
+    );
+    let after = tree(repo.root());
+    for (name, content) in &before {
+        if name != ".gitignore" {
+            assert_eq!(after.get(name), Some(content), "{name:?}");
+        }
+    }
+    assert!(!repo.root().join("ws").exists());
+    let status = repo.git(&["status", "--porcelain"]);
+    assert!(
+        !status.contains("local") && !status.contains(".env"),
+        "{status}"
+    );
+}
+
+/// Nothing at the root is replaced.
+#[cfg(unix)]
+#[test]
+fn migrate_puts_ignored_files_aside_if_the_root_has_something_there() {
+    let repo = TestRepo::new();
+    repo.seed_files(&[(".gitignore", IGNORED)]);
+    let default = repo.workspace_path("default");
+    let elsewhere = tempfile::tempdir().expect("tempdir");
+    write(&repo.root().join(".env"), "root\n");
+    write(&repo.root().join("target/root"), "root\n");
+    write(&repo.root().join("file"), "a file at the root\n");
+    std::os::unix::fs::symlink(elsewhere.path(), repo.root().join("dir")).expect("symlink");
+    let aside = [
+        (".env", "default\n"),
+        ("target/default", "default\n"),
+        ("file/x.local", "x\n"),
+        ("dir/x.local", "x\n"),
+        (".maw/x.local", "x\n"),
+        ("repo.git/x.local", "x\n"),
+    ];
+    for (name, content) in aside {
+        write(&default.join(name), content);
+    }
+    write(&default.join(".env.other"), "free\n");
+
+    let said = run_migrate(&repo, &[]);
+    assert!(
+        said.contains("[WARN]") && said.contains("ws/default.old"),
+        "{said}"
+    );
+    let old = tree(&repo.root().join("ws/default.old"));
+    for (name, content) in aside {
+        assert_eq!(old.get(name).map(String::as_str), Some(content), "{name}");
+    }
+    assert_eq!(old.len(), aside.len(), "{old:?}");
+    let root = tree(repo.root());
+    assert_eq!(root[".env"], "root\n");
+    assert_eq!(root["target/root"], "root\n");
+    assert_eq!(root[".env.other"], "free\n");
+    assert_eq!(fs::read_dir(elsewhere.path()).expect("list").count(), 0);
+}
+
+/// A snapshot has only the commit id of a repository inside the workspace.
+#[test]
+fn migrate_moves_a_repository_inside_the_default_workspace() {
+    let repo = TestRepo::new();
+    repo.seed_files(&[(".gitignore", IGNORED)]);
+    let default = repo.workspace_path("default");
+    for name in ["nested", "cache/nested"] {
+        let nested = default.join(name);
+        write(&nested.join("n.txt"), "n\n");
+        for args in [
+            &["init", "-q"][..],
+            &["add", "-A"],
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.invalid",
+                "commit",
+                "-qm",
+                "n",
+            ],
+        ] {
+            manifold_common::git_ok(&nested, args);
+        }
+    }
+    run_migrate(&repo, &["--allow-dirty"]);
+    for name in ["nested", "cache/nested"] {
+        let nested = repo.root().join(name);
+        assert_eq!(
+            fs::read_to_string(nested.join("n.txt")).expect("read"),
+            "n\n"
+        );
+        let log = manifold_common::git_ok(&nested, &["log", "--format=%s"]);
+        assert_eq!(log.trim(), "n");
+    }
+}
+
+/// If a file cannot be moved, `ws/default` stays, and `--resume` goes on.
+#[cfg(unix)]
+#[test]
+fn migrate_keeps_the_default_workspace_if_a_file_cannot_be_moved() {
+    let repo = TestRepo::new();
+    repo.seed_files(&[(".gitignore", IGNORED)]);
+    let default = repo.workspace_path("default");
+    for name in [".env", ".env.b"] {
+        write(&default.join(name), "default\n");
+    }
+    write(&repo.root().join(".env.b"), "root\n");
+    // The place where it would be put aside is taken as well.
+    write(&repo.root().join("ws/default.old/.env.b"), "older\n");
+
+    let (_, err) = run_migrate_fail(&repo, &[]);
+    assert!(
+        err.contains("was not removed") && err.contains(".env.b"),
+        "{err}"
+    );
+    let kept = fs::read_to_string(default.join(".env.b")).expect("read");
+    assert_eq!(kept, "default\n");
+
+    fs::rename(default.join(".env.b"), repo.root().join(".env.c")).expect("rename");
+    run_migrate(&repo, &["--resume"]);
+    let root = tree(repo.root());
+    assert_eq!(root[".env"], "default\n");
+    assert_eq!(root[".env.b"], "root\n");
+    assert_eq!(root[".env.c"], "default\n");
+    assert_eq!(root["ws/default.old/.env.b"], "older\n");
+}
+
+/// A file that is put aside does not go through a symlink: to somewhere else, or
+/// back into the directory that is removed.
+#[cfg(unix)]
+#[test]
+fn migrate_puts_nothing_aside_through_a_symlink() {
+    // Beside the repository: a rename works there.
+    let outside = tempfile::tempdir().expect("tempdir");
+    for (link, target) in [
+        ("ws/default.old", Some(outside.path())),
+        ("ws/default.old/src", Some(outside.path())),
+        ("ws/default.old", None),
+    ] {
+        let repo = TestRepo::new();
+        repo.seed_files(&[(".gitignore", IGNORED), ("src/a.rs", "a\n")]);
+        let default = repo.workspace_path("default");
+        let inside = default.join("hold");
+        fs::create_dir_all(&inside).expect("mkdir");
+        let link = repo.root().join(link);
+        fs::create_dir_all(link.parent().expect("parent")).expect("mkdir");
+        std::os::unix::fs::symlink(target.unwrap_or(&inside), &link).expect("symlink");
+        write(&default.join("src/a.local"), "secret\n");
+        write(&repo.root().join("src/a.local"), "root\n");
+
+        let (_, err) = run_migrate_fail(&repo, &[]);
+        assert!(
+            err.contains("was not removed") && err.contains("symlink"),
+            "{err}"
+        );
+        let kept = fs::read_to_string(default.join("src/a.local")).expect("read");
+        assert_eq!(kept, "secret\n");
+        assert_eq!(fs::read_dir(outside.path()).expect("list").count(), 0);
+
+        fs::remove_file(&link).expect("remove the link");
+        run_migrate(&repo, &["--resume"]);
+        let old = tree(&repo.root().join("ws/default.old"));
+        assert_eq!(old["src/a.local"], "secret\n");
+    }
+}
+
+/// The snapshot of a workspace has only the commit ids of its submodules.
+#[test]
+fn migrate_refuses_while_submodules_are_checked_out() {
+    let git = manifold_common::git_ok;
+    let library = tempfile::tempdir().expect("tempdir");
+    git(library.path(), &["init", "-q", "-b", "main"]);
+    write(&library.path().join(".gitignore"), "*.local\n");
+    write(&library.path().join("lib.txt"), "lib\n");
+    git(library.path(), &["add", "-A"]);
+    let as_test = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"];
+    git(
+        library.path(),
+        &[&as_test[..], &["commit", "-qm", "lib"]].concat(),
+    );
+
+    let repo = TestRepo::new();
+    let default = repo.workspace_path("default");
+    git(&default, &["switch", "-q", "main"]);
+    let url = library.path().to_str().expect("utf-8");
+    let allow = ["-c", "protocol.file.allow=always"];
+    let add = ["submodule", "add", "-q", url, "it's vendor"];
+    git(&default, &[&allow[..], &add].concat());
+    git(&default, &["commit", "-qm", "add a submodule"]);
+    let vendor = default.join("it's vendor");
+    write(&vendor.join("own.txt"), "own\n");
+    git(&vendor, &["add", "-A"]);
+    git(
+        &vendor,
+        &[&as_test[..], &["commit", "-qm", "not pushed"]].concat(),
+    );
+    let commit = git(&vendor, &["rev-parse", "HEAD"]);
+    git(&vendor, &["checkout", "-q", "HEAD~1"]);
+    write(&vendor.join("a.local"), "secret\n");
+
+    for args in [&[][..], &["--allow-dirty"]] {
+        let refs = list_manifold_refs(&repo);
+        let (_, err) = run_migrate_fail(&repo, args);
+        assert!(err.contains("submodules checked out"), "{err}");
+        assert!(vendor.join("a.local").exists());
+        assert_eq!(list_manifold_refs(&repo), refs, "nothing was changed");
+        assert!(!repo.root().join(".maw").exists());
+    }
+
+    // What the message says to do.
+    let (_, err) = run_migrate_fail(&repo, &[]);
+    let commands: Vec<&str> = err
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with("mkdir ") || l.starts_with("mv "))
+        .collect();
+    assert_eq!(commands.len(), 3, "{err}");
+    for command in commands {
+        let out = Command::new("sh").args(["-c", command]).output();
+        assert!(out.expect("sh").status.success(), "{command}");
+    }
+    run_migrate(&repo, &[]);
+    let aside = repo.root().join("ws/submodules.old");
+    let files = tree(&aside.join("files-1"));
+    assert_eq!(files["a.local"], "secret\n");
+    let repository = aside.join("repositories/it's vendor");
+    let show = Command::new("git")
+        .arg("--git-dir")
+        .arg(&repository)
+        .args([
+            "--work-tree",
+            "/",
+            "show",
+            &format!("{}:own.txt", commit.trim()),
+        ])
+        .output()
+        .expect("git");
+    assert_eq!(String::from_utf8_lossy(&show.stdout), "own\n", "{show:?}");
+    let init = ["submodule", "update", "-q", "--init"];
+    git(repo.root(), &[&allow[..], &init].concat());
+    assert!(repo.root().join("it's vendor/lib.txt").exists());
+}
+
+/// Files where a submodule belongs, without anything that makes them one: git
+/// lists them neither as ignored nor as untracked.
+#[test]
+fn migrate_refuses_files_in_the_place_of_a_submodule() {
+    let repo = TestRepo::new();
+    let default = repo.workspace_path("default");
+    manifold_common::git_ok(&default, &["switch", "-q", "main"]);
+    repo.seed_files(&[(".gitignore", IGNORED)]);
+    let commit = manifold_common::git_ok(&default, &["rev-parse", "HEAD"]);
+    let gitlink = format!("160000,{},vendor", commit.trim());
+    let update = ["update-index", "--add", "--cacheinfo", &gitlink];
+    manifold_common::git_ok(&default, &update);
+    manifold_common::git_ok(&default, &["commit", "-qm", "gitlink"]);
+    write(&default.join("vendor/a.local"), "secret\n");
+
+    let (_, err) = run_migrate_fail(&repo, &["--allow-dirty"]);
+    assert!(err.contains("submodules checked out"), "{err}");
+    let kept = fs::read_to_string(default.join("vendor/a.local")).expect("read");
+    assert_eq!(kept, "secret\n");
+    for command in err.lines().map(str::trim) {
+        if command.starts_with("mkdir ") || command.starts_with("mv ") {
+            let out = Command::new("sh").args(["-c", command]).output();
+            assert!(out.expect("sh").status.success(), "{command}");
+        }
+    }
+    run_migrate(&repo, &["--allow-dirty"]);
+    let files = tree(&repo.root().join("ws/submodules.old/files-1"));
+    assert_eq!(files["a.local"], "secret\n");
+}

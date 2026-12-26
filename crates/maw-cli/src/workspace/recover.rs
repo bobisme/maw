@@ -2174,7 +2174,8 @@ pub struct DanglingSnapshot {
 pub enum DanglingReason {
     /// The workspace no longer exists (successfully destroyed).
     WorkspaceDestroyed,
-    /// The workspace exists but has newer recovery snapshots that supersede this one.
+    /// There is a newer recovery snapshot of the workspace, and that or a branch
+    /// contains this one (bn-2rwzt).
     SupersededByNewer,
 }
 
@@ -2186,7 +2187,13 @@ pub enum DanglingReason {
 /// - The workspace has multiple recovery refs and this one is superseded by
 ///   newer snapshots (not the most recent for that workspace).
 ///
+/// Newer is not enough for the latter: it has to contain this one. The commit a
+/// workspace started from, or the last one of an earlier workspace of that name,
+/// is in no later snapshot.
+///
 /// Safety: never marks a ref as dangling if:
+/// - It has commits that no newer ref and no branch has (unless the workspace
+///   is gone: then as [`DanglingReason::WorkspaceDestroyed`], for `--all`)
 /// - The workspace still exists and has uncommitted work
 /// - The snapshot is the only recovery point for that workspace
 /// - There's an active merge in progress referencing it
@@ -2220,6 +2227,7 @@ pub fn find_dangling_snapshots(root: &Path) -> Result<Vec<DanglingSnapshot>> {
     }
 
     let mut dangling = Vec::new();
+    let repo = open_repo(&git_cwd)?;
 
     for (ws_name, mut ws_refs) in by_workspace {
         // Sort by timestamp (ascending) so last element is the most recent.
@@ -2240,7 +2248,7 @@ pub fn find_dangling_snapshots(root: &Path) -> Result<Vec<DanglingSnapshot>> {
                 continue;
             }
             // Keep the most recent, mark older ones as superseded.
-            for r in &ws_refs[..ws_refs.len() - 1] {
+            for r in superseded(&repo, &ws_refs) {
                 dangling.push(DanglingSnapshot {
                     ref_name: r.ref_name.clone(),
                     workspace: r.workspace.clone(),
@@ -2260,18 +2268,20 @@ pub fn find_dangling_snapshots(root: &Path) -> Result<Vec<DanglingSnapshot>> {
             // Mark all except the most recent as dangling (destroyed + superseded).
             // The most recent one is also dangling (workspace gone), but we
             // keep it for safety unless the user explicitly GCs.
+            let old: HashSet<&str> = superseded(&repo, &ws_refs)
+                .iter()
+                .map(|r| r.ref_name.as_str())
+                .collect();
             for r in &ws_refs {
                 dangling.push(DanglingSnapshot {
                     ref_name: r.ref_name.clone(),
                     workspace: r.workspace.clone(),
                     timestamp: r.timestamp.clone(),
                     oid: r.oid.clone(),
-                    reason: if r.ref_name
-                        == ws_refs.last().expect("operation should succeed").ref_name
-                    {
-                        DanglingReason::WorkspaceDestroyed
-                    } else {
+                    reason: if old.contains(r.ref_name.as_str()) {
                         DanglingReason::SupersededByNewer
+                    } else {
+                        DanglingReason::WorkspaceDestroyed
                     },
                 });
             }
@@ -2282,6 +2292,36 @@ pub fn find_dangling_snapshots(root: &Path) -> Result<Vec<DanglingSnapshot>> {
     dangling.sort_by(|a, b| a.ref_name.cmp(&b.ref_name));
 
     Ok(dangling)
+}
+
+/// Of the recovery refs of a workspace, oldest first, those that are superseded:
+/// not the newest, and one that stays, a branch or a tag contains the pinned
+/// commit itself.
+///
+/// So an old snapshot of uncommitted files is not. It looks like a commit of the
+/// user could look, and nothing records which it is: `maw gc
+/// --recovery-snapshots` removes both by their age.
+fn superseded<'a>(repo: &maw_git::GixRepo, refs: &'a [RecoveryRef]) -> Vec<&'a RecoveryRef> {
+    let Some((newest, older)) = refs.split_last() else {
+        return Vec::new();
+    };
+    let mut staying: Vec<maw_git::GitOid> = parse_oid(&newest.oid).into_iter().collect();
+    let mut superseded = Vec::new();
+    for r in older.iter().rev() {
+        let Ok(commit) = parse_oid(&r.oid) else {
+            continue;
+        };
+        let is_kept = staying
+            .iter()
+            .any(|other| repo.is_ancestor(commit, *other).unwrap_or(false))
+            || repo.is_on_a_lasting_ref(commit);
+        if is_kept {
+            superseded.push(r);
+        } else {
+            staying.push(commit);
+        }
+    }
+    superseded
 }
 
 /// Clean up dangling snapshot refs.
@@ -2982,6 +3022,69 @@ three
         assert_eq!(result.len(), 1, "only the older ref should be dangling");
         assert_eq!(result[0].reason, DanglingReason::SupersededByNewer);
         assert!(result[0].timestamp.contains("01-01"));
+    }
+
+    /// Newer is not enough: a pin with a commit that nothing else has stays.
+    #[test]
+    fn a_pin_with_commits_of_its_own_is_not_superseded() {
+        let (_dir, root, base) = setup_dangling_test_repo();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+                .args(args)
+                .current_dir(&root)
+                .output()
+                .expect("git");
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        let tree = format!("{base}^{{tree}}");
+        let commit = |message: &str, parents: &[&str]| {
+            let parents = parents.iter().flat_map(|p| ["-p", *p]);
+            let args = ["commit-tree", &tree, "-m", message];
+            git(&args.into_iter().chain(parents).collect::<Vec<_>>())
+        };
+        let stray = commit("stray", &[&base]);
+        let merge = commit("a merge of the user", &[&base, &stray]);
+        let below = commit("on top", &[&stray]);
+        let snapshot_of = |head: &str| {
+            let index = commit("index on HEAD", &[head]);
+            commit("WIP on HEAD", &[head, &index])
+        };
+        let like_maw = crate::workspace::merge::PRE_MERGE_SNAPSHOT_MESSAGE;
+        let like_maw = commit(&format!("{like_maw} of the user"), &[&base]);
+        // (older, newer, whether the older one is superseded)
+        let cases = [
+            ("its commit is on main", base.clone(), stray.clone(), true),
+            ("only it has the commit", stray.clone(), base.clone(), false),
+            ("the newer one contains it", stray.clone(), below, true),
+            ("the same", stray.clone(), stray.clone(), true),
+            ("a snapshot on it", stray.clone(), snapshot_of(&stray), true),
+            (
+                "a snapshot on main",
+                snapshot_of(&base),
+                base.clone(),
+                false,
+            ),
+            ("a merge", merge, base.clone(), false),
+            ("a message like that of maw", like_maw, base.clone(), false),
+        ];
+        for (n, (what, older, newer, superseded)) in cases.into_iter().enumerate() {
+            for live in [false, true] {
+                let ws = format!("w{n}{live}");
+                if live {
+                    fs::create_dir_all(root.join("ws").join(&ws)).expect("mkdir");
+                }
+                let old_ref = format!("refs/manifold/recovery/{ws}/2025-01-01T00-00-00Z");
+                let new_ref = format!("refs/manifold/recovery/{ws}/2025-01-02T00-00-00Z");
+                pin_ref(&root, &old_ref, &older);
+                pin_ref(&root, &new_ref, &newer);
+                let removed = cleanup_dangling_snapshots(&root, false).expect("clean up");
+                let removed: Vec<_> = removed.iter().map(|d| d.ref_name.as_str()).collect();
+                let expected: &[&str] = if superseded { &[&old_ref] } else { &[] };
+                assert_eq!(removed, expected, "{what}, live: {live}");
+            }
+        }
     }
 
     #[test]

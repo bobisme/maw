@@ -20,7 +20,8 @@
 //! - **D. Un-bare root + materialize branch** (steps 7–11, the SP4 #9 hard
 //!   kernel): flip `core.bare=false`; attach HEAD to the configured
 //!   branch; check out the branch tree at the root; replay default's
-//!   dirty-delta snapshot at the root; decommission `ws/default/`.
+//!   dirty-delta snapshot at the root; move the ignored files of
+//!   `ws/default/` there; decommission `ws/default/`.
 //! - **E. Finalize & verify** (steps 12–14): write/update root
 //!   `.gitignore`; remove the empty `ws/` directory; verify every
 //!   pre-migration `refs/manifold/*` survived and every relocated
@@ -293,6 +294,7 @@ fn phase_a(root: &Path, journal: &mut Journal, allow_dirty: bool) -> Result<()> 
             config.branch(),
             tip.as_str(),
         )?;
+        refuse_submodules(root, &entry.old_path)?;
     }
 
     let manifold_refs = list_all_manifold_refs(&repo)?;
@@ -507,16 +509,18 @@ fn phase_c(root: &Path, journal: &mut Journal) -> Result<()> {
 /// of Phase B, right before it is removed (bn-1ltm7). It could be used until
 /// now: a migration that was interrupted and is resumed does not go through the
 /// checks of Phase A and the snapshot of Phase B again.
+///
+/// Returns the commit that has all files of `ws/default` that git knows.
 fn pin_late_work_of_default(
     root: &Path,
     default_old: &Path,
     branch: &str,
     journal: &Journal,
-) -> Result<()> {
+) -> Result<String> {
     use crate::workspace::off_branch;
-    let kept = || {
-        format!(
-            "{} was not removed: what it holds could not be saved.\n  \
+    let kept = |e: anyhow::Error| {
+        anyhow::anyhow!(
+            "{} was not removed: what it holds could not be saved.\n  {e:#}\n  \
              To fix: move it out of the way, then re-run: maw migrate --resume",
             default_old.display()
         )
@@ -524,12 +528,12 @@ fn pin_late_work_of_default(
     // Without a commit there is nothing to measure its files against.
     let head = off_branch::head(default_old)
         .and_then(|head| head.ok_or_else(|| anyhow::anyhow!("its HEAD has no commit")))
-        .with_context(kept)?;
+        .map_err(kept)?;
     let tip = maw_core::refs::read_ref(root, &format!("refs/heads/{branch}"))?
         .ok_or_else(|| anyhow::anyhow!("branch '{branch}' does not exist"))
-        .with_context(kept)?;
+        .map_err(kept)?;
     // A commit of the branch needs no pin, wherever the branch is.
-    let off = off_branch::find(default_old, tip.as_str()).with_context(kept)?;
+    let off = off_branch::find(default_old, tip.as_str()).map_err(kept)?;
     let base = if off.is_some() {
         tip
     } else {
@@ -537,9 +541,9 @@ fn pin_late_work_of_default(
     };
     let Some(late) =
         crate::workspace::capture::capture_before_destroy(default_old, "default", &base)
-            .with_context(kept)?
+            .map_err(kept)?
     else {
-        return Ok(());
+        return Ok(head.commit.to_string());
     };
     // Uncommitted files that Phase B has pinned are there again.
     let repo = maw_git::GixRepo::open(root)?;
@@ -557,7 +561,7 @@ fn pin_late_work_of_default(
     if let Some(earlier) = earlier
         && content(earlier)? == content(late_oid)?
     {
-        return Ok(());
+        return Ok(late_oid.to_string());
     }
     println!(
         "[INFO] ws/default has changed since the migration began, pinned at: {}",
@@ -567,7 +571,301 @@ fn pin_late_work_of_default(
         "       Recover with: maw ws recover --ref {} --to default-late",
         late.pinned_ref
     );
+    Ok(late_oid.to_string())
+}
+
+/// Move the files of `ws/default` that are in no snapshot to the root, which is
+/// the default workspace from now on (bn-2sbz1): what git ignores, such as a
+/// `.env`, and git repositories inside of it, of which a commit has only the id.
+///
+/// What cannot go there, because something is at its place, goes to
+/// `ws/default.old`. A resumed migration goes on where this one stopped.
+fn move_what_no_snapshot_has(root: &Path, default_old: &Path) -> Result<()> {
+    let aside = root.join(V2_WORKSPACES_DIR).join("default.old");
+    let mut moved = Vec::new();
+    let mut kept = Vec::new();
+    // Whole directories first, which is what a build directory is. Then what
+    // git does not list like that.
+    for args in [
+        &["--ignored", "--exclude-standard", "--directory"][..],
+        &["--ignored", "--exclude-standard"],
+        &["--exclude-standard"],
+    ] {
+        for name in untracked(default_old, args)? {
+            // Git shows a repository as a directory, and else only the files.
+            let is_repository = name.as_os_str().as_encoded_bytes().ends_with(b"/");
+            if !args.contains(&"--ignored") && !is_repository {
+                continue;
+            }
+            let name: PathBuf = name.components().collect();
+            let from = default_old.join(&name);
+            // Git can list a directory and then what is in it: moved already.
+            if from
+                .symlink_metadata()
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            {
+                continue;
+            }
+            let (to, list) = if is_free(root, &name) {
+                (root.join(&name), &mut moved)
+            } else {
+                let to = aside.join(&name);
+                if !can_create(root, to.strip_prefix(root)?) {
+                    bail!(
+                        "something is at {} already, or a directory on the way is a file or a \
+                         symlink; it is in the way of {}",
+                        on_one_line(&to),
+                        on_one_line(&from)
+                    );
+                }
+                (to, &mut kept)
+            };
+            if let Some(parent) = to.parent() {
+                fs::create_dir_all(parent)
+                    .with_context(|| format!("cannot create {}", parent.display()))?;
+            }
+            fs::rename(&from, &to).with_context(|| {
+                format!("cannot move {} to {}", on_one_line(&from), on_one_line(&to))
+            })?;
+            list.push(on_one_line(&name));
+        }
+    }
+    let show = |names: &[String]| {
+        const SHOWN: usize = 10;
+        for name in names.iter().take(SHOWN) {
+            println!("  - {name}");
+        }
+        if names.len() > SHOWN {
+            println!("  - and {} more", names.len() - SHOWN);
+        }
+    };
+    if !moved.is_empty() {
+        println!("[INFO] Moved from ws/default to the root, because git does not have them:");
+        show(&moved);
+    }
+    if !kept.is_empty() {
+        println!(
+            "[WARN] Moved from ws/default to {}, because the root already has something there:",
+            aside.display()
+        );
+        show(&kept);
+    }
     Ok(())
+}
+
+/// `git ls-files --others` with `args`. Directories end with a slash.
+fn untracked(ws_path: &Path, args: &[&str]) -> Result<Vec<PathBuf>> {
+    let out = Command::new("git")
+        .current_dir(ws_path)
+        .args(["ls-files", "--others", "-z"])
+        .args(args)
+        .output()
+        .context("failed to run git ls-files")?;
+    if !out.status.success() {
+        bail!(
+            "git ls-files failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    out.stdout
+        .split(|b| *b == 0)
+        .filter(|name| !name.is_empty())
+        .map(path_from_git)
+        .collect()
+}
+
+#[cfg(unix)]
+#[expect(clippy::unnecessary_wraps, reason = "fails on other systems")]
+fn path_from_git(name: &[u8]) -> Result<PathBuf> {
+    use std::os::unix::ffi::OsStrExt as _;
+    Ok(PathBuf::from(std::ffi::OsStr::from_bytes(name)))
+}
+
+#[cfg(not(unix))]
+fn path_from_git(name: &[u8]) -> Result<PathBuf> {
+    Ok(PathBuf::from(std::str::from_utf8(name)?))
+}
+
+/// Whether `name` can be created in the root: nothing is there, and the migration
+/// does not use it.
+fn is_free(root: &Path, name: &Path) -> bool {
+    const USED: [&str; 5] = [".git", "repo.git", MAW_DIR, MANIFOLD_DIR, V2_WORKSPACES_DIR];
+    !USED.iter().any(|used| name.starts_with(used)) && can_create(root, name)
+}
+
+/// Whether nothing is at `root/name`, and every directory on the way that exists
+/// is a real one. Through a symlink the file would end up somewhere else.
+fn can_create(root: &Path, name: &Path) -> bool {
+    let mut parents: Vec<&Path> = name.ancestors().skip(1).collect();
+    parents.reverse();
+    for parent in parents {
+        match root.join(parent).symlink_metadata() {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => return false,
+            Err(e) => return e.kind() == std::io::ErrorKind::NotFound,
+        }
+    }
+    let there = root.join(name).symlink_metadata();
+    there.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// A path for a message, on one line whatever is in its name.
+fn on_one_line(path: &Path) -> String {
+    let mut line = String::new();
+    for c in path.display().to_string().chars() {
+        if c.is_control() {
+            line.extend(c.escape_default());
+        } else {
+            line.push(c);
+        }
+    }
+    line
+}
+
+/// Refuse if a file is left in `ws/default` that is not in `snapshot`: the last
+/// check before it is removed. The steps before it each know a kind of file that
+/// no snapshot has. This one knows none, and so misses none.
+fn refuse_files_not_in(default_old: &Path, snapshot: &str) -> Result<()> {
+    let refuse = |why: String| {
+        anyhow::anyhow!(
+            "{} was not removed: {why}\n  \
+             To fix: move them out of it, then re-run: maw migrate --resume",
+            default_old.display()
+        )
+    };
+    let unknown = files_not_in(default_old, snapshot).map_err(|e| {
+        refuse(format!(
+            "cannot tell whether a snapshot has its files ({e:#})."
+        ))
+    })?;
+    if unknown.is_empty() {
+        return Ok(());
+    }
+    let mut named: Vec<String> = unknown.iter().take(10).map(|p| on_one_line(p)).collect();
+    if unknown.len() > named.len() {
+        named.push(format!("and {} more", unknown.len() - named.len()));
+    }
+    Err(refuse(format!(
+        "it has {} file(s) that are in no snapshot:\n    {}",
+        unknown.len(),
+        named.join("\n    ")
+    )))
+}
+
+/// The files and symlinks below `dir` that the commit does not have. Not the
+/// link to the repository, and no sockets or pipes, which have no content.
+fn files_not_in(dir: &Path, commit: &str) -> Result<Vec<PathBuf>> {
+    let out = Command::new("git")
+        .current_dir(dir)
+        .args(["ls-tree", "-r", "-z", "--full-tree", commit])
+        .output()
+        .context("failed to run git ls-tree")?;
+    if !out.status.success() {
+        bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    let mut known = std::collections::HashSet::new();
+    // <mode> <type> <id>\t<path>
+    for entry in out.stdout.split(|b| *b == 0) {
+        if let Some(tab) = entry.iter().position(|b| *b == b'\t') {
+            // Of a submodule it has the id, not the files.
+            if !entry.starts_with(b"160000 ") {
+                known.insert(path_from_git(&entry[tab + 1..])?);
+            }
+        }
+    }
+    let mut unknown = Vec::new();
+    let mut directories = vec![PathBuf::new()];
+    while let Some(directory) = directories.pop() {
+        let entries = fs::read_dir(dir.join(&directory))
+            .with_context(|| format!("cannot list {}", dir.join(&directory).display()))?;
+        for entry in entries {
+            let entry = entry?;
+            let name = directory.join(entry.file_name());
+            let kind = entry.file_type()?;
+            if name == Path::new(".git") {
+                continue;
+            }
+            if kind.is_dir() {
+                directories.push(name);
+            } else if (kind.is_file() || kind.is_symlink()) && !known.contains(&name) {
+                unknown.push(name);
+            }
+        }
+    }
+    unknown.sort();
+    Ok(unknown)
+}
+
+/// Refuse if submodules are checked out in `ws/default`. Its snapshot has only
+/// their commit ids. Their files are in there, and their repositories are in
+/// git's record of the worktree: both go with it (bn-2sbz1).
+fn refuse_submodules(root: &Path, default_old: &Path) -> Result<()> {
+    use crate::workspace::merge::shell_quote_path as quoted;
+    let index = Command::new("git")
+        .current_dir(default_old)
+        .args(["ls-files", "--stage", "-z"])
+        .output()
+        .context("failed to run git ls-files")?;
+    if !index.status.success() {
+        bail!(
+            "cannot tell whether {} has submodules: {}",
+            default_old.display(),
+            String::from_utf8_lossy(&index.stderr).trim()
+        );
+    }
+    let mut checked_out = Vec::new();
+    // <mode> <id> <stage>\t<path>
+    for entry in index.stdout.split(|b| *b == 0) {
+        let name = entry.iter().position(|b| *b == b'\t');
+        if let Some(tab) = name
+            && entry.starts_with(b"160000 ")
+        {
+            let path = default_old.join(path_from_git(&entry[tab + 1..])?);
+            // Git makes an empty directory for one that is not checked out. Files
+            // in it count, whether or not git takes them for a submodule.
+            let is_empty = match fs::read_dir(&path) {
+                Ok(mut entries) => entries.next().is_none(),
+                Err(e) => matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ),
+            };
+            if !is_empty {
+                checked_out.push(path);
+            }
+        }
+    }
+    let modules = maw_git::GixRepo::open(default_old)?
+        .git_dir()
+        .join("modules");
+    let has_modules = match fs::read_dir(&modules) {
+        Ok(mut entries) => entries.next().is_some(),
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    };
+    if checked_out.is_empty() && !has_modules {
+        return Ok(());
+    }
+
+    let aside = root.join(V2_WORKSPACES_DIR).join("submodules.old");
+    let mut commands = vec![format!("mkdir -p {}", quoted(&aside))];
+    for (n, path) in checked_out.iter().enumerate() {
+        let from = quoted(path);
+        let to = quoted(&aside.join(format!("files-{}", n + 1)));
+        commands.push(format!("mv {from} {to} && mkdir {from}"));
+    }
+    if has_modules {
+        let to = quoted(&aside.join("repositories"));
+        commands.push(format!("mv {} {to}", quoted(&modules)));
+    }
+    bail!(
+        "{} has submodules checked out. Their files and commits are in no snapshot, and would be \
+         deleted with it.\n  \
+         To fix, move them out of the way, then re-run maw migrate:\n    {}\n  \
+         After that: git submodule update --init, and take what you need from {}",
+        default_old.display(),
+        commands.join("\n    "),
+        aside.display()
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -678,7 +976,16 @@ fn phase_d(root: &Path, journal: &mut Journal) -> Result<()> {
     // copy. The repo root IS the privileged target now.
     let default_old = root.join(V2_WORKSPACES_DIR).join("default");
     if default_old.is_dir() {
-        pin_late_work_of_default(root, &default_old, &branch, journal)?;
+        let snapshot = pin_late_work_of_default(root, &default_old, &branch, journal)?;
+        refuse_submodules(root, &default_old)?;
+        move_what_no_snapshot_has(root, &default_old).map_err(|e| {
+            anyhow::anyhow!(
+                "{} was not removed: it has ignored files that could not be moved.\n  {e:#}\n  \
+                 To fix: move them out of it, then re-run: maw migrate --resume",
+                default_old.display()
+            )
+        })?;
+        refuse_files_not_in(&default_old, &snapshot)?;
         // Use `git worktree remove --force` so git's internal bookkeeping
         // matches. Fall back to a manual rmdir on failure.
         let remove = Command::new("git")
@@ -1062,7 +1369,8 @@ fn print_dry_run_plan(root: &Path, flavor: LayoutFlavor, journal: Option<&Journa
     println!("    A. Preflight: refuse if merge in flight; snapshot refs.");
     println!("    B. Preserve : pin recovery refs for every workspace.");
     println!("    C. Relocate : ws/<name>/ → .maw/worktrees/<name>/ (admin gitdir rewrite).");
-    println!("    D. Un-bare  : core.bare=false; attach HEAD; checkout branch at root.");
+    println!("    D. Un-bare  : core.bare=false; attach HEAD; checkout branch at root;");
+    println!("                  move ignored files of ws/default there; remove ws/default.");
     println!("    E. Finalize : update .gitignore; rmdir ws/; verify Prime Invariant.");
     Ok(())
 }
@@ -1079,6 +1387,77 @@ mod tests {
     #[test]
     fn now_unix_secs_is_nonzero() {
         assert!(now_unix_secs() > 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn files_not_in_knows_only_what_the_commit_has() {
+        let tmp = tempfile::tempdir().expect("mktemp");
+        let dir = tmp.path();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .expect("git");
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        let write = |name: &str| {
+            let path = dir.join(name);
+            fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+            fs::write(path, "x").expect("write");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        for name in [".gitignore", "a", "d/a", "d/\u{e4} '\"\n"] {
+            write(name);
+        }
+        std::os::unix::fs::symlink("/nowhere", dir.join("link")).expect("symlink");
+        git(&["add", "-A"]);
+        git(&["commit", "-qm", "base"]);
+        let head = git(&["rev-parse", "HEAD"]);
+        let gitlink = format!("160000,{head},vendor");
+        git(&["update-index", "--add", "--cacheinfo", &gitlink]);
+        git(&["commit", "-qm", "gitlink"]);
+        fs::create_dir_all(dir.join("empty/below")).expect("mkdir");
+        fs::remove_file(dir.join("a")).expect("remove");
+        let status = Command::new("mkfifo").arg(dir.join("pipe")).status();
+        assert!(status.expect("mkfifo").success());
+        assert_eq!(
+            files_not_in(dir, "HEAD").expect("walk"),
+            Vec::<PathBuf>::new()
+        );
+
+        for name in [
+            "d/b",
+            "new",
+            "vendor/a.local",
+            "vendor/.git",
+            "x/.git/config",
+        ] {
+            write(name);
+        }
+        std::os::unix::fs::symlink("/nowhere", dir.join("other")).expect("symlink");
+        let unknown = files_not_in(dir, "HEAD").expect("walk");
+        let expected = [
+            "d/b",
+            "new",
+            "other",
+            "vendor/.git",
+            "vendor/a.local",
+            "x/.git/config",
+        ];
+        assert_eq!(unknown, expected.map(PathBuf::from));
+
+        assert!(files_not_in(dir, "no-such-commit").is_err());
+        let err = refuse_files_not_in(dir, "HEAD")
+            .expect_err("refused")
+            .to_string();
+        assert!(
+            err.contains("6 file(s)") && err.contains("vendor/a.local"),
+            "{err}"
+        );
     }
 
     #[test]
