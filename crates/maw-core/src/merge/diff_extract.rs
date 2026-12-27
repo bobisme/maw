@@ -31,7 +31,7 @@ use std::path::PathBuf;
 use maw_git::{ChangeType, DiffEntry, EntryMode as GitEntryMode, GitError, GitRepo};
 
 use super::types::{ChangeKind, EntryMode, FileChange, PatchSet};
-use crate::model::diff::file_id_from_blob;
+use crate::model::diff::{file_id_from_blob, file_id_from_path_and_blob};
 use crate::model::types::{EpochId, GitOid, WorkspaceId};
 
 /// Returns `true` if the given mode is a submodule (gitlink, mode 160000).
@@ -114,13 +114,16 @@ impl From<GitError> for DiffExtractError {
 ///   `blob = Some(new_oid)`. `file_id` is derived from the new blob via
 ///   [`file_id_from_blob`].
 /// * `Modified` → `ChangeKind::Modified` with `content = Some(blob bytes)`
-///   and `blob = Some(new_oid)`. `file_id` is derived from the **old** blob
-///   so identity is stable across the modification.
+///   and `blob = Some(new_oid)`. `file_id` is derived from the path and the
+///   **old** blob so identity is stable across the modification.
 /// * `Deleted`  → `ChangeKind::Deleted` with `content = None`, `blob = None`,
-///   and `mode = old_mode`. `file_id` is derived from the old blob.
+///   and `mode = old_mode`. `file_id` is derived from the path and the old
+///   blob.
 /// * `Renamed`  → a **pair**: `ChangeKind::Deleted` at the old path plus
 ///   `ChangeKind::Modified` at the new path. Both carry the same `file_id`
-///   (derived from the old blob) so identity is preserved across the move.
+///   (derived from the old path and blob) so identity is preserved across the
+///   move, and no other change has it: not one of another file with the same
+///   content either (bn-3ae5c).
 ///   Emitting the explicit delete is required so downstream apply steps
 ///   (and overlap detection for the rebase pipeline) can see the old path
 ///   going away — without it, a concurrent epoch modification of the
@@ -235,7 +238,7 @@ fn file_changes_from_entry(
         ChangeType::Modified => {
             let old_core = git_to_core_oid(&entry.old_oid)?;
             let blob_core = git_to_core_oid(&entry.new_oid)?;
-            let file_id = file_id_from_blob(&old_core);
+            let file_id = file_id_from_path_and_blob(&path, &old_core);
             let mode = entry.new_mode.map(EntryMode::from);
             // Submodule (gitlink) on the NEW side: don't dereference as a
             // blob. See `Added` branch for the full rationale (bn-3hqg). The
@@ -258,7 +261,7 @@ fn file_changes_from_entry(
         }
         ChangeType::Deleted => {
             let old_core = git_to_core_oid(&entry.old_oid)?;
-            let file_id = file_id_from_blob(&old_core);
+            let file_id = file_id_from_path_and_blob(&path, &old_core);
             // For deletions we surface the old-side mode so downstream code
             // can tell whether the removed path was e.g. a symlink.
             let mode = entry.old_mode.map(EntryMode::from);
@@ -276,13 +279,14 @@ fn file_changes_from_entry(
             // one DiffEntry: the old path must be removed from the tree, and
             // the new path must be added (with the new content). We emit a
             // `Deleted(from)` + `Modified(to)` pair, both tagged with the
-            // same FileId (derived from the old blob) so identity is
+            // same FileId (derived from the old path and blob) so identity is
             // preserved across the move. This is required so the apply step
             // (and the rebase-level overlap detector) see both sides of the
             // move (bn-3525).
             let old_core = git_to_core_oid(&entry.old_oid)?;
             let blob_core = git_to_core_oid(&entry.new_oid)?;
-            let file_id = file_id_from_blob(&old_core);
+            let from_path = PathBuf::from(from);
+            let file_id = file_id_from_path_and_blob(&from_path, &old_core);
             let new_mode = entry.new_mode.map(EntryMode::from);
             let old_mode = entry.old_mode.map(EntryMode::from);
             // Skip blob read when the destination is a submodule (bn-3hqg).
@@ -295,8 +299,6 @@ fn file_changes_from_entry(
             } else {
                 Some(repo.read_blob(entry.new_oid)?)
             };
-
-            let from_path = PathBuf::from(from);
 
             let delete = FileChange::with_mode(
                 from_path,
@@ -537,7 +539,7 @@ mod tests {
         let ps = diff_patchset(&*fx.repo, &from, &to, &ws(), &epoch_from(&from), 50)
             .expect("operation should succeed");
         // A rename must surface TWO changes: Deleted(old) + Modified(new).
-        // Both share the same FileId (derived from the old blob) so
+        // Both share the same FileId (derived from the old path and blob) so
         // downstream identity tracking can follow the move (bn-3525).
         assert_eq!(
             ps.change_count(),
@@ -569,6 +571,35 @@ mod tests {
             "rename pair must share a FileId so overlap detection can follow identity"
         );
         assert!(modi.file_id.is_some());
+    }
+
+    /// Deleting a file and editing another one with the same content is no
+    /// rename (bn-3ae5c), and two renames of such files are two.
+    #[test]
+    fn files_with_the_same_content_have_their_own_ids() {
+        let fx = Fixture::new();
+        let seed = "line1\nline2\nline3\nline4\nline5\n";
+        for file in ["a", "b", "c", "d"] {
+            fx.write(file, seed.as_bytes());
+        }
+        let from = fx.commit("seed");
+        fx.remove("a");
+        fx.write("b", (seed.to_owned() + "more\n").as_bytes());
+        fx.rename("c", "c2");
+        fx.rename("d", "d2");
+        let to = fx.commit("change");
+        let ps = diff_patchset(&*fx.repo, &from, &to, &ws(), &epoch_from(&from), 50).expect("diff");
+        let ids = |kind| {
+            let of_kind = ps.changes.iter().filter(move |c| c.kind == kind);
+            of_kind.map(|c| c.file_id).collect::<Vec<_>>()
+        };
+        let (deleted, modified) = (ids(ChangeKind::Deleted), ids(ChangeKind::Modified));
+        assert_eq!((deleted.len(), modified.len()), (3, 3), "{ps:?}");
+        for (i, id) in deleted.iter().enumerate() {
+            assert!(!deleted[..i].contains(id), "{ps:?}");
+        }
+        let pairs = modified.iter().filter(|id| deleted.contains(id)).count();
+        assert_eq!(pairs, 2, "{ps:?}");
     }
 
     #[test]

@@ -265,6 +265,19 @@ pub(crate) fn file_id_from_blob(blob: &GitOid) -> FileId {
     FileId::new(n)
 }
 
+/// Derive a deterministic [`FileId`] for the file that a commit has at `path`.
+///
+/// Another file with the same content is another file (bn-3ae5c).
+pub(crate) fn file_id_from_path_and_blob(path: &Path, blob: &GitOid) -> FileId {
+    let mut hasher = Sha256::new();
+    hasher.update(blob.as_str().as_bytes());
+    hasher.update(path.as_os_str().as_encoded_bytes());
+    let digest = hasher.finalize();
+    let mut bytes = [0_u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    FileId::new(u128::from_be_bytes(bytes))
+}
+
 fn repo_root_for_workspace(workspace_path: &Path) -> Result<PathBuf, DiffError> {
     let root = git_cmd(workspace_path, &["rev-parse", "--show-toplevel"])?;
     Ok(PathBuf::from(root))
