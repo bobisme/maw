@@ -2,6 +2,25 @@
 
 All notable changes to maw.
 
+## v1.0.0-pre.26 (2026-12-27)
+
+Twenty-sixth dogfood pre-release. You can go on working with an open conflict: commits on top of it no longer keep a workspace from being synced.
+
+**Behaviour changes**
+- **`maw ws sync` replays commits on top of an open conflict (bn-2n1lm).** In pre.25 a single commit on top was enough for the sync to refuse until everything was resolved. Now your later commits come along, and there is still one conflict, between your own change and main as it is now. It is gone if main takes its change back. Resolving one of two files is such a commit too: the resolution stays, and the other file stays open.
+
+**Fixed**
+- **`maw ws conflicts` and `maw ws merge --check` show the workspace's own version of a file if there are commits on top of its conflict (bn-2n1lm).** They showed the conflict text that the last sync had written.
+
+**Known limits**
+- A sync still refuses, with nothing changed, if you changed a file that has a conflict and left markers in it (bn-5vqqd), if a merge brought commits with two different open conflicts together, or if you amended the commit in which the sync left the conflict. Resolve it first.
+- If you change something in one commit and change the same place again in a later one, and main makes the first of these changes too, a sync reports a conflict that `jj` and `git rebase` do not have; `git merge` has it as well (bn-2clti). That includes a file that you delete and add again.
+- Conflicts that a sync of pre.24 or earlier left have to be resolved before the next sync.
+- The other limits of pre.25 are still there.
+
+**Verification**
+- Random histories with commits on top of open conflicts are compared with jj.
+
 ## v1.0.0-pre.25 (2026-12-27)
 
 Twenty-fifth dogfood pre-release. An open conflict no longer holds a workspace back: it can be synced as often as you like, and there is always one conflict, with main as it is now. And git itself tells you about a conflict after a commit.
