@@ -2,6 +2,21 @@
 
 All notable changes to maw.
 
+## v1.0.0-pre.24 (2026-12-26)
+
+Twenty-fourth dogfood pre-release. It fixes two bugs in which a merge or a sync puts something wrong into your files without a word; both are in pre.23 and earlier. New: a sync can be undone. **Upgrading is strongly recommended.**
+
+**Wrong content fixed**
+- **An open conflict is not forgotten, wherever the file is (bn-21c4l).** If one side had deleted a file and the other had changed it, and its path has a directory that starts with a dot (such as `.github/`) or is called `target` or `node_modules`, maw forgot the conflict after the sync, and `maw ws merge` put the conflict text into main. To look for such text in main: `git grep -lE '^(#|//|--) (structured|modify/delete|add/add) conflict at |^(#|//|--) BINARY CONFLICT at ' main`. A resolution that leaves one of maw's conflict markers behind keeps the conflict open, whatever markers the file had before.
+- **Files with the same content are different files (bn-3ae5c).** If a workspace deleted a file and edited another one with the same content (such as two empty `__init__.py`) in one commit, a sync took that for a rename and put main's changes to the deleted file into the other one. Now it is a conflict, as in git.
+
+**New**
+- **`maw ws sync <ws> --undo` takes a workspace back to before its last sync (bn-ohrj3).** That works for a sync by `maw ws sync`, by `maw exec <ws> -- git ...` or by a merge, if it replayed commits. Commits that you made since stay on a recovery ref, and it prints the command that takes them over. It refuses if there are uncommitted changes. After it, `maw exec` does not sync the workspace by itself until you run `maw ws sync`. Every sync that replays commits now keeps the old ones on a recovery ref; `maw gc --recovery-snapshots` removes these by age.
+
+**Known limits**
+- If a file has maw's own conflict markers as its content (as in tests of maw itself) and gets a conflict, the conflict stays open until a commit has none of them. The next commit can bring them back (bn-21c4l).
+- The limits of pre.23 are still there. The main one: a workspace with an open conflict still does not take newer changes of main until it is resolved. The next pre-release changes that (bn-1c0yx).
+
 ## v1.0.0-pre.23 (2026-12-26)
 
 Twenty-third dogfood pre-release. It changes what a merge does to other people's workspaces: nothing. Conflicts with main are reported until they are resolved, instead of being written into workspaces that nobody is looking at. It also removes the commands that a repository could run on your machine through `.maw.toml`, and fixes several ways to lose commits or files that are in pre.22 and earlier. **Upgrading is strongly recommended.**
