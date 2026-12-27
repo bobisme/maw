@@ -459,6 +459,16 @@ fn plain_change(
     file
 }
 
+/// Whether `git merge` of `commit` and main has a conflict in this file.
+fn merge_conflicts(dir: &Path, commit: &str, file: &str) -> bool {
+    let main = git_ok(dir, &["rev-parse", "refs/manifold/epoch/current"]);
+    let merge = ["merge-tree", "--write-tree", "--name-only", "--no-messages"];
+    let merged = git_raw(dir, &[&merge[..], &[main.trim(), commit]].concat());
+    // The first line is the tree. 1: there are conflicts.
+    let files = String::from_utf8_lossy(&merged.stdout).into_owned();
+    merged.status.code() == Some(1) && files.lines().skip(1).any(|line| line == file)
+}
+
 /// bn-1c0yx: the reference. After each move of main, `maw ws sync` leaves a
 /// conflict in the same files as `jj rebase`, and the others are the same.
 ///
@@ -466,6 +476,11 @@ fn plain_change(
 /// second `jj rebase` of the result can lose a change. If main makes the same one
 /// and then takes it back, jj has forgotten that the workspace made it ("same-change
 /// rule" in jj's documentation). maw has not.
+///
+/// jj goes commit by commit, and so forgets what a commit and main both changed also
+/// if a later commit changes the same place again. maw compares the ends, as `git
+/// merge` does, and has a conflict there (bn-2clti). That is right only if `git
+/// merge` of the original commits has one in the same file.
 ///
 /// If `on_top` (bn-2n1lm), the workspace also commits on top of open conflicts:
 /// changes to other files, and resolutions of one of them. From then on jj cannot
@@ -511,6 +526,8 @@ fn run_jj_seed(seed: u64, on_top: bool) -> (u64, u64, Vec<String>) {
         }
     }
     let first = first.expect("a commit");
+    // The last commit that somebody made, or a replay of it without a conflict.
+    let mut own = repo.workspace_head("side");
 
     let (mut open, mut ended, mut was_open) = (0, 0, false);
     let main_deletes: &[&str] = if on_top { &[] } else { &FILES };
@@ -537,6 +554,7 @@ fn run_jj_seed(seed: u64, on_top: bool) -> (u64, u64, Vec<String>) {
         let list = String::from_utf8_lossy(&list.stdout).into_owned();
         let conflicts: Vec<&str> = list.lines().filter_map(|l| l.split(' ').next()).collect();
         let mut wrong = Vec::new();
+        let mut only_in_maw = false;
         for file in FILES {
             let maw = git_raw(&side, &["show", &format!("HEAD:{file}")]);
             let maw = maw
@@ -544,7 +562,12 @@ fn run_jj_seed(seed: u64, on_top: bool) -> (u64, u64, Vec<String>) {
                 .success()
                 .then(|| String::from_utf8_lossy(&maw.stdout).into_owned());
             let is_open = maw.as_ref().is_some_and(|c| c.contains("<<<<<<< "));
-            if is_open != conflicts.contains(&file) {
+            let is_open_in_jj = conflicts.contains(&file);
+            if is_open && !is_open_in_jj && !is_on_top && merge_conflicts(&side, &own, file) {
+                only_in_maw = true;
+                continue;
+            }
+            if is_open != is_open_in_jj {
                 wrong.push(format!("{file}: conflict in maw {is_open}, in jj {list:?}"));
             } else if !is_open {
                 let show = jj(reference, &["file", "show", "-r", &tip, file]);
@@ -564,6 +587,12 @@ fn run_jj_seed(seed: u64, on_top: bool) -> (u64, u64, Vec<String>) {
         open += u64::from(!conflicts.is_empty() && (is_on_top || !on_top));
         ended += u64::from(was_open && conflicts.is_empty() && (is_on_top || !on_top));
         was_open = !conflicts.is_empty();
+        let new = repo.workspace_head("side");
+        let table = format!("refs/manifold/conflicts/{new}");
+        let table = git_raw(&side, &["rev-parse", "-q", "--verify", &table]);
+        if !table.status.success() {
+            own = new;
+        }
         if on_top && was_open && rng.below(2) == 0 {
             is_on_top = true;
             let mut left = conflicts;
@@ -621,7 +650,7 @@ fn run_jj_seed(seed: u64, on_top: bool) -> (u64, u64, Vec<String>) {
             reference,
             &["log", "--no-graph", "-r", &any, "-T", "commit_id"],
         );
-        if !any.trim().is_empty() {
+        if only_in_maw || !any.trim().is_empty() {
             jj_ok(reference, &["op", "restore", "--quiet", originals.trim()]);
         }
     }
@@ -657,6 +686,22 @@ fn agrees_with_jj(on_top: bool) {
 #[test]
 fn random_replays_agree_with_jj() {
     agrees_with_jj(false);
+}
+
+/// The workspace deletes a file and adds it again, and main deletes it too.
+#[test]
+fn a_conflict_that_only_jj_does_not_have_is_one_of_git_merge() {
+    if std::process::Command::new("jj")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        return;
+    }
+    for seed in [60093, 110_039] {
+        let (_, _, wrong) = run_jj_seed(seed, false);
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
 }
 
 #[test]
