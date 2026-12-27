@@ -292,6 +292,49 @@ fn a_crash_while_a_workspace_moves_never_makes_its_merge_undo_trunk() {
     }
 }
 
+/// The same for the undo of a sync (bn-ohrj3). It ends where it began, or as a
+/// workspace that is behind and has main's changes uncommitted, which is not
+/// merged as it is.
+#[cfg(feature = "failpoints")]
+#[test]
+fn a_crash_while_a_sync_is_undone_never_makes_the_next_merge_undo_trunk() {
+    for (action, finish) in [("abort", true), ("abort", false), ("error:injected", false)] {
+        let td = tempfile::tempdir().expect("tempdir");
+        let root = td.path();
+        let (sib_head, base) = setup(root);
+        maw(root, &["epoch", "sync"]);
+        maw(root, &["ws", "sync", "sib"]);
+
+        let fp = format!("FP_SYNC_UNDO_AFTER_HEAD={action}");
+        let stopped = maw_raw(root, &["ws", "sync", "sib", "--undo"], Some(&fp));
+        assert!(!stopped.status.success(), "{action}");
+        let sib = ws_path(root, "sib");
+        assert_eq!(git(&sib, &["rev-parse", "HEAD"]), sib_head);
+        assert_eq!(epoch_ref(root, "sib"), base);
+        assert_ne!(git(&sib, &["status", "--porcelain"]), "");
+
+        let trunk = git(root, &["rev-parse", "main"]);
+        for force in [&[][..], &["--force"]] {
+            let args = ["ws", "merge", "sib", "--into", "default", "--message", "m"];
+            let merge = maw_raw(root, &[&args[..], force].concat(), None);
+            assert!(!merge.status.success(), "{}", combined(&merge));
+            assert_eq!(git(root, &["rev-parse", "main"]), trunk);
+        }
+        if finish {
+            git_quiet(
+                &sib,
+                &["restore", "--source=HEAD", "--staged", "--worktree", ":/"],
+            );
+            assert_eq!(git(&sib, &["status", "--porcelain"]), "");
+            assert_eq!(
+                std::fs::read_to_string(sib.join("f2.txt")).expect("read f2"),
+                "f2-base\n"
+            );
+        }
+        agent_work_then_merge_sib_keeps_trunk(root);
+    }
+}
+
 /// The same for a sync that writes conflict markers: whenever it dies, they are
 /// recorded (`exec` says so, `--force` does not merge them), they never nest,
 /// and resolving them gets both sides to main. Killed between the files and

@@ -150,6 +150,7 @@ maw push
 | `maw ws destroy <name>`              | Remove a workspace (leaves recovery anchor)        |
 | `maw ws restore <name>`              | Restore a previously destroyed workspace           |
 | `maw ws sync`                        | Sync stale workspace to current epoch              |
+| `maw ws sync <name> --undo`          | Take a workspace back to before its last sync      |
 | `maw ws advance <name>`              | Rebase persistent workspace onto new epoch         |
 | `maw ws conflicts <name>`            | Inspect merge conflicts before resolving           |
 | `maw ws overlap <a> <b>`             | Check file overlap between workspaces              |

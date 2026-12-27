@@ -4,6 +4,7 @@ pub(crate) mod lock;
 pub(crate) mod preview;
 pub(crate) mod rebase; // pub(crate): advance.rs uses rebase_workspace (bn-8flz)
 pub(crate) mod sanity;
+mod undo;
 
 use std::path::Path;
 
@@ -50,7 +51,9 @@ pub use rebase::{
 /// A workspace that is behind and has open conflicts is not replayed again:
 /// that would put markers into markers (bn-1gy5s).
 fn print_open_conflicts(
+    root: &Path,
     ws_name: &str,
+    ws_path: &Path,
     state: &super::conflict_state::EffectiveConflictState,
     is_stale: bool,
 ) {
@@ -68,6 +71,9 @@ fn print_open_conflicts(
     lines.push(format!("  Resolve: maw ws resolve {ws_name} --list"));
     if is_stale {
         lines.push(format!("  Then: maw ws sync {ws_name}"));
+    }
+    if let Some(command) = undo::possible(root, ws_name, ws_path) {
+        lines.push(format!("  Or go back to before that sync: {command}"));
     }
     for line in lines {
         println!("{line}");
@@ -120,7 +126,7 @@ pub struct SyncJsonOutput {
     pub workspace: String,
     /// One of: `no_epoch`, `not_found`, `default_skip`, `up_to_date`,
     /// `residual_conflicts`, `refused_data_loss`, `cross_target_skip`,
-    /// `rebased`, `synced`, `error`.
+    /// `rebased`, `synced`, `undone`, `error`.
     pub action: String,
     /// Whether the workspace was behind the current epoch before this sync.
     pub stale: bool,
@@ -143,6 +149,13 @@ pub struct SyncJsonOutput {
     /// unless `action == "rebased"` and an overlap was found.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub overlap_hint: Option<preview::OverlapHint>,
+    /// The command that takes the workspace back to before its last sync, if
+    /// that replayed commits (bn-ohrj3).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub undo_command: Option<String>,
+    /// With `action == "undone"`: the ref that has the state before the undo.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recovery_ref: Option<String>,
     /// Human-readable summary of what happened.
     pub message: String,
 }
@@ -203,6 +216,42 @@ pub fn sync(name: Option<&str>, all: bool, no_rebase: bool, format: OutputFormat
     Ok(())
 }
 
+/// `maw ws sync [<name>] --undo` (see [`mod@undo`]).
+///
+/// # Errors
+///
+/// Returns an error if there is nothing to undo, or if it was not undone.
+pub fn undo_sync(name: Option<&str>, format: OutputFormat) -> Result<()> {
+    let root = repo_root()?;
+    let name = match name {
+        Some(name) => name.to_owned(),
+        None => workspace_name_from_cwd(&root, &std::env::current_dir()?),
+    };
+    let ws_id = WorkspaceId::new(&name).map_err(|e| anyhow::anyhow!("{e}"))?;
+    super::refuse_quarantine_operand(&name, "maw ws sync")?;
+    if is_default_workspace(&name) {
+        anyhow::bail!(
+            "Name the workspace whose sync to undo: '{name}' is the default workspace, which is never synced.\n  \
+             Check: maw ws list"
+        );
+    }
+    if !get_backend()?.exists(&ws_id) {
+        anyhow::bail!("Workspace '{name}' not found.\n  Check: maw ws list");
+    }
+    // As in `sync`: nothing moves with a config that cannot be read (bn-hcbc8).
+    super::require_manifold_config(&root, "maw ws sync --undo")?;
+    let _lock = crate::epoch_lock::EpochLock::acquire(&root, "ws sync")?;
+    let pre = super::invariant_audit::capture(&root);
+    let output = undo::undo(&root, &name)?;
+    if format == OutputFormat::Json {
+        print_sync_json(&output)?;
+    } else {
+        println!("{}", output.message);
+    }
+    super::invariant_audit::finish(&root, &pre, &[&name], "ws sync")?;
+    Ok(())
+}
+
 /// Sync a single workspace, printing plain-text progress (the historical
 /// `maw ws sync <name>` behavior). Split out of [`sync`] so the JSON path
 /// (`build_sync_json`) can share none of this printing.
@@ -256,7 +305,7 @@ fn sync_one_text(name: Option<&str>, no_rebase: bool) -> Result<()> {
     if let Some(ref state) = conflict_state
         && state.is_conflicted()
     {
-        print_open_conflicts(&workspace_name, state, ws_status.is_stale);
+        print_open_conflicts(&root, &workspace_name, &ws_path, state, ws_status.is_stale);
         return Ok(());
     }
 
@@ -427,6 +476,7 @@ fn build_sync_json(name: Option<&str>, no_rebase: bool) -> Result<SyncJsonOutput
                 .iter()
                 .map(|p| p.display().to_string())
                 .collect(),
+            undo_command: undo::possible(&root, &workspace_name, &ws_path),
             message: if ws_status.is_stale {
                 format!(
                     "Workspace '{workspace_name}' was not synced: it has {n} unresolved conflict(s) from an earlier sync. Resolve: maw ws resolve {workspace_name} --list"
@@ -529,6 +579,8 @@ fn build_sync_json(name: Option<&str>, no_rebase: bool) -> Result<SyncJsonOutput
                 },
             );
             return Ok(SyncJsonOutput {
+                undo_command: undo::possible(&root, &workspace_name, &ws_path),
+                recovery_ref: None,
                 workspace: workspace_name,
                 action: "rebased".to_string(),
                 stale: true,
@@ -1072,6 +1124,13 @@ fn replay_before_command(root: &Path, name: &str, ws_path: &Path) -> Result<()> 
     if !replay.conflicts().is_empty() {
         return Ok(());
     }
+    if undo::was_undone(root, name, ws_path) {
+        eprintln!(
+            "note: workspace '{name}' is behind main, and is not synced because its last sync was undone.\n  \
+             When you want main's changes: maw ws sync {name}"
+        );
+        return Ok(());
+    }
     eprintln!(
         "Workspace '{name}' is behind the current epoch \u{2014} replaying its {} commit(s) onto it before running command...",
         replay.replayed
@@ -1085,6 +1144,7 @@ fn replay_before_command(root: &Path, name: &str, ws_path: &Path) -> Result<()> 
             {
                 eprintln!("  {}", hint.advice());
             }
+            eprintln!("  To go back to before this sync: {}", undo::command(name));
         }
         Err(e) => eprintln!("WARNING: {e:#}\n  Proceeding with command."),
     }

@@ -375,7 +375,7 @@ fn print_list_footer(summaries: &[DestroyedWorkspaceSummary], use_color: bool) {
         .any(|s| s.source == RecoverySource::PinnedRef)
     {
         println!();
-        let note = "\"pinned\" rows are recovery refs (e.g. a preserved dirty trunk merge, or `maw migrate --allow-dirty`).";
+        let note = "\"pinned\" rows are recovery refs (e.g. a workspace's commits before a sync, a preserved dirty trunk merge, or `maw migrate --allow-dirty`).";
         let same = "They support the same commands as destroy rows:";
         let lines = [
             "  maw ws recover <name>                        # show its pinned recovery ref(s)",

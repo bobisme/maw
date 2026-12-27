@@ -113,6 +113,7 @@ that changed, so re-read them before editing:
 
 ```bash
 maw ws sync <name>
+maw ws sync <name> --undo      # back to before that sync; nothing is lost
 ```
 
 If your commits conflict with main, every `maw exec <name> -- ...` prints a line

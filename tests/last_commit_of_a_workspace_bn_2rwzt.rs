@@ -167,14 +167,18 @@ fn the_commit_a_workspace_starts_from_stays() {
             }
             let said = f.maw(&create);
             assert!(said.contains("own work"), "{what}: {said}");
-            let moves = ["sync", "exec", "advance"];
-            if moves.iter().any(|m| what.starts_with(m)) {
+            let moves = ["sync", "exec", "advance"]
+                .iter()
+                .any(|m| what.starts_with(m));
+            if moves {
                 f.commit("w", "w.txt");
                 f.workspace("other");
                 f.maw(&["ws", "merge", "other", "--destroy", "--message", "other"]);
             }
             let said = f.maw(command);
-            assert_eq!(f.pins(&stray).len(), 1, "{what}: {said}");
+            // Moving a workspace also keeps the commits it had (bn-ohrj3).
+            let pins = if moves { 2 } else { 1 };
+            assert_eq!(f.pins(&stray).len(), pins, "{what}: {said}");
             if f.repo.workspace_path("w").exists() {
                 continue;
             }

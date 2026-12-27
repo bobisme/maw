@@ -209,6 +209,55 @@ pub(super) fn sync_worktree_to_epoch_quiet(
     sync_worktree_to_epoch_inner(root, ws_name, epoch_oid, None, false)
 }
 
+/// Refuse to overwrite the files of a workspace if some differ from HEAD though
+/// its status says clean, and they could not be put on a recovery ref first.
+pub(super) fn refuse_hidden_changes(
+    root: &Path,
+    ws_name: &str,
+    ws_path: &Path,
+    op: MaterializeOp,
+    command: &str,
+) -> Result<()> {
+    match preserve_divergence_before_overwrite(root, ws_name, ws_path, op) {
+        // Clean (the overwhelmingly common case), or pinned + reported. Either
+        // way the checkout may proceed — for `Pinned` the checkout IS the repair.
+        PreOverwriteGuard::Proceed | PreOverwriteGuard::Pinned(_) => {}
+        // Prime Invariant, fail-safe: divergence found but NOT preservable.
+        // Refuse rather than overwrite unsnapshotted bytes. The worktree, HEAD
+        // and the epoch ref are all left exactly as they were.
+        PreOverwriteGuard::Blocked { paths, error } => {
+            bail!(
+                "Refusing to sync workspace '{ws_name}': its working tree silently disagrees \
+                 with HEAD on {} tracked path(s), and maw could NOT snapshot those bytes before \
+                 the sync checkout would overwrite them.\n\
+                 {}\n  \
+                 Snapshot failed: {error}\n  \
+                 `git status` reports this workspace clean because the index stat cache masks \
+                 the difference (the bn-p3m9 corruption class).\n  \
+                 maw never overwrites bytes it has not first made recoverable, so the sync was \
+                 aborted with the worktree untouched.\n  \
+                 Fix: copy the listed files aside, then re-run: {command}",
+                paths.len(),
+                format_divergent_pairs(&paths),
+            );
+        }
+        // The hash-based detector is the only check that can see through a
+        // forged index stat cache. If it cannot run, do not let the checkout
+        // convert "unknown" into permanent data loss.
+        PreOverwriteGuard::Unverified { error } => {
+            bail!(
+                "Refusing to sync workspace '{ws_name}': maw could not prove that its working \
+                 tree matches HEAD before the sync checkout would overwrite it.\n  \
+                 Authoritative tree comparison failed: {error}\n  \
+                 A status check is not a safe fallback because the index stat cache can hide \
+                 changed bytes. The worktree and HEAD remain untouched.\n  \
+                 Fix: repair the reported git/filter error, then re-run: {command}"
+            );
+        }
+    }
+    Ok(())
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "bn-29z8: adds CAS guard + ancestor-refusal pre-flight; sequential steps that should not be split"
@@ -410,48 +459,13 @@ fn sync_worktree_to_epoch_inner(
     // Placed after the CAS and ancestor guards on purpose: those paths return
     // WITHOUT touching the worktree, so there is nothing to preserve and no
     // reason to pay the detector's cost.
-    match preserve_divergence_before_overwrite(
+    refuse_hidden_changes(
         root,
         ws_name,
         &ws_path,
         MaterializeOp::SyncFastForward,
-    ) {
-        // Clean (the overwhelmingly common case), or pinned + reported. Either
-        // way the checkout may proceed — for `Pinned` the checkout IS the repair.
-        PreOverwriteGuard::Proceed | PreOverwriteGuard::Pinned(_) => {}
-        // Prime Invariant, fail-safe: divergence found but NOT preservable.
-        // Refuse rather than overwrite unsnapshotted bytes. The worktree, HEAD
-        // and the epoch ref are all left exactly as they were.
-        PreOverwriteGuard::Blocked { paths, error } => {
-            bail!(
-                "Refusing to sync workspace '{ws_name}': its working tree silently disagrees \
-                 with HEAD on {} tracked path(s), and maw could NOT snapshot those bytes before \
-                 the sync checkout would overwrite them.\n\
-                 {}\n  \
-                 Snapshot failed: {error}\n  \
-                 `git status` reports this workspace clean because the index stat cache masks \
-                 the difference (the bn-p3m9 corruption class).\n  \
-                 maw never overwrites bytes it has not first made recoverable, so the sync was \
-                 aborted with the worktree untouched.\n  \
-                 Fix: copy the listed files aside, then re-run: maw ws sync {ws_name}",
-                paths.len(),
-                format_divergent_pairs(&paths),
-            );
-        }
-        // The hash-based detector is the only check that can see through a
-        // forged index stat cache. If it cannot run, do not let the checkout
-        // convert "unknown" into permanent data loss.
-        PreOverwriteGuard::Unverified { error } => {
-            bail!(
-                "Refusing to sync workspace '{ws_name}': maw could not prove that its working \
-                 tree matches HEAD before the sync checkout would overwrite it.\n  \
-                 Authoritative tree comparison failed: {error}\n  \
-                 A status check is not a safe fallback because the index stat cache can hide \
-                 changed bytes. The worktree and HEAD remain untouched.\n  \
-                 Fix: repair the reported git/filter error, then re-run: maw ws sync {ws_name}"
-            );
-        }
-    }
+        &format!("maw ws sync {ws_name}"),
+    )?;
 
     let ws_repo_for_checkout = maw_git::GixRepo::open(&ws_path).map_err(|e| {
         anyhow::anyhow!("Failed to open repo for checkout in workspace '{ws_name}': {e}")

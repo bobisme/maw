@@ -1074,6 +1074,9 @@ pub enum WorkspaceCommands {
     ///
     /// Pass --no-rebase to refuse the sync if the workspace has commits
     /// ahead — the workspace is left untouched (no destructive reset).
+    ///
+    /// Pass --undo to take the workspace back to before its last sync, if
+    /// that replayed commits. Commits made since stay on a recovery ref.
     Sync {
         /// Name of the workspace to sync (defaults to current workspace)
         name: Option<String>,
@@ -1092,6 +1095,12 @@ pub enum WorkspaceCommands {
         /// backward compatibility; will be removed in a future version.
         #[arg(long, conflicts_with = "no_rebase", hide = true)]
         rebase: bool,
+
+        /// Take the workspace back to before its last sync. Refuses if it has
+        /// uncommitted changes. After that, `maw exec` does not sync it by
+        /// itself until you run `maw ws sync` again.
+        #[arg(long, conflicts_with_all = ["all", "no_rebase", "rebase"])]
+        undo: bool,
 
         /// Output format: text, json, or pretty. JSON includes conflict
         /// counts and paths so agents can mechanically detect
@@ -2021,6 +2030,7 @@ pub fn run(cmd: WorkspaceCommands) -> Result<()> {
             all,
             no_rebase,
             rebase,
+            undo,
             format,
             json,
         } => {
@@ -2030,7 +2040,11 @@ pub fn run(cmd: WorkspaceCommands) -> Result<()> {
                 );
             }
             let fmt = OutputFormat::with_json_flag(format, json).unwrap_or(OutputFormat::Text);
-            sync::sync(name.as_deref(), all, no_rebase, fmt)
+            if undo {
+                sync::undo_sync(name.as_deref(), fmt)
+            } else {
+                sync::sync(name.as_deref(), all, no_rebase, fmt)
+            }
         }
         WorkspaceCommands::History {
             name,

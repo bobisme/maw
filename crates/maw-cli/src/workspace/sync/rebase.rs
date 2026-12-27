@@ -235,7 +235,7 @@ pub fn rebase_workspace(
     trigger: &str,
 ) -> Result<RebaseOutcome> {
     let _lock = lock_workspace(root, ws_name)?;
-    refuse_uncommitted(ws_name, ws_path)?;
+    refuse_uncommitted(ws_name, ws_path, "rebase")?;
     if print {
         println!(
             "Rebasing workspace '{ws_name}' ({ahead_count} commit(s)) onto epoch {}...",
@@ -272,14 +272,14 @@ pub fn lock_workspace(root: &Path, ws_name: &str) -> Result<WorkspaceRebaseLock>
     }
 }
 
-/// Refuse to rebase over uncommitted changes.
-fn refuse_uncommitted(ws_name: &str, ws_path: &Path) -> Result<()> {
+/// Refuse to overwrite uncommitted changes `by` something.
+pub fn refuse_uncommitted(ws_name: &str, ws_path: &Path, by: &str) -> Result<()> {
     let dirty_entries = dirty_status_entries(ws_path).map_err(|e| {
         anyhow::anyhow!("Failed to check dirty state for workspace '{ws_name}': {e}")
     })?;
     if !dirty_entries.is_empty() {
         bail!(
-            "Workspace '{ws_name}' has uncommitted changes that would be lost by rebase. \
+            "Workspace '{ws_name}' has uncommitted changes that would be lost by {by}. \
              Commit or stash first.\n\
              {}\n  \
              Check: git -C {} status",
@@ -626,7 +626,8 @@ pub fn replay(
 /// rebase lock ([`lock_workspace`]).
 ///
 /// Refuses, with the workspace as it was, if there are uncommitted changes or
-/// HEAD is not where the replay started. The files come first (bn-1gy5s): if
+/// HEAD is not where the replay started. The old commits are kept first
+/// ([`super::undo`]). Then the files come (bn-1gy5s): if
 /// maw is killed in between, main's changes are uncommitted changes of a
 /// workspace that is still behind, and no merge takes it. With HEAD first,
 /// they looked as if the workspace had undone them, and the next merge of it
@@ -652,7 +653,7 @@ pub fn move_to_replay(
         return Err(anyhow::anyhow!("failpoint FP_REBASE_BEFORE_SETHEAD: {e}"));
     }
     super::refuse_cross_target(root, ws_name, replay.old_epoch(), replay.new_epoch())?;
-    refuse_uncommitted(ws_name, ws_path)?;
+    refuse_uncommitted(ws_name, ws_path, "rebase")?;
 
     // Opened at the workspace path: for a linked worktree, HEAD is the
     // workspace's own (not the common-dir HEAD).
@@ -674,6 +675,9 @@ pub fn move_to_replay(
         );
     }
 
+    if replay.replayed > 0 {
+        super::undo::prepare(root, &repo, ws_name, replay)?;
+    }
     let outcome = match &replay.state {
         None => fast_forward(root, ws_name, ws_path, replay, print)?,
         Some(state) => {
@@ -708,6 +712,13 @@ pub fn move_to_replay(
         );
     }
     super::preview::record_synced(root, ws_name, replay);
+    if print && replay.replayed > 0 {
+        println!();
+        println!(
+            "To go back to before this sync: {}",
+            super::undo::command(ws_name)
+        );
+    }
     Ok(outcome)
 }
 
@@ -2328,7 +2339,7 @@ fn collect_blob_paths(
     clippy::too_many_arguments,
     reason = "oplog Rebase records require all these fields; a struct would be more ceremony than the single call-site justifies"
 )]
-fn record_rebase_op(
+pub fn record_rebase_op(
     root: &Path,
     ws_name: &str,
     ws_id: &WorkspaceId,

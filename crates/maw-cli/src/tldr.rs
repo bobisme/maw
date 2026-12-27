@@ -64,7 +64,10 @@ const BLOCKS: &[Block] = &[
             "Merges of other workspaces never change yours. If it conflicts with main, every\n\
              `maw exec <name>` prints a CONFLICT: line until you resolve it.",
         ),
-        cmds: &["maw ws sync <name>"],
+        cmds: &[
+            "maw ws sync <name>",
+            "maw ws sync <name> --undo\t# back to before that sync",
+        ],
     },
     Block {
         title: "Merge work into default (--message is required when stdin is not a terminal)",
