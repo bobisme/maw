@@ -2,6 +2,23 @@
 
 All notable changes to maw.
 
+## v1.0.0-pre.25 (2026-12-27)
+
+Twenty-fifth dogfood pre-release. An open conflict no longer holds a workspace back: it can be synced as often as you like, and there is always one conflict, with main as it is now. And git itself tells you about a conflict after a commit.
+
+**Behaviour changes**
+- **`maw ws sync` works with an open conflict (bn-1c0yx).** It always replays the commits you made, never the ones with conflict markers that an earlier sync made from them. So conflicts do not nest, however often main changes, and a conflict is gone when main takes its change back; maw says so. `maw ws merge` takes a workspace whose conflict is gone in that way. The original commits are kept at `refs/manifold/conflicts/`. `maw gc --recovery-snapshots` removes them once `git gc` has deleted the commits that the sync made.
+- **After a `git commit` in a workspace that conflicts with main, git prints the same line as `maw exec` (bn-25kuv).** This is for commits that do not go through `maw exec`. It needs git 2.54 or newer. `maw init`, `maw ws create` and `maw doctor --repair` register it in the repository's git config as the hook `maw-conflicts` and say so once; your own hooks run as before. It cannot stop a commit, and it starts no program but the maw that registered it. To switch it off: `git config hook.maw-conflicts.enabled false`.
+
+**Fixed**
+- **`maw ws resolve` takes no side from a sync that did not finish (bn-1c0yx).** If maw is killed in the middle of a sync, or of its undo, it now refuses and prints the two commands that finish the sync.
+
+**Known limits**
+- A sync still refuses, with nothing changed, if you committed on top of an open conflict without resolving it (follow-up: bn-2n1lm), or resolved only some of the conflicts in a file (bn-5vqqd).
+- Conflicts that a sync of pre.24 or earlier left have to be resolved before the next sync, as before.
+- If a workspace deletes a file and adds it again in a later commit, and main deletes it too, a sync reports a conflict that is not needed (bn-2clti).
+- The other limits of pre.24 are still there.
+
 ## v1.0.0-pre.24 (2026-12-26)
 
 Twenty-fourth dogfood pre-release. It fixes two bugs in which a merge or a sync puts something wrong into your files without a word; both are in pre.23 and earlier. New: a sync can be undone. **Upgrading is strongly recommended.**
