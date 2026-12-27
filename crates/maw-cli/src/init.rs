@@ -1365,6 +1365,7 @@ pub fn run_with(opts: &InitRunOptions) -> anyhow::Result<()> {
         let result = greenfield_init(&root, &init_opts).map_err(|e| anyhow::anyhow!("{e}"))?;
         println!("{result}");
     }
+    crate::git_hook::register_and_say(&root);
 
     Ok(())
 }

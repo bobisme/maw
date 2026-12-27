@@ -1195,6 +1195,21 @@ fn print_changed_files(ws_path: &Path, before: &str, after: &str) {
     }
 }
 
+/// The conflict line for the workspace whose top directory is `ws_path`, after a
+/// commit there. `None` in the middle of a rebase and the like, which makes one
+/// commit after the other.
+///
+/// # Errors
+///
+/// Returns an error if the replay onto main fails.
+pub fn conflict_after_commit(root: &Path, ws_path: &Path) -> Result<Option<String>> {
+    let name = workspace_name_from_cwd(root, ws_path);
+    if git_operation_in_progress(ws_path) {
+        return Ok(None);
+    }
+    preview::conflict_line(root, &name, ws_path)
+}
+
 /// Whether git is in the middle of an operation that goes over several
 /// commands. It has HEAD where it needs it, often with a clean worktree.
 pub(crate) fn git_operation_in_progress(ws_path: &Path) -> bool {

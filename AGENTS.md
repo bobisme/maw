@@ -145,6 +145,8 @@ If your commits conflict with main, the merge that caused it says so, and every 
 CONFLICT: 1 file(s) conflict with main since 2 merges ago: src/lib.rs. See: maw ws conflicts <name>. Resolve: maw ws sync <name>
 ```
 
+Git prints the same line after a commit in the workspace, also without `maw exec` (git 2.54 or later; off: `git config hook.maw-conflicts.enabled false`).
+
 ```bash
 # See what conflicts, without changing anything
 maw ws conflicts <name>

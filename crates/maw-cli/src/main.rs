@@ -13,6 +13,7 @@ use maw_cli::exec;
 use maw_cli::format;
 use maw_cli::fsck;
 use maw_cli::git_env;
+use maw_cli::git_hook;
 use maw_cli::init;
 use maw_cli::merge_cmd;
 use maw_cli::migrate;
@@ -80,6 +81,12 @@ use maw_cli::workspace;
 struct Cli {
     #[command(subcommand)]
     command: Commands,
+}
+
+#[derive(Subcommand, Clone, Copy)]
+enum HookEvent {
+    /// After a commit
+    PostCommit,
 }
 
 #[derive(Subcommand)]
@@ -447,6 +454,16 @@ enum Commands {
         force: bool,
     },
 
+    /// What git runs by itself (`hook.maw-conflicts` in git's config)
+    ///
+    /// `post-commit`: say that the workspace conflicts with main, if it does.
+    /// To switch it off: git config hook.maw-conflicts.enabled false
+    #[command(hide = true)]
+    Hook {
+        #[command(subcommand)]
+        event: HookEvent,
+    },
+
     /// Generate shell completions
     ///
     /// Prints shell completion scripts to stdout. Source the output
@@ -658,6 +675,7 @@ fn run_gc(
     Ok(())
 }
 
+#[expect(clippy::too_many_lines, reason = "one line per command")]
 fn main() {
     // Before anything that could look at a repository.
     git_env::restart_without_git_variables();
@@ -669,7 +687,10 @@ fn main() {
     // contract preserved.
     maw_core::failpoints::init_from_env();
     let cli = parse_cli_with_vocab_hints();
-    emit_migration_notice_if_needed();
+    // A hook starts no program (bn-25kuv), and this asks git.
+    if !matches!(cli.command, Commands::Hook { .. }) {
+        emit_migration_notice_if_needed();
+    }
 
     let result = match cli.command {
         Commands::Cd { name } => workspace::resolve_workspace_path_for_cd(&name).map(|path| {
@@ -739,6 +760,9 @@ fn main() {
                 force,
             },
         ),
+        Commands::Hook {
+            event: HookEvent::PostCommit,
+        } => git_hook::post_commit(),
         Commands::Completions { shell } => {
             clap_complete::generate(shell, &mut Cli::command(), "maw", &mut std::io::stdout());
             Ok(())

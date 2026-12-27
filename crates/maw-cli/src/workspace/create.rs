@@ -223,6 +223,8 @@ fn create_with_output(
             .with_context(|| format!("Failed to write template artifact for workspace '{name}'"))?;
     }
 
+    crate::git_hook::register_and_say(&root);
+
     // FP_CREATE_AFTER_MATERIALIZE (bn-3gba): fires AFTER the worktree checkout
     // and BEFORE the post-materialization verify below. Armed with
     // `MAW_FP=FP_CREATE_AFTER_MATERIALIZE=corrupt:<abs-path>` it overwrites one

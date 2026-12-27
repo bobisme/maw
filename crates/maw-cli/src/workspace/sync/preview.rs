@@ -275,7 +275,11 @@ pub fn standing_for_display(root: &Path, ws_name: &str, ws_path: &Path) -> Stand
 
 /// That the workspace conflicts with main, or no longer does and still has the
 /// markers, in one line. `None` if there is nothing to say.
-fn conflict_line(root: &Path, ws_name: &str, ws_path: &Path) -> Result<Option<String>> {
+///
+/// # Errors
+///
+/// See [`standing`].
+pub fn conflict_line(root: &Path, ws_name: &str, ws_path: &Path) -> Result<Option<String>> {
     let Standing { conflict, gone, .. } = current_standing(root, ws_name, ws_path)?;
     if !gone.is_empty() {
         let paths: Vec<String> = gone.iter().map(|p| p.display().to_string()).collect();
@@ -294,16 +298,17 @@ fn conflict_line(root: &Path, ws_name: &str, ws_path: &Path) -> Result<Option<St
 }
 
 /// Before every `maw exec <ws>`: print the [`conflict_line`] on stderr, until
-/// somebody resolves it.
-pub fn warn_of_conflict(root: &Path, ws_name: &str, ws_path: &Path) {
-    match conflict_line(root, ws_name, ws_path) {
-        Ok(Some(line)) => eprintln!("{line}"),
-        Ok(None) => {}
-        Err(e) => eprintln!(
-            "WARNING: could not check whether workspace '{ws_name}' conflicts with main: {e:#}\n  \
-             To take main's changes: maw ws sync {ws_name}"
-        ),
-    }
+/// somebody resolves it. Returns it.
+pub fn warn_of_conflict(root: &Path, ws_name: &str, ws_path: &Path) -> Option<String> {
+    conflict_line(root, ws_name, ws_path)
+        .inspect(|line| line.iter().for_each(|line| eprintln!("{line}")))
+        .unwrap_or_else(|e| {
+            eprintln!(
+                "WARNING: could not check whether workspace '{ws_name}' conflicts with main: {e:#}\n  \
+                 To take main's changes: maw ws sync {ws_name}"
+            );
+            None
+        })
 }
 
 // ---------------------------------------------------------------------------

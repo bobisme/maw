@@ -2264,24 +2264,7 @@ pub fn repo_root() -> Result<PathBuf> {
     if let Ok(output) = output
         && output.status.success()
     {
-        let common_dir = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
-        let mut root = common_dir
-            .parent()
-            .context("Cannot determine repo root from git common dir")?
-            .to_path_buf();
-
-        // Support nested common-dir layouts like <root>/.manifold/git.
-        if root.file_name().is_some_and(|name| name == ".manifold") {
-            root = root
-                .parent()
-                .context("Cannot determine repo root from nested common dir")?
-                .to_path_buf();
-        }
-
-        // repo.git layout: common-dir is <root>/repo.git, so parent is <root>.
-        // Standard layout: common-dir is <root>/.git, so parent is <root>.
-        // Both cases give us the correct root directly.
-        return Ok(root);
+        return root_of(Path::new(String::from_utf8_lossy(&output.stdout).trim()));
     }
 
     // Fallback: ancestor walk for Manifold markers. Used when git is not
@@ -2306,6 +2289,29 @@ pub fn repo_root() -> Result<PathBuf> {
          If this directory SHOULD be a Manifold repo, run `maw init`.",
         cwd.display()
     )
+}
+
+/// The repo root that belongs to git's common directory.
+///
+/// # Errors
+///
+/// Returns an error if that has no parent directory.
+pub fn root_of(common_dir: &Path) -> Result<PathBuf> {
+    let mut root = common_dir
+        .parent()
+        .context("Cannot determine repo root from git common dir")?;
+
+    // Support nested common-dir layouts like <root>/.manifold/git.
+    if root.file_name().is_some_and(|name| name == ".manifold") {
+        root = root
+            .parent()
+            .context("Cannot determine repo root from nested common dir")?;
+    }
+
+    // repo.git layout: common-dir is <root>/repo.git, so parent is <root>.
+    // Standard layout: common-dir is <root>/.git, so parent is <root>.
+    // Both cases give us the correct root directly.
+    Ok(root.to_path_buf())
 }
 
 /// Return the best directory for running git commands.

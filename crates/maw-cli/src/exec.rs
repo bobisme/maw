@@ -89,12 +89,15 @@ pub fn run(args: &ExecArgs) -> Result<()> {
     }
 
     // bn-1gy5s: said before every command until it is resolved.
-    if let Ok(root) = workspace::repo_root() {
-        workspace::sync::preview::warn_of_conflict(&root, &args.workspace, &path);
-    }
+    let said = workspace::repo_root()
+        .ok()
+        .and_then(|root| workspace::sync::preview::warn_of_conflict(&root, &args.workspace, &path));
 
     let mut cmd = Command::new(&args.cmd[0]);
     cmd.args(&args.cmd[1..]).current_dir(&path);
+    if let Some(said) = said {
+        cmd.env(crate::git_hook::SAID, said);
+    }
 
     // Propagate trace context to child process so it joins the same trace
     if let Some(traceparent) = crate::telemetry::current_traceparent() {

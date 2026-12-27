@@ -1,0 +1,7 @@
+# For what cargo runs, such as the tests: `maw init` and `maw ws create` register
+# a git hook (bn-25kuv), and git would start maw once more after every commit that
+# a test makes. tests/git_hook_bn_25kuv.rs takes this out again.
+[env]
+GIT_CONFIG_COUNT = "1"
+GIT_CONFIG_KEY_0 = "hook.maw-conflicts.enabled"
+GIT_CONFIG_VALUE_0 = "false"

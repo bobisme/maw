@@ -44,7 +44,8 @@ fn parse_git_version(version_output: &str) -> Option<(u32, u32, u32)> {
 /// Diagnostic carveout: the whole point of this check is to inspect the
 /// user's installed git CLI binary. gix's compiled-in version is irrelevant
 /// for the warn-if-old check.
-fn get_git_version() -> Option<(u32, u32, u32)> {
+#[must_use]
+pub fn get_git_version() -> Option<(u32, u32, u32)> {
     let output = Command::new("git").arg("--version").output().ok()?;
     if !output.status.success() {
         return None;
@@ -186,6 +187,9 @@ pub fn run_with_repair(format: Option<OutputFormat>, repair: bool) -> Result<()>
     checks.push(check_epoch_drift(root.as_deref()));
     checks.push(check_epoch_lock(root.as_deref()));
     checks.push(check_git_head());
+    if let Some(root) = root.as_deref() {
+        checks.push(check_git_hook(root, repair));
+    }
 
     let all_ok = checks.iter().all(|c| c.status == "ok");
 
@@ -377,6 +381,56 @@ fn check_git_version() -> DoctorCheck {
             message: "git version: could not determine version".to_string(),
             fix: Some("Ensure git is installed: https://git-scm.com/downloads".to_string()),
         },
+    }
+}
+
+/// The hook that warns after a commit (bn-25kuv). With `repair`, register it.
+fn check_git_hook(root: &Path, repair: bool) -> DoctorCheck {
+    use crate::git_hook::{NEEDS_GIT, SWITCH_OFF, State, register, state};
+    let check = |status: &str, message: &str, fix: Option<String>| DoctorCheck {
+        name: "git hook".to_string(),
+        status: status.to_string(),
+        message: format!("git hook: {message}"),
+        fix,
+    };
+    let now = if repair {
+        register(root)
+            .map_err(|e| e.context("not registered"))
+            .and_then(|_| state(root))
+    } else {
+        state(root)
+    };
+    let (major, minor, _) = NEEDS_GIT;
+    match now {
+        Ok(State::Off) => check("ok", "the warning after a commit is switched off", None),
+        Ok(_) if get_git_version().is_some_and(|version| version < NEEDS_GIT) => check(
+            "ok",
+            &format!(
+                "no warning after a commit that conflicts with main: that needs git \
+                 {major}.{minor}. `maw exec` warns with any git"
+            ),
+            None,
+        ),
+        Ok(State::Registered) => check(
+            "ok",
+            &format!("git warns after a commit that conflicts with main (off: {SWITCH_OFF})"),
+            None,
+        ),
+        Ok(State::Missing) => check(
+            "warn",
+            "git does not warn after a commit that conflicts with main",
+            Some("Fix: maw doctor --repair  (the next `maw ws create` does it too)".to_string()),
+        ),
+        Ok(State::Other) => check(
+            "warn",
+            "hook.maw-conflicts.command in git's config is not the one of this maw",
+            Some(
+                "Check: git config --show-origin --get-all hook.maw-conflicts.command\n  \
+                 Fix: maw doctor --repair  (sets the one of this maw)"
+                    .to_string(),
+            ),
+        ),
+        Err(e) => check("warn", &format!("{e:#}"), None),
     }
 }
 
