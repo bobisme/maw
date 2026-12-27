@@ -216,16 +216,17 @@ fn nobody_misses_a_conflict() {
     );
 }
 
-/// Between a sync and the resolution, merges do not touch the markers.
+/// Between a sync and the resolution, merges do not touch the markers. Only the
+/// next sync replaces them (bn-1c0yx).
 #[test]
-fn open_markers_are_not_replayed() {
+fn merges_leave_open_markers_alone() {
     let f = Fixture::new();
     f.commit("side", "a.txt", &lines(&[(5, "side")]));
     f.main_changes("one", "a.txt", &lines(&[(5, "one")]));
     let _ = f.repo.maw_raw(&["ws", "sync", "side"]);
     let before = f.seen();
     f.main_changes("two", "a.txt", &lines(&[(5, "two")]));
-    let _ = f.repo.maw_raw(&["ws", "sync", "side"]);
+    f.said(&["exec", "side", "--", "git", "status"]);
     assert_eq!(f.seen(), before);
 }
 

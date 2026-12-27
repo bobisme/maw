@@ -602,6 +602,12 @@ pub fn run(
         }
     }
 
+    if !accept_current
+        && let Some(message) = super::conflict_state::unfinished_sync(&root, workspace, &ws_path)
+    {
+        bail!("{message}");
+    }
+
     // bn-k02to: conflicts of `ws advance` without markers. There is no side
     // to pick from the file, only what is on disk to accept.
     let accepted_rest;

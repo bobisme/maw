@@ -15,6 +15,8 @@
 //!    commit's whole difference to that common commit is applied (bn-1f3ga).
 //!    A first-parent delta of a merge also holds what the merge brought in
 //!    from the epoch, and replaying that puts old content over newer.
+//!    A commit that an earlier sync with conflicts made is not replayed. The
+//!    one it was made from is, in its place (see [`super::links`]).
 //! 4. After each fold, [`materialize`] the tree to obtain a final
 //!    `(mode, oid_or_content)` per path. Rendered marker blobs are
 //!    written via `GitRepo::write_blob`; the resulting tree is built by
@@ -51,7 +53,8 @@ use serde::{Deserialize, Serialize};
 use maw_core::merge::apply::apply_unilateral_patchset;
 use maw_core::merge::diff_extract::diff_patchset;
 use maw_core::merge::materialize::{
-    looks_text, materialize, write_legacy_sidecar, write_structured_sidecar,
+    is_tool_placeholder_blob, looks_text, materialize, write_legacy_sidecar,
+    write_structured_sidecar,
 };
 use maw_core::merge::types::{ConflictTree, EntryMode, MaterializedEntry};
 use maw_core::model::conflict::{Conflict, ConflictSide};
@@ -67,7 +70,9 @@ use maw_git::{self as git, GitRepo, TreeEdit};
 use super::checks::{
     dirty_status_entries, format_dirty_paths, sync_worktree_to_epoch, sync_worktree_to_epoch_quiet,
 };
+use super::links::{Link, Links, Unresolved, file_at};
 use super::lock::WorkspaceRebaseLock;
+use crate::workspace::conflict_state::recorded_conflict_paths;
 
 // ---------------------------------------------------------------------------
 // Legacy sidecar types (kept public for `maw ws resolve` / callers in
@@ -170,6 +175,9 @@ pub struct RebaseOutcome {
     pub replayed: usize,
     /// Number of unresolved conflict entries in the resulting state.
     pub conflicts: usize,
+    /// Files that had an open conflict before, and have none now: main stopped
+    /// disagreeing.
+    pub gone: Vec<PathBuf>,
 }
 
 /// What replaying a workspace's commits onto a newer epoch gives (bn-1gy5s).
@@ -194,6 +202,8 @@ pub struct Replay {
     /// Steps where the post-rebase sanity check (bn-2upt) flagged a path.
     sanity_flagged_steps: usize,
     sanity_flagged_paths: Vec<PathBuf>,
+    /// What the replayed commits were made from (bn-1c0yx).
+    links: Links,
 }
 
 impl Replay {
@@ -351,6 +361,10 @@ pub fn replay(
         .into_iter()
         .filter(|c| !in_new_epoch.contains(c))
         .collect();
+    let links = Links::read(&repo)?;
+    if let Some(unresolved) = links.unresolved(&repo, ws_name, &commits, old_git)? {
+        return Err(unresolved.into());
+    }
 
     if commits.is_empty() {
         return Ok(Replay {
@@ -364,6 +378,7 @@ pub fn replay(
             conflicted_steps: 0,
             sanity_flagged_steps: 0,
             sanity_flagged_paths: Vec::new(),
+            links: Links::default(),
         });
     }
 
@@ -401,8 +416,16 @@ pub fn replay(
     let mut parent_git = new_git;
     let mut replayed = 0usize;
     let mut conflicted_steps = 0usize;
+    let mut made_links = Links::default();
+    // The commit replayed before, and whether it was the source of another.
+    let mut previous: Option<(git::GitOid, bool)> = None;
 
     for (i, commit_git) in commits.iter().copied().enumerate() {
+        // bn-1c0yx: a commit that maw made in a sync with conflicts is replayed
+        // from the one it was made from. It can have conflict markers.
+        let source = links.source(commit_git)?;
+        let is_source = source.is_some();
+        let commit_git = source.unwrap_or(commit_git);
         let commit_hex = commit_git.to_string();
         let short_sha = &commit_hex[..std::cmp::min(12, commit_hex.len())];
         let commit_core = GitOid::new(&commit_hex)
@@ -432,7 +455,14 @@ pub fn replay(
             .merge_base(commit_git, new_git)
             .map_err(|e| anyhow::anyhow!("Failed to find the base of {short_sha}: {e}"))?
             .unwrap_or(old_git);
-        let start_over = parent_oids.len() > 1 || commit_base != base_git;
+        // Also at the first original commit and after the last one (bn-1c0yx):
+        // the commits next to them in the workspace are not next to them in
+        // the history they are from.
+        let follows = previous.is_none_or(|(commit, was_source)| {
+            was_source == is_source && (!is_source || commit == parent_oids[0])
+        });
+        let start_over = parent_oids.len() > 1 || commit_base != base_git || !follows;
+        previous = Some((commit_git, is_source));
         let diff_from = if start_over {
             if commit_base != base_git {
                 epoch_delta = build_epoch_delta_map(repo_dyn, commit_base, new_git)?;
@@ -563,6 +593,10 @@ pub fn replay(
         parent_git = repo_dyn
             .create_commit(tree_oid, &parents_for_commit, &commit_msg, None)
             .map_err(|e| anyhow::anyhow!("create_commit failed for {short_sha}: {e}"))?;
+        made_links.insert(
+            parent_git,
+            Link::new(commit_git, state.conflicts.keys().cloned()),
+        );
         replayed += 1;
 
         let summary = commit_msg.lines().next().unwrap_or("(no message)");
@@ -604,6 +638,10 @@ pub fn replay(
         }
     }
 
+    if links.source(head_git)?.is_none() {
+        refuse_nested(&repo, ws_name, head_git, new_git, &state)?;
+    }
+
     let landed = repo_dyn
         .read_commit(parent_git)
         .is_ok_and(|tip| tip.tree_oid == new_epoch_tree);
@@ -618,7 +656,38 @@ pub fn replay(
         conflicted_steps,
         sanity_flagged_steps,
         sanity_flagged_paths: sanity_flagged_paths_total,
+        links: made_links,
     })
+}
+
+/// Never put a conflict into a conflict: refuse if the workspace's side of one
+/// is itself a conflict that maw wrote. It has no link if an older maw wrote it,
+/// or if somebody amended the commit.
+fn refuse_nested(
+    repo: &git::GixRepo,
+    ws_name: &str,
+    head: git::GitOid,
+    main: git::GitOid,
+    state: &ConflictTree,
+) -> Result<()> {
+    let is_conflict = |commit, path: &std::path::Path| -> Result<bool> {
+        Ok(file_at(repo, commit, path)?.is_some_and(|file| is_tool_placeholder_blob(&file)))
+    };
+    let mut paths = Vec::new();
+    for path in state.conflicts.keys() {
+        if is_conflict(head, path)? && !is_conflict(main, path)? {
+            paths.push(path.clone());
+        }
+    }
+    if paths.is_empty() {
+        return Ok(());
+    }
+    Err(Unresolved {
+        ws_name: ws_name.to_owned(),
+        commit: head,
+        paths,
+    }
+    .into())
 }
 
 /// Move a workspace to a [`Replay`] of its commits: record the conflicts, then
@@ -675,10 +744,19 @@ pub fn move_to_replay(
         );
     }
 
+    let open_before = recorded_conflict_paths(root, ws_name, ws_path);
     if replay.replayed > 0 {
         super::undo::prepare(root, &repo, ws_name, replay)?;
     }
-    let outcome = match &replay.state {
+    // Before HEAD: links too many do nothing.
+    replay.links.keep(&repo, replay.tip).map_err(|e| {
+        anyhow::anyhow!(
+            "Workspace '{ws_name}' was not synced: could not record what its commits are made from ({e:#}).\n  \
+             Nothing changed. Check: maw doctor\n  \
+             Then retry: maw ws sync {ws_name}"
+        )
+    })?;
+    let mut outcome = match &replay.state {
         None => fast_forward(root, ws_name, ws_path, replay, print)?,
         Some(state) => {
             // The legacy sidecar is what `maw ws resolve` still consumes; the
@@ -712,6 +790,16 @@ pub fn move_to_replay(
         );
     }
     super::preview::record_synced(root, ws_name, replay);
+    let open_now = recorded_conflict_paths(root, ws_name, ws_path);
+    outcome.gone = open_before;
+    outcome.gone.retain(|path| !open_now.contains(path));
+    if print && !outcome.gone.is_empty() {
+        println!();
+        println!("No longer in conflict with main:");
+        for path in &outcome.gone {
+            println!("  - {}", path.display());
+        }
+    }
     if print && replay.replayed > 0 {
         println!();
         println!(
@@ -787,8 +875,8 @@ fn fast_forward(
             }
         };
     Ok(RebaseOutcome {
-        replayed: 0,
         conflicts,
+        ..RebaseOutcome::default()
     })
 }
 
@@ -919,7 +1007,13 @@ fn report_replay(
                  {conflicted_steps} with conflicts.",
             );
         }
-        warn_line!("Workspace '{ws_name}' has {conflict_count} unresolved conflict(s).");
+        warn_line!("Workspace '{ws_name}' has {conflict_count} unresolved conflict(s):");
+        for path in state.conflicts.keys() {
+            say!("  - {}", path.display());
+            if print {
+                eprintln!("  - {}", path.display());
+            }
+        }
         if print {
             print_conflict_guidance(ws_name);
         }
@@ -1002,6 +1096,7 @@ fn report_replay(
     RebaseOutcome {
         replayed: *replayed,
         conflicts: effective_conflicts,
+        gone: Vec::new(),
     }
 }
 

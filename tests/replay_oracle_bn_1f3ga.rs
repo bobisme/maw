@@ -219,6 +219,356 @@ fn random_replays_keep_both_sides_changes() {
     assert!(merges > 0, "no workspace ever merged main");
 }
 
+/// The files of a workspace's HEAD. Markers have the name of the workspace.
+fn files_of(dir: &Path, name: &str) -> Vec<String> {
+    let list = git_ok(dir, &["ls-tree", "-r", "HEAD"]);
+    list.lines()
+        .map(|line| {
+            let (meta, path) = line.split_once('\t').expect("ls-tree");
+            let (mode, blob) = (&meta[..6], &meta[12..]);
+            let content = git_ok(dir, &["cat-file", "-p", blob]);
+            format!("{mode} {path}\n{}", content.replace(name, "side"))
+        })
+        .collect()
+}
+
+/// bn-1c0yx: `side` is synced each time main moves, with its conflicts open.
+/// Returns how many syncs left a conflict and how many ended one, and what is
+/// wrong.
+#[expect(clippy::too_many_lines, reason = "one history, step by step")]
+fn run_open_seed(seed: u64) -> (u64, u64, Vec<String>) {
+    let mut rng = Rng(seed);
+    let repo = TestRepo::new();
+    let body: String = (0..LINES).fold(String::new(), |mut s, i| {
+        let _ = writeln!(s, "line {i}");
+        s
+    });
+    let seeded: Vec<(&str, String)> = FILES[..4]
+        .iter()
+        .enumerate()
+        .map(|(i, f)| (*f, format!("file {i}\n{body}")))
+        .collect();
+    let seeded: Vec<(&str, &str)> = seeded.iter().map(|(f, c)| (*f, c.as_str())).collect();
+    repo.seed_files(&seeded);
+    for ws in ["side", "twin", "mover"] {
+        repo.maw_ok(&["ws", "create", "--persistent", ws]);
+    }
+    let [side, twin, mover] = ["side", "twin", "mover"].map(|ws| repo.workspace_path(ws));
+    let base = repo.current_epoch();
+    let head = |dir: &Path| git_ok(dir, &["rev-parse", "HEAD"]).trim().to_owned();
+    let is_open = |dir: &Path| {
+        let grep = ["grep", "-qE", "^(<<<<<<< |# modify/delete)", "HEAD"];
+        git_raw(dir, &grep).status.success()
+    };
+
+    let mut log: Vec<String> = Vec::new();
+    for _ in 0..=rng.below(3) {
+        log.push(change(&side, &mut rng, "side"));
+    }
+    // The last commit that somebody made in `side`: what every replay is of.
+    let mut own = head(&side);
+    git_ok(&twin, &["checkout", "-q", "--detach", &own]);
+    let (mut open, mut ended) = (0, 0);
+    let mut was_open = false;
+    let mut resolved = false;
+    for step in 0..8 {
+        repo.maw_ok(&["ws", "sync", "mover"]);
+        if rng.below(6) == 0 {
+            git_ok(&mover, &["rm", "-rqf", "--ignore-unmatch", "."]);
+            git_ok(&mover, &["checkout", &base, "--", "."]);
+            commit(&mover, "main: take everything back");
+            log.push("main takes everything back".to_owned());
+        }
+        for _ in 0..rng.below(3) {
+            let back = rng.file();
+            let restores = rng.below(3) == 0
+                && git_raw(&mover, &["checkout", &base, "--", back])
+                    .status
+                    .success();
+            if restores {
+                commit(&mover, "main: take back");
+                log.push(format!("main takes back {back}"));
+            } else {
+                log.push(change(&mover, &mut rng, "main"));
+            }
+        }
+        // Refused if there is nothing to merge.
+        let _ = repo.maw_raw(&["ws", "merge", "mover", "--message", "main moves"]);
+        if rng.below(3) == 0 {
+            repo.maw_ok(&["exec", "side", "--", "git", "status"]);
+        }
+        let sync = repo.maw_raw(&["ws", "sync", "side"]);
+        log.push("sync".to_owned());
+
+        let epoch = repo.current_epoch();
+        let new = head(&side);
+        let mut wrong: Vec<String> = Vec::new();
+        if git_raw(&side, &["merge-base", "--is-ancestor", &epoch, "HEAD"])
+            .status
+            .success()
+        {
+            let found = check_replay(repo.root(), "side", &own, &new, &epoch).expect("judged");
+            wrong.extend(found.iter().map(ToString::to_string));
+        } else {
+            wrong.push(String::from_utf8_lossy(&sync.stderr).into_owned());
+        }
+        for file in files_of(&side, "side") {
+            if file
+                .lines()
+                .filter(|l| l.starts_with("# structured"))
+                .count()
+                > 1
+            {
+                wrong.push(format!("nested: {file}"));
+            }
+        }
+        let is_open_now = is_open(&side);
+        if !resolved {
+            // The way does not matter: one sync at the end gives the same.
+            let _ = repo.maw_raw(&["ws", "sync", "twin"]);
+            let (a, b) = (files_of(&side, "side"), files_of(&twin, "twin"));
+            for (a, b) in a.iter().zip(&b).filter(|(a, b)| a != b) {
+                wrong.push(format!("synced each time:\n{a}\nsynced once:\n{b}"));
+            }
+            if a.len() != b.len() {
+                wrong.push(format!("{} files, {} with one sync", a.len(), b.len()));
+            }
+            // Without a conflict, its commits are now based on this main.
+            if is_open(&twin) {
+                repo.maw_ok(&["ws", "sync", "twin", "--undo"]);
+            }
+        }
+        if !wrong.is_empty() {
+            wrong.push(format!("seed {seed}, step {step}: {}", log.join("; ")));
+            return (open, ended, wrong);
+        }
+        open += u64::from(is_open_now);
+        ended += u64::from(was_open && !is_open_now);
+        was_open = is_open_now;
+        // Made from `own` still, or a normal commit now.
+        let table = format!("refs/manifold/conflicts/{new}");
+        let table = git_raw(&side, &["rev-parse", "-q", "--verify", &table]);
+        if !table.status.success() {
+            own = new;
+        }
+        if is_open_now && rng.below(5) == 0 {
+            let _ = repo.maw_raw(&["ws", "resolve", "side", "--keep", "side"]);
+            commit(&side, "side: resolve");
+            if is_open(&side) {
+                let what = format!("seed {seed}: not resolved: {}", log.join("; "));
+                return (open, ended, vec![what]);
+            }
+            log.push("side resolves".to_owned());
+            own = head(&side);
+            (resolved, was_open) = (true, false);
+        }
+    }
+    (open, ended, Vec::new())
+}
+
+#[test]
+fn random_replays_of_open_conflicts() {
+    let first = env("REPLAY_FIRST_SEED", 0);
+    let seeds = env("REPLAY_SEEDS", 16);
+    let (mut open, mut ended) = (0, 0);
+    let mut violations = Vec::new();
+    for seed in first..first + seeds {
+        let (o, e, wrong) = run_open_seed(seed);
+        open += o;
+        ended += e;
+        violations.extend(wrong);
+    }
+    eprintln!("open conflicts: {open} syncs left one, {ended} ended one, {seeds} seeds");
+    assert!(violations.is_empty(), "{}", violations.join("\n"));
+    assert!(open > seeds && ended > 0, "too few: {open}, {ended}");
+}
+
+/// Runs jj without the user's configuration.
+fn jj(dir: &Path, args: &[&str]) -> std::process::Output {
+    let mut jj = std::process::Command::new("jj");
+    jj.args(args)
+        .current_dir(dir)
+        .env("JJ_CONFIG", "/dev/null")
+        .env("JJ_USER", "t")
+        .env("JJ_EMAIL", "t@example.invalid");
+    jj.output().expect("run jj")
+}
+
+fn jj_ok(dir: &Path, args: &[&str]) -> String {
+    let out = jj(dir, args);
+    assert!(out.status.success(), "jj {args:?}: {out:?}");
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// A new commit on `parent` with the files that `commit` of the maw repository
+/// has. Returns its change id.
+fn jj_commit(dir: &Path, parent: &str, maw: &Path, commit: &str) -> String {
+    jj_ok(dir, &["new", "--quiet", parent, "-m", "x"]);
+    for file in FILES {
+        let path = dir.join(file);
+        let content = git_raw(maw, &["show", &format!("{commit}:{file}")]);
+        if content.status.success() {
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+            std::fs::write(&path, content.stdout).expect("write");
+        } else {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+    let id = jj_ok(dir, &["log", "--no-graph", "-r", "@", "-T", "change_id"]);
+    id.trim().to_owned()
+}
+
+/// One change without what jj and maw see differently: jj does not follow a
+/// rename, and two edits next to each other are a conflict for only one of them.
+fn plain_change(dir: &Path, rng: &mut Rng, tag: &str) {
+    let path = dir.join(rng.file());
+    if rng.below(5) == 0 && path.exists() {
+        std::fs::remove_file(&path).expect("delete");
+    } else {
+        let old = std::fs::read_to_string(&path).unwrap_or_default();
+        let mut lines: Vec<String> = old.lines().map(ToOwned::to_owned).collect();
+        for i in lines.len()..usize::try_from(LINES).expect("small") {
+            lines.push(format!("new {i} in {}", path.display()));
+        }
+        // Few places, so that they often meet.
+        let at = usize::try_from(rng.below(3) * 10 + 3).expect("small");
+        lines[at] = format!("{tag} {}", rng.below(1000));
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&path, lines.join("\n") + "\n").expect("write");
+    }
+    commit(dir, tag);
+}
+
+/// bn-1c0yx: the reference. After each move of main, `maw ws sync` leaves a
+/// conflict in the same files as `jj rebase`, and the others are the same.
+///
+/// jj, too, starts from the original commits as long as there is a conflict: a
+/// second `jj rebase` of the result can lose a change. If main makes the same one
+/// and then takes it back, jj has forgotten that the workspace made it ("same-change
+/// rule" in jj's documentation). maw has not.
+fn run_jj_seed(seed: u64) -> (u64, u64, Vec<String>) {
+    let mut rng = Rng(seed);
+    let repo = TestRepo::new();
+    let body = |i: usize| {
+        (0..LINES).fold(format!("file {i}\n"), |mut s, n| {
+            let _ = writeln!(s, "line {n}");
+            s
+        })
+    };
+    let seeded: Vec<(&str, String)> = FILES[..4]
+        .iter()
+        .enumerate()
+        .map(|(i, f)| (*f, body(i)))
+        .collect();
+    let seeded: Vec<(&str, &str)> = seeded.iter().map(|(f, c)| (*f, c.as_str())).collect();
+    repo.seed_files(&seeded);
+    for ws in ["side", "mover"] {
+        repo.maw_ok(&["ws", "create", "--persistent", ws]);
+    }
+    let (side, mover) = (repo.workspace_path("side"), repo.workspace_path("mover"));
+    let base = repo.current_epoch();
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let reference = tmp.path();
+    jj_ok(reference, &["git", "init", "--quiet", "--no-colocate", "."]);
+    let mut main = jj_commit(reference, "root()", &side, &base);
+    let mut tip = main.clone();
+    let mut first = None;
+    for _ in 0..=rng.below(3) {
+        let before = repo.workspace_head("side");
+        plain_change(&side, &mut rng, "side");
+        let head = repo.workspace_head("side");
+        if head != before {
+            tip = jj_commit(reference, &tip, &side, &head);
+            first.get_or_insert_with(|| tip.clone());
+        }
+    }
+    let first = first.expect("a commit");
+
+    let (mut open, mut ended, mut was_open) = (0, 0, false);
+    for step in 0..6 {
+        repo.maw_ok(&["ws", "sync", "mover"]);
+        if rng.below(4) == 0 {
+            git_ok(&mover, &["rm", "-rqf", "--ignore-unmatch", "."]);
+            git_ok(&mover, &["checkout", &base, "--", "."]);
+            commit(&mover, "main: take everything back");
+        } else {
+            plain_change(&mover, &mut rng, "main");
+        }
+        let _ = repo.maw_raw(&["ws", "merge", "mover", "--message", "main moves"]);
+        let _ = repo.maw_raw(&["ws", "sync", "side"]);
+        main = jj_commit(reference, &main, &side, &repo.current_epoch());
+        let originals = jj_ok(reference, &["op", "log", "--no-graph", "-n1", "-T", "id"]);
+        jj_ok(reference, &["rebase", "--quiet", "-s", &first, "-d", &main]);
+
+        let list = jj(reference, &["resolve", "--list", "-r", &tip]);
+        let list = String::from_utf8_lossy(&list.stdout).into_owned();
+        let conflicts: Vec<&str> = list.lines().filter_map(|l| l.split(' ').next()).collect();
+        let mut wrong = Vec::new();
+        for file in FILES {
+            let maw = git_raw(&side, &["show", &format!("HEAD:{file}")]);
+            let maw = maw
+                .status
+                .success()
+                .then(|| String::from_utf8_lossy(&maw.stdout).into_owned());
+            let is_open = maw.as_ref().is_some_and(|c| c.contains("<<<<<<< "));
+            if is_open != conflicts.contains(&file) {
+                wrong.push(format!("{file}: conflict in maw {is_open}, in jj {list:?}"));
+            } else if !is_open {
+                let show = jj(reference, &["file", "show", "-r", &tip, file]);
+                let jj = show
+                    .status
+                    .success()
+                    .then(|| String::from_utf8_lossy(&show.stdout).into_owned());
+                if jj != maw {
+                    wrong.push(format!("{file}: maw {maw:?}, jj {jj:?}"));
+                }
+            }
+        }
+        if !wrong.is_empty() {
+            wrong.push(format!("seed {seed}, step {step}"));
+            return (open, ended, wrong);
+        }
+        open += u64::from(!conflicts.is_empty());
+        ended += u64::from(was_open && conflicts.is_empty());
+        was_open = !conflicts.is_empty();
+        let any = format!("conflicts() & {first}::{tip}");
+        let any = jj_ok(
+            reference,
+            &["log", "--no-graph", "-r", &any, "-T", "commit_id"],
+        );
+        if !any.trim().is_empty() {
+            jj_ok(reference, &["op", "restore", "--quiet", originals.trim()]);
+        }
+    }
+    (open, ended, Vec::new())
+}
+
+#[test]
+fn random_replays_agree_with_jj() {
+    if std::process::Command::new("jj")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        eprintln!("skipped: jj is not installed");
+        return;
+    }
+    let first = env("REPLAY_FIRST_SEED", 0);
+    let seeds = env("REPLAY_SEEDS", 16);
+    let (mut open, mut ended) = (0, 0);
+    let mut violations = Vec::new();
+    for seed in first..first + seeds {
+        let (o, e, wrong) = run_jj_seed(seed);
+        open += o;
+        ended += e;
+        violations.extend(wrong);
+    }
+    eprintln!("like jj: {open} syncs left a conflict, {ended} ended one, {seeds} seeds");
+    assert!(violations.is_empty(), "{}", violations.join("\n"));
+    assert!(open > 0 && ended > 0, "too few: {open}, {ended}");
+}
+
 /// A commit on top of `parent` with exactly these files.
 #[cfg(target_os = "linux")]
 fn snapshot(dir: &Path, parent: Option<&str>, files: &[(&[u8], &str)]) -> String {

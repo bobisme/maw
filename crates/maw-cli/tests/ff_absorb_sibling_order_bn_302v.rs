@@ -375,28 +375,159 @@ fn a_crash_while_markers_are_written_never_leaves_them_unrecorded() {
         );
         assert!(!forced.status.success(), "{site}: {}", combined(&forced));
 
-        // Do what maw says until it has nothing to say.
-        for _ in 0..4 {
-            let said = maw(root, &["exec", "sib", "--", "true"]);
-            if said.contains("Resolve: maw ws resolve sib --list") {
-                let text = std::fs::read_to_string(sib.join("f2.txt")).expect("read f2");
-                assert_eq!(text.matches("<<<<<<<").count(), 1, "{site}: {text}");
-                let keep = maw_raw(root, &["ws", "resolve", "sib", "--keep", "both"], None);
-                if !keep.status.success() {
-                    std::fs::write(sib.join("f2.txt"), "f2-trunk\nf2-sib\n").expect("resolve");
-                    maw(
-                        root,
-                        &["exec", "sib", "--", "git", "commit", "-qam", "resolved"],
-                    );
-                }
-            } else if said.contains("Resolve: maw ws sync sib") {
-                maw(root, &["ws", "sync", "sib"]);
-            }
-        }
-        let said = maw(root, &["exec", "sib", "--", "true"]);
-        assert!(!said.contains("CONFLICT:"), "{site}: {said}");
+        follow_maw_until_resolved(root, site);
         agent_work_then_merge_sib_keeps_trunk_line(root, site);
     }
+}
+
+/// The same if the conflict was open before, from an earlier sync (bn-1c0yx):
+/// main changes the line again, or takes its change back.
+#[cfg(feature = "failpoints")]
+#[test]
+fn a_crash_while_open_markers_are_replaced_never_leaves_them_unrecorded() {
+    for site in [
+        "FP_REBASE_BEFORE_SETHEAD",
+        "FP_REBASE_AFTER_CHECKOUT",
+        "FP_REBASE_BEFORE_VERIFY",
+    ] {
+        for op in [
+            &["ws", "sync", "sib"][..],
+            &["exec", "sib", "--", "git", "status"],
+            &["ws", "merge", "sib", "--into", "default", "--message", "m"],
+        ] {
+            for then in ["f2-trunk again\n", "f2-base\n"] {
+                let what = format!("{site}, {op:?}, {then}");
+                let td = tempfile::tempdir().expect("tempdir");
+                let root = td.path();
+                setup(root);
+                let sib = ws_path(root, "sib");
+                std::fs::write(sib.join("f2.txt"), "f2-sib\n").expect("write sib f2");
+                git_quiet(&sib, &["commit", "-qam", "sib: f2"]);
+                maw(root, &["epoch", "sync"]);
+                maw(root, &["ws", "sync", "sib"]);
+                std::fs::write(root.join("f2.txt"), then).expect("write trunk f2");
+                std::fs::write(root.join("f1.txt"), "f1-trunk\n").expect("write trunk f1");
+                git_quiet(root, &["commit", "-qam", "trunk: again"]);
+                maw(root, &["epoch", "sync"]);
+
+                // Only the sync moves the workspace while it conflicts.
+                let _ = maw_raw(root, op, Some(&format!("{site}=abort")));
+                let trunk = git(root, &["rev-parse", "main"]);
+                assert_eq!(git(root, &["log", "-1", "--format=%s"]), "trunk: again");
+                if then.contains("again") {
+                    for force in [&[][..], &["--force"]] {
+                        let args = ["ws", "merge", "sib", "--into", "default", "--message", "m"];
+                        let merge = maw_raw(root, &[&args[..], force].concat(), None);
+                        assert!(!merge.status.success(), "{what}: {}", combined(&merge));
+                        assert_eq!(git(root, &["rev-parse", "main"]), trunk, "{what}");
+                    }
+                }
+
+                follow_maw_until_resolved(root, &what);
+                if !git(&sib, &["status", "--porcelain"]).is_empty() {
+                    git_quiet(&sib, &["commit", "-qam", "sib: wip"]);
+                }
+                let args = ["ws", "merge", "sib", "--into", "default", "--message", "m"];
+                maw(root, &args);
+                let merged = git(root, &["show", "main:f2.txt"]);
+                assert!(merged.contains("f2-sib"), "{what}: {merged}");
+                assert!(!merged.contains("<<<<"), "{what}: {merged}");
+                assert_eq!(git(root, &["show", "main:f1.txt"]), "f1-trunk", "{what}");
+                assert_eq!(git(root, &["show", "main:sib.txt"]), "sib", "{what}");
+            }
+        }
+    }
+}
+
+/// maw is killed while a sync, or its undo, replaces one open conflict by
+/// another (bn-1c0yx). The recorded one can be that of the other main then: no
+/// side is taken from it, and what maw says to do finishes the sync.
+#[cfg(feature = "failpoints")]
+#[test]
+fn no_side_is_taken_from_the_conflict_of_another_main() {
+    for (site, undo) in [
+        ("FP_REBASE_AFTER_CHECKOUT", false),
+        ("FP_SYNC_UNDO_AFTER_HEAD", true),
+    ] {
+        for restored in [false, true] {
+            let what = format!("{site}, restored: {restored}");
+            let td = tempfile::tempdir().expect("tempdir");
+            let root = td.path();
+            setup(root);
+            let sib = ws_path(root, "sib");
+            std::fs::write(sib.join("f2.txt"), "f2-sib\n").expect("write sib f2");
+            git_quiet(&sib, &["commit", "-qam", "sib: f2"]);
+            maw(root, &["epoch", "sync"]);
+            maw(root, &["ws", "sync", "sib"]);
+            std::fs::write(root.join("f2.txt"), "f2-newer\n").expect("write trunk f2");
+            git_quiet(root, &["commit", "-qam", "trunk: newer"]);
+            maw(root, &["epoch", "sync"]);
+            let mut sync = vec!["ws", "sync", "sib"];
+            if undo {
+                maw(root, &sync);
+                sync.push("--undo");
+            }
+            let stopped = maw_raw(root, &sync, Some(&format!("{site}=abort")));
+            assert!(!stopped.status.success(), "{what}");
+
+            let restore = ["restore", "--source=HEAD", "--staged", "--worktree", ":/"];
+            if restored {
+                git_quiet(&sib, &restore);
+            }
+            let state = || {
+                let file = std::fs::read_to_string(sib.join("f2.txt")).expect("read f2");
+                (git(&sib, &["rev-parse", "HEAD"]), file)
+            };
+            let before = state();
+            for args in [
+                &["--keep", "epoch"][..],
+                &["--keep", "sib"],
+                &["--keep", "both"],
+                &["--list"],
+            ] {
+                let args = [&["ws", "resolve", "sib"], args].concat();
+                let out = maw_raw(root, &args, None);
+                let said = combined(&out);
+                assert!(!out.status.success(), "{what}, {args:?}: {said}");
+                assert!(said.contains("did not finish"), "{what}, {args:?}: {said}");
+                assert!(said.contains(&restore.join(" ")), "{what}: {said}");
+                assert_eq!(state(), before, "{what}, {args:?}");
+            }
+            git_quiet(&sib, &restore);
+            maw(root, &["ws", "sync", "sib"]);
+            maw(root, &["ws", "resolve", "sib", "--keep", "epoch"]);
+            assert_eq!(state().1, "f2-newer\n", "{what}");
+        }
+    }
+}
+
+#[cfg(feature = "failpoints")]
+fn follow_maw_until_resolved(root: &Path, site: &str) {
+    let sib = ws_path(root, "sib");
+    // Do what maw says until it has nothing to say.
+    for _ in 0..4 {
+        let said = maw(root, &["exec", "sib", "--", "true"]);
+        if said.contains("Resolve: maw ws resolve sib --list") {
+            let text = std::fs::read_to_string(sib.join("f2.txt")).expect("read f2");
+            // On disk it can be resolved, and not yet committed.
+            let head = git(&sib, &["show", "HEAD:f2.txt"]);
+            let markers = [&text, &head].map(|t| t.matches("<<<<<<<").count());
+            assert!(markers.contains(&1), "{site}: {text}{head}");
+            assert!(markers.iter().all(|n| *n <= 1), "{site}: {text}{head}");
+            let keep = maw_raw(root, &["ws", "resolve", "sib", "--keep", "both"], None);
+            if !keep.status.success() {
+                std::fs::write(sib.join("f2.txt"), "f2-trunk\nf2-sib\n").expect("resolve");
+                maw(
+                    root,
+                    &["exec", "sib", "--", "git", "commit", "-qam", "resolved"],
+                );
+            }
+        } else if said.contains("Resolve: maw ws sync sib") {
+            maw(root, &["ws", "sync", "sib"]);
+        }
+    }
+    let said = maw(root, &["exec", "sib", "--", "true"]);
+    assert!(!said.contains("CONFLICT:"), "{site}: {said}");
 }
 
 #[cfg(feature = "failpoints")]

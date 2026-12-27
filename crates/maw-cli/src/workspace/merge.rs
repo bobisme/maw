@@ -2613,24 +2613,40 @@ pub fn show_conflicts(workspaces: &[String], format: OutputFormat) -> Result<()>
     // the engine reports that conflict with both sides.
     let mut behind: Vec<BehindSource> = Vec::new();
     let mut with_main: Vec<ConflictsWithMain> = Vec::new();
+    let mut originals = ReplayedSources::new();
     if let Some(epoch) = maw_core::refs::read_epoch_current(&root)? {
         for (ws_id, ws_path) in &workspace_dirs {
             let has_markers =
                 super::conflict_state::effective_conflict_state(&root, ws_id.as_str(), ws_path)
                     .is_ok_and(|state| state.is_conflicted());
-            if has_markers {
-                continue; // reported below
-            }
-            match replay_if_behind(&root, ws_id, ws_path, &epoch, false) {
+            let source = if has_markers {
+                replace_open_conflicts(&root, ws_id, ws_path, &epoch, false)
+            } else {
+                replay_if_behind(&root, ws_id, ws_path, &epoch, false)
+            };
+            match source {
                 Ok(source) => behind.extend(source),
                 Err(e) => match e.downcast::<ConflictsWithMain>() {
-                    Ok(conflict) => with_main.push(conflict),
+                    Ok(conflict) => {
+                        with_main.push(conflict);
+                        // The version of the workspace, not the text of an
+                        // older conflict (bn-1c0yx).
+                        let main = epoch.as_str().parse()?;
+                        if let Some((base, original)) =
+                            super::sync::links::original_of_head(ws_path, main)?
+                        {
+                            let base = EpochId::new(&base.to_string())?;
+                            let original = GitOid::new(&original.to_string())?;
+                            originals.insert(ws_id.clone(), (base, original));
+                        }
+                    }
                     Err(e) => eprintln!("WARNING: {e:#}"),
                 },
             }
         }
     }
-    let replayed = replayed_sources(&behind)?;
+    let mut replayed = replayed_sources(&behind)?;
+    replayed.extend(originals);
 
     // PREPARE
     let prepare_result = run_prepare_phase(&root, &check_dir, &sources, &workspace_dirs);
@@ -2729,7 +2745,10 @@ pub fn show_conflicts(workspaces: &[String], format: OutputFormat) -> Result<()>
             );
         }
         let unresolved = state.unresolved_paths();
-        if !unresolved.is_empty() {
+        // Judged by a replay above: the markers on disk are of an older main.
+        let is_judged = behind.iter().any(|source| source.id.as_str() == ws_name)
+            || with_main.iter().any(|c| &c.ws == ws_name);
+        if !unresolved.is_empty() && !is_judged {
             workspaces_with_markers.push((ws_name.clone(), unresolved));
         }
     }
@@ -3209,7 +3228,8 @@ pub struct MergeOptions<'a> {
 ///
 /// Refused is, in this order:
 ///
-/// 1. **Open conflicts**, see [`refuse_open_conflicts`].
+/// 1. **Open conflicts**, see [`refuse_open_conflicts`]; unless main has taken
+///    them back, see [`replace_open_conflicts`].
 /// 2. **Behind with uncommitted work, or with a conflict**, see
 ///    [`replay_if_behind`].
 /// 3. **bn-k8848**: a change at a path a checkout kept the user's entry in
@@ -3228,8 +3248,11 @@ fn judge_sources(
     let mut behind = Vec::new();
     for (ws_id, ws_path) in workspace_dirs {
         let ws_name = ws_id.as_str();
-        refuse_open_conflicts(root, ws_name, ws_path, force, into_target)?;
-        let source = replay_if_behind(root, ws_id, ws_path, epoch, lock)?;
+        let mut source = replace_open_conflicts(root, ws_id, ws_path, epoch, lock)?;
+        if source.is_none() {
+            refuse_open_conflicts(root, ws_name, ws_path, force, into_target)?;
+            source = replay_if_behind(root, ws_id, ws_path, epoch, lock)?;
+        }
         super::kept::refuse_merge_touching_kept(root, ws_name, ws_path)?;
         super::rewind_gate::refuse_undone_target_changes(
             root,
@@ -3242,6 +3265,36 @@ fn judge_sources(
         behind.extend(source);
     }
     Ok(behind)
+}
+
+/// The clean replay of a source that is behind and has open conflicts which main
+/// has taken back since (bn-1c0yx). `None` if it is not such a source, and has
+/// to be judged as it is.
+///
+/// # Errors
+///
+/// [`ConflictsWithMain`] if it still conflicts.
+fn replace_open_conflicts(
+    root: &Path,
+    ws_id: &WorkspaceId,
+    ws_path: &Path,
+    epoch: &GitOid,
+    lock: bool,
+) -> Result<Option<BehindSource>> {
+    let state = super::conflict_state::effective_conflict_state(root, ws_id.as_str(), ws_path)?;
+    let open = state.unresolved_paths();
+    if open.is_empty() || !super::sync::links::can_replace(ws_path, &open) {
+        return Ok(None);
+    }
+    let Some(source) = replay_if_behind(root, ws_id, ws_path, epoch, lock)? else {
+        return Ok(None);
+    };
+    // What gets merged is the replay. The text of a conflict in it is no less
+    // wrong than in HEAD (bn-28d1).
+    let repo = maw_git::GixRepo::open(ws_path)?;
+    let tree = repo.read_commit(source.replay.tip)?.tree_oid;
+    let left = find_tool_placeholder_blobs(&repo, tree)?;
+    Ok(left.is_empty().then_some(source))
 }
 
 /// A merge source that is behind, and the clean replay of its commits.

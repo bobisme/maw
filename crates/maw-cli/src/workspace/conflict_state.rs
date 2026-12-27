@@ -148,6 +148,33 @@ pub fn recorded_conflict_paths(root: &Path, ws_name: &str, ws_path: &Path) -> Ve
     )
 }
 
+/// If the recorded conflicts are not those of the workspace's commits: how to
+/// get out of it (bn-1c0yx).
+///
+/// A sync, or its undo, writes the record, the files, HEAD and the base epoch
+/// one after the other. If maw was killed in between, the record can be the one
+/// of the newer main, and its version of main's side is not the one in the file.
+pub fn unfinished_sync(root: &Path, ws_name: &str, ws_path: &Path) -> Option<String> {
+    let recorded = super::sync::read_rebase_conflicts(root, ws_name)?.rebase_to;
+    let base = maw_core::refs::workspace_epoch_ref(ws_name);
+    let base = maw_core::refs::read_ref(root, &base).ok().flatten()?;
+    let repo = maw_git::GixRepo::open(ws_path).ok()?;
+    let is_newer = recorded != base.as_str()
+        && repo
+            .is_ancestor(base.as_str().parse().ok()?, recorded.parse().ok()?)
+            .unwrap_or(false);
+    is_newer.then(|| {
+        format!(
+            "The last sync of workspace '{ws_name}', or its undo, did not finish: the recorded conflicts are not those of its commits. No files were changed.\n  \
+             To finish it, first drop what it has written (and any edit since that is not committed):\n    \
+             git -C {} restore --source=HEAD --staged --worktree :/\n    \
+             maw ws sync {ws_name}\n  \
+             Or resolve the files by hand and commit them.",
+            super::merge::shell_quote_path(ws_path)
+        )
+    })
+}
+
 /// Read the recorded conflict paths from the structured sidecar, falling
 /// back to the legacy sidecar — the same priority the merge gate has always
 /// used (bn-m6ad/bn-3oau).
@@ -287,7 +314,7 @@ impl<'a> Files<'a> {
 /// nobody can tell it from what a sync wrote. Other conflict text does, such as
 /// in a test of a merge tool, if `base`, the version of main, has the very same,
 /// from the first marker to the last and as often.
-fn has_conflict(file: &[u8], base: &[u8], ws_name: &str) -> bool {
+pub fn has_conflict(file: &[u8], base: &[u8], ws_name: &str) -> bool {
     if maw_core::merge::materialize::is_tool_placeholder_blob(file) {
         return true;
     }

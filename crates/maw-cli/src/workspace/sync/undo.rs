@@ -10,7 +10,8 @@
 //! keeps what was merged.
 
 use std::fmt::Write as _;
-use std::path::Path;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
 use maw_core::model::layout::LayoutFlavor;
@@ -20,14 +21,54 @@ use maw_git::{GitOid, GitRepo as _, GixRepo};
 use serde::{Deserialize, Serialize};
 
 use super::checks::refuse_hidden_changes;
+use super::preview::record_path;
 use super::rebase::{Replay, lock_workspace, record_rebase_op, refuse_uncommitted};
 use super::{SyncJsonOutput, git_operation_in_progress};
 use crate::workspace::materialize_verify::{MaterializeOp, verify_clean_materialization};
 use crate::workspace::merge::{report_kept_paths, shell_quote_path};
-use crate::workspace::resolve_structured::clear_conflict_sidecars;
+use crate::workspace::resolve_structured::{legacy_sidecar_path, structured_sidecar_path};
 use crate::workspace::working_copy::write_json_atomic;
 
 const RECORD_FILE: &str = "maw-last-sync.json";
+
+/// What says which conflicts a workspace has open, and since when.
+fn conflict_files(root: &Path, ws_name: &str) -> [PathBuf; 3] {
+    [
+        structured_sidecar_path(root, ws_name),
+        legacy_sidecar_path(root, ws_name),
+        record_path(root, ws_name),
+    ]
+}
+
+/// The contents of the [`conflict_files`]: `None` for one that is not there.
+type Conflicts = [Option<String>; 3];
+
+fn read_conflicts(root: &Path, ws_name: &str) -> Result<Conflicts> {
+    let mut contents = Conflicts::default();
+    for (content, file) in contents.iter_mut().zip(conflict_files(root, ws_name)) {
+        *content = match std::fs::read_to_string(file) {
+            Err(e) if e.kind() == ErrorKind::NotFound => None,
+            read => Some(read?),
+        };
+    }
+    Ok(contents)
+}
+
+fn write_conflicts(root: &Path, ws_name: &str, contents: &Conflicts) -> Result<()> {
+    for (content, file) in contents.iter().zip(conflict_files(root, ws_name)) {
+        if let Some(content) = content {
+            if let Some(dir) = file.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            std::fs::write(file, content)?;
+        } else if let Err(e) = std::fs::remove_file(file)
+            && e.kind() != ErrorKind::NotFound
+        {
+            return Err(e.into());
+        }
+    }
+    Ok(())
+}
 
 /// The last sync of a workspace that replayed commits.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -38,6 +79,9 @@ struct LastSync {
     /// and after it.
     tip: String,
     epoch: String,
+    /// The conflicts that were open before it.
+    #[serde(default)]
+    conflicts: Conflicts,
     /// It was undone: HEAD and base epoch are the former ones again.
     #[serde(default)]
     undone: bool,
@@ -117,6 +161,7 @@ pub fn prepare(root: &Path, repo: &GixRepo, ws_name: &str, replay: &Replay) -> R
             base: replay.old_epoch().to_owned(),
             tip: replay.tip.to_string(),
             epoch: replay.new_epoch().to_owned(),
+            conflicts: read_conflicts(root, ws_name)?,
             undone: false,
         };
         write(repo, synced, last_sync(root, ws_name, repo))
@@ -278,10 +323,12 @@ fn move_back(
         None,
         &old.to_string(),
     );
-    // A workspace with open conflicts is not synced, so the old state had none.
-    if let Err(e) = clear_conflict_sidecars(root, ws_name) {
-        tracing::warn!(workspace = %ws_name, error = %e, "undo: old conflict record left");
-    }
+    write_conflicts(root, ws_name, &last.conflicts).map_err(|e| {
+        anyhow::anyhow!(
+            "Workspace '{ws_name}' is back to before its last sync, but not the record of its open conflicts ({e:#}).\n  \
+             If it had some: maw ws sync {ws_name}"
+        )
+    })?;
     verify_clean_materialization(root, ws_name, ws_path, MaterializeOp::Rebase);
     Ok(())
 }

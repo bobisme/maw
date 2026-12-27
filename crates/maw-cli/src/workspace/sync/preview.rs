@@ -13,8 +13,10 @@
 //! the workspace's own commits, so conflicts do not nest, and one that main
 //! took back is gone.
 //!
-//! Until conflicts are stored as parts, a workspace that was synced and has
-//! open conflict markers is not replayed again. It is only reported.
+//! That holds for a workspace that was synced and has conflict markers in its
+//! commits too (bn-1c0yx, see [`super::links`]). Only if somebody committed on
+//! top without resolving them, or has uncommitted changes, they stay as they
+//! are and are only reported.
 
 use std::collections::{BTreeSet, HashSet};
 use std::fmt::Write as _;
@@ -137,6 +139,9 @@ pub struct Standing {
     pub landed: bool,
     /// Set if they conflict, or if it has open conflict markers.
     pub conflict: Option<Conflict>,
+    /// Files with the markers of a conflict that main has taken back. A sync
+    /// takes them out.
+    pub gone: Vec<PathBuf>,
 }
 
 impl Standing {
@@ -186,43 +191,52 @@ pub fn standing(root: &Path, ws_name: &str, ws_path: &Path, epoch: &str) -> Resu
     let recorded_base =
         manifold_refs::read_ref(root, &manifold_refs::workspace_epoch_ref(ws_name))?
             .map(|oid| oid.as_str().to_owned());
-    if !open.is_empty() {
+    let as_it_is = || -> Result<Standing> {
+        if open.is_empty() {
+            return Ok(Standing::default());
+        }
         let since = read_record(root, ws_name)
-            .filter(|r| r.epoch == r.base && Some(&r.base) == recorded_base.as_ref())
+            .filter(|r| Some(&r.base) == recorded_base.as_ref())
             .and_then(|r| r.conflict_since);
         let repo = GixRepo::open(ws_path)?;
-        return Ok(Standing {
-            behind: recorded_base.is_some_and(|base| base != epoch),
+        Ok(Standing {
+            behind: recorded_base.as_ref().is_some_and(|base| base != epoch),
             conflict: Some(Conflict {
                 paths: open.iter().map(|p| p.display().to_string()).collect(),
                 merges: since.and_then(|since| merges_since(&repo, &since, epoch)),
                 markers: true,
             }),
             ..Standing::default()
-        });
-    }
+        })
+    };
 
     // Without a recorded base (a workspace of an old maw) HEAD is the base.
-    let Some(base) = recorded_base.filter(|base| base != epoch) else {
-        return Ok(Standing::default());
+    let Some(base) = recorded_base.clone().filter(|base| base != epoch) else {
+        return as_it_is();
     };
+    if !open.is_empty() && !super::links::can_replace(ws_path, &open) {
+        return as_it_is();
+    }
     let repo = GixRepo::open(ws_path)?;
     let head = repo.rev_parse("HEAD")?;
     let record = match read_record(root, ws_name) {
         Some(r) if r.head == head.to_string() && r.base == base && r.epoch == epoch => r,
         _ => {
             if !is_behind(&repo, &base, head, epoch)? {
-                return Ok(Standing::default());
+                return as_it_is();
             }
             let replay = super::rebase::replay(root, ws_name, &base, epoch, ws_path, false)?;
             record_replay(root, ws_name, &replay)
         }
     };
+    let (replayed, landed) = (record.replayed, record.landed);
+    let conflict = conflict_of(&repo, record);
     Ok(Standing {
         behind: true,
-        replayed: record.replayed,
-        landed: record.landed,
-        conflict: conflict_of(&repo, record),
+        replayed,
+        landed,
+        gone: if conflict.is_none() { open } else { Vec::new() },
+        conflict,
     })
 }
 
@@ -259,19 +273,32 @@ pub fn standing_for_display(root: &Path, ws_name: &str, ws_path: &Path) -> Stand
     })
 }
 
-/// Before every `maw exec <ws>`: say that the workspace conflicts with main,
-/// in one line on stderr, until somebody resolves it.
+/// That the workspace conflicts with main, or no longer does and still has the
+/// markers, in one line. `None` if there is nothing to say.
+fn conflict_line(root: &Path, ws_name: &str, ws_path: &Path) -> Result<Option<String>> {
+    let Standing { conflict, gone, .. } = current_standing(root, ws_name, ws_path)?;
+    if !gone.is_empty() {
+        let paths: Vec<String> = gone.iter().map(|p| p.display().to_string()).collect();
+        return Ok(Some(format!(
+            "NOTE: main no longer conflicts with this workspace. To take the conflict markers out of {}: maw ws sync {ws_name}",
+            name_some(&paths)
+        )));
+    }
+    Ok(conflict.map(|conflict| {
+        format!(
+            "CONFLICT: {}. See: maw ws conflicts {ws_name}. Resolve: {}",
+            conflict.summary(),
+            conflict.resolve_command(ws_name)
+        )
+    }))
+}
+
+/// Before every `maw exec <ws>`: print the [`conflict_line`] on stderr, until
+/// somebody resolves it.
 pub fn warn_of_conflict(root: &Path, ws_name: &str, ws_path: &Path) {
-    match current_standing(root, ws_name, ws_path) {
-        Ok(standing) => {
-            if let Some(conflict) = standing.conflict {
-                eprintln!(
-                    "CONFLICT: {}. See: maw ws conflicts {ws_name}. Resolve: {}",
-                    conflict.summary(),
-                    conflict.resolve_command(ws_name)
-                );
-            }
-        }
+    match conflict_line(root, ws_name, ws_path) {
+        Ok(Some(line)) => eprintln!("{line}"),
+        Ok(None) => {}
         Err(e) => eprintln!(
             "WARNING: could not check whether workspace '{ws_name}' conflicts with main: {e:#}\n  \
              To take main's changes: maw ws sync {ws_name}"
@@ -283,7 +310,7 @@ pub fn warn_of_conflict(root: &Path, ws_name: &str, ws_path: &Path) {
 // The record
 // ---------------------------------------------------------------------------
 
-fn record_path(root: &Path, ws_name: &str) -> PathBuf {
+pub fn record_path(root: &Path, ws_name: &str) -> PathBuf {
     LayoutFlavor::detect_with_env(root)
         .manifold_dir(root)
         .join("artifacts")
@@ -344,10 +371,12 @@ fn record_of(root: &Path, ws_name: &str, replay: &Replay) -> Record {
         .map(|p| p.display().to_string())
         .collect();
     // The conflict is the one of the previous record if the workspace has not
-    // been synced since.
+    // been synced since, or was synced and has it open.
     let conflict_since = (!conflicts.is_empty()).then(|| {
         read_record(root, ws_name)
-            .filter(|r| r.base == replay.old_epoch() && r.epoch != r.base)
+            .filter(|r| r.base == replay.old_epoch())
+            .filter(|r| r.epoch != r.base || r.head == replay.head.to_string())
+            .filter(|r| r.conflicts.iter().any(|path| conflicts.contains(path)))
             .and_then(|r| r.conflict_since)
             .unwrap_or_else(|| replay.new_epoch().to_owned())
     });
@@ -583,6 +612,7 @@ fn preview_one(root: &Path, name: &str, ws_path: &Path, epoch: &str) -> Result<S
         replayed,
         landed,
         conflict,
+        ..
     } = standing(root, name, ws_path, epoch)?;
     if !behind && conflict.is_none() {
         return Ok(SiblingResult::UpToDate);

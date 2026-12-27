@@ -79,6 +79,9 @@ pub struct RefGcReport {
     pub destroy_records_deleted: usize,
     /// `(workspace, record filename)` of every destroy record pruned.
     pub deleted_destroy_records: Vec<(String, String)>,
+    /// Number of tables with the original commits of conflicts
+    /// (`refs/manifold/conflicts/`, bn-1c0yx) that were deleted.
+    pub conflict_links_deleted: usize,
     /// Details of every recovery ref deleted (or, in a dry run, that would
     /// be), in the same order as `deleted_recovery_refs`.
     pub dropped_pins: Vec<PinInfo>,
@@ -639,6 +642,9 @@ pub fn run_with(root: &Path, opts: &RecoveryGcOptions) -> Result<RefGcReport> {
         &mut report,
     )?;
 
+    // --- What replayed commits were made from, if git has deleted these ---
+    report.conflict_links_deleted = crate::workspace::sync::links::prune(&repo, dry_run)?;
+
     Ok(report)
 }
 
@@ -822,6 +828,15 @@ pub fn check_force_gate(root: &Path, opts: &RecoveryGcOptions) -> Result<()> {
     }))
 }
 
+fn print_conflict_links(what: &str, count: usize) {
+    if count > 0 {
+        println!(
+            "  {what} the original commits of {count} sync(s) with conflicts: git has deleted \
+             what these syncs made"
+        );
+    }
+}
+
 /// CLI entry point for `maw gc --recovery-snapshots`.
 #[allow(clippy::missing_errors_doc)]
 pub fn run_cli(root: &Path, opts: &RecoveryGcOptions) -> Result<()> {
@@ -854,6 +869,7 @@ pub fn run_cli(root: &Path, opts: &RecoveryGcOptions) -> Result<()> {
     if report.head_refs_deleted == 0
         && report.recovery_refs_deleted == 0
         && report.destroy_records_deleted == 0
+        && report.conflict_links_deleted == 0
     {
         println!("No stale refs found. Nothing to clean up.");
         live_note();
@@ -891,6 +907,7 @@ pub fn run_cli(root: &Path, opts: &RecoveryGcOptions) -> Result<()> {
                 println!("    {ws}/{file}");
             }
         }
+        print_conflict_links("Would forget", report.conflict_links_deleted);
         live_note();
         if report.force_reasons.is_empty() {
             println!("To apply: {}", gc_command(opts, false, false));
@@ -918,6 +935,7 @@ pub fn run_cli(root: &Path, opts: &RecoveryGcOptions) -> Result<()> {
         for p in &report.dropped_pins {
             println!("  removed {}", p.describe());
         }
+        print_conflict_links("forgot", report.conflict_links_deleted);
         live_note();
     }
 

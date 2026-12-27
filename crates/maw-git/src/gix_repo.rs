@@ -78,6 +78,15 @@ impl GixRepo {
         self.repo.common_dir()
     }
 
+    /// Whether the object is there. An object that is there but cannot be read
+    /// is an error, not `false`.
+    ///
+    /// # Errors
+    /// Returns a `GitError` if the object database cannot be read.
+    pub fn has_object(&self, oid: GitOid) -> Result<bool, GitError> {
+        crate::objects_impl::has_object(self, oid)
+    }
+
     /// Open a git repository at exactly `path` (no parent discovery).
     ///
     /// # Errors

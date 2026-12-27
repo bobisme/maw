@@ -37,6 +37,31 @@ const fn to_gix_entry_kind(mode: EntryMode) -> gix::objs::tree::EntryKind {
     }
 }
 
+pub fn has_object(repo: &GixRepo, oid: GitOid) -> Result<bool, GitError> {
+    use gix::odb::store::structure::{IndexState, Record};
+
+    let failed = |e: String| GitError::BackendError {
+        message: format!("look up object {oid}: {e}"),
+    };
+    let header = repo.repo.try_find_header(to_gix_oid(oid));
+    if header.map_err(|e| failed(e.to_string()))?.is_some() {
+        return Ok(true);
+    }
+    // A pack whose index could not be loaded was skipped: the object can be there.
+    let store = repo.repo.objects.store_ref().structure();
+    for record in store.map_err(|e| failed(e.to_string()))? {
+        match record {
+            Record::Index { path, state } | Record::MultiIndex { path, state }
+                if state != IndexState::Loaded =>
+            {
+                return Err(failed(format!("cannot read {}", path.display())));
+            }
+            _ => {}
+        }
+    }
+    Ok(false)
+}
+
 pub fn read_blob(repo: &GixRepo, oid: GitOid) -> Result<Vec<u8>, GitError> {
     let gix_oid = to_gix_oid(oid);
     let mut blob = repo
@@ -586,6 +611,51 @@ pub fn blob_oid_at_commit(
     }
 
     Ok(Some(from_gix_oid(entry.oid().into())))
+}
+
+#[cfg(test)]
+mod tests_bn_1c0yx {
+    use super::*;
+    use crate::test_support::{git_capture, init_test_repo_with_commit};
+
+    /// Who deletes something because an object is gone must not take a damaged
+    /// one, or a damaged pack, for a gone one.
+    #[test]
+    fn a_damaged_object_is_not_a_missing_one() {
+        let (_dir, root, head) = init_test_repo_with_commit();
+        let oid: GitOid = head.parse().expect("oid");
+        let gone: GitOid = "1".repeat(40).parse().expect("oid");
+        let has = |oid| has_object(&crate::GixRepo::open(&root).expect("open"), oid);
+        assert!(has(oid).expect("loose"));
+        assert!(!has(gone).expect("gone"));
+
+        let damage = |file: &std::path::Path| {
+            std::fs::remove_file(file).expect("remove");
+            std::fs::write(file, "damaged").expect("write");
+        };
+        let loose = root.join(format!(".git/objects/{}/{}", &head[..2], &head[2..]));
+        let good = std::fs::read(&loose).expect("read");
+        damage(&loose);
+        assert!(has(oid).is_err());
+        std::fs::write(&loose, good).expect("write");
+
+        let _ = git_capture(&root, &["gc", "-q", "--prune=now"]);
+        assert!(!loose.exists());
+        assert!(has(oid).expect("packed"));
+        assert!(!has(gone).expect("gone"));
+        for kind in ["idx", "pack"] {
+            let packs = std::fs::read_dir(root.join(".git/objects/pack")).expect("packs");
+            let mut files = packs.map(|file| file.expect("file").path());
+            let file = files.find(|f| f.extension().is_some_and(|e| e == kind));
+            let file = file.expect("pack");
+            let good = std::fs::read(&file).expect("read");
+            damage(&file);
+            assert!(has(oid).is_err(), "{kind}");
+            std::fs::remove_file(&file).expect("remove");
+            std::fs::write(&file, good).expect("write");
+        }
+        assert!(has(oid).expect("packed"));
+    }
 }
 
 #[cfg(test)]

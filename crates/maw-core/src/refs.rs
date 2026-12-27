@@ -12,6 +12,8 @@
 //! │   └── current       ← OID of the current epoch commit
 //! ├── head/
 //! │   └── <workspace>   ← latest operation OID for each workspace (Phase 2+)
+//! ├── conflicts/
+//! │   └── <commit>      ← what it and the commits below were made from (bn-1c0yx)
 //! └── ws/
 //!     └── <workspace>   ← materialized workspace state commit (Level 1 compat)
 //! ```
@@ -156,6 +158,10 @@ pub fn keep_last_commit(
     }
     .map_err(|e| map_git_error(&state_ref, &e))
 }
+
+/// Prefix for the refs that keep what replayed commits were made from
+/// (bn-1c0yx): `<prefix><the last one of these commits>`.
+pub const CONFLICTS_PREFIX: &str = "refs/manifold/conflicts/";
 
 /// Prefix for pinned recovery refs belonging to workspace `name`.
 ///

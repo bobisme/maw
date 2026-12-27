@@ -141,10 +141,13 @@ fn sync_new_conflict_prints_warning_to_stdout_and_stderr_and_exits_zero() {
 fn sync_residual_conflict_prints_warning_to_stdout_and_stderr_and_exits_zero() {
     let repo = TestRepo::new();
     setup_committed_conflict_via_sync(&repo);
+    repo.add_file("b", "more.txt", "more\n");
+    repo.git_in_workspace("b", &["add", "-A"]);
+    repo.git_in_workspace("b", &["commit", "-qm", "on top of the conflict"]);
     advance_epoch_without_touching_b(&repo);
 
-    // b is behind again, but its conflict is still open: the sync does not
-    // replay the markers (bn-1gy5s), and must be loud about it.
+    // b is behind again, but has a commit on top of its open conflict: the sync
+    // does not replay the markers (bn-1gy5s), and must be loud about it.
     let before = (repo.workspace_head("b"), repo.read_file("b", "shared.txt"));
     let out = repo.maw_raw(&["ws", "sync", "b"]);
     assert_eq!(

@@ -118,7 +118,8 @@ maw ws sync <name> --undo      # back to before that sync; nothing is lost
 
 If your commits conflict with main, every `maw exec <name> -- ...` prints a line
 that starts with `CONFLICT:` until you resolve it. It names the files and the
-command to run.
+command to run. You can sync again with the conflict open: it is then the one with
+main as it is now, or gone if main took its change back.
 
 A merge brings a workspace that is behind up to date first. It refuses, with
 nothing changed, if that conflicts or if the workspace has uncommitted changes.
