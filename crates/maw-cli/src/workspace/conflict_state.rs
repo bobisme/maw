@@ -22,9 +22,12 @@
 //! This module is the single helper all readers now consult. The rules:
 //!
 //! 1. A sidecar entry is only a GENUINE conflict if there is still evidence
-//!    in the workspace: conflict markers on a sidecar-listed path
-//!    (committed or dirty — `find_conflicted_files_filtered`, bn-3oau), or a
-//!    tool-authored placeholder blob in HEAD (bn-28d1).
+//!    in the workspace: the file itself, in HEAD or on disk, has a marker as a
+//!    sync writes it, other conflict text that its base does not have, or a
+//!    tool-authored header
+//!    (bn-3oau, bn-28d1). The file is read; whether some scan of the
+//!    workspace finds it says nothing (bn-21c4l). A file that cannot be read
+//!    counts as evidence.
 //! 2. Sidecar-with-no-remaining-evidence = RESOLVED (a manual resolution was
 //!    committed). The stale sidecar is cleared on the spot (best-effort) so
 //!    no follow-up `maw ws sync` is ever required.
@@ -41,7 +44,7 @@
 //! `resolve.rs`; it concerns uncommitted state in the merge TARGET, not the
 //! recorded conflict metadata this helper arbitrates.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
@@ -212,6 +215,150 @@ fn head_placeholder_paths(root: &Path, ws_path: &Path) -> Result<Option<Vec<Path
     )?))
 }
 
+/// The versions of a workspace's files that tell whether a conflict is open.
+struct Files<'a> {
+    repo: maw_git::GixRepo,
+    ws_name: &'a str,
+    ws_path: &'a Path,
+    head: maw_git::GitOid,
+    /// What the workspace is based on. `None` if that is not known; then every
+    /// marker counts.
+    base: Option<maw_git::GitOid>,
+}
+
+impl<'a> Files<'a> {
+    fn open(root: &Path, ws_name: &'a str, ws_path: &'a Path) -> Result<Self> {
+        let repo = maw_git::GixRepo::open(ws_path)?;
+        let head = repo.rev_parse("HEAD")?;
+        let base = maw_core::refs::read_ref(root, &maw_core::refs::workspace_epoch_ref(ws_name))
+            .ok()
+            .flatten()
+            .and_then(|oid| oid.as_str().parse().ok());
+        Ok(Self {
+            repo,
+            ws_name,
+            ws_path,
+            head,
+            base,
+        })
+    }
+
+    /// Whether the file still has a conflict in it, in HEAD or on disk.
+    fn is_open(&self, path: &Path) -> bool {
+        let base = self
+            .base
+            .and_then(|base| self.committed(base, path).ok().flatten())
+            .unwrap_or_default();
+        let is_conflict = |file: Result<Option<Vec<u8>>>| {
+            file.map_or(true, |bytes| {
+                bytes.is_some_and(|b| has_conflict(&b, &base, self.ws_name))
+            })
+        };
+        is_conflict(self.committed(self.head, path)) || is_conflict(self.on_disk(path))
+    }
+
+    fn committed(&self, commit: maw_git::GitOid, path: &Path) -> Result<Option<Vec<u8>>> {
+        let path = path
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("not UTF-8: {}", path.display()))?;
+        let blob = self.repo.read_blob_at_path(commit, path)?;
+        Ok(blob.map(|(_mode, _oid, bytes)| bytes))
+    }
+
+    fn on_disk(&self, path: &Path) -> Result<Option<Vec<u8>>> {
+        use std::io::ErrorKind;
+        let path = self.ws_path.join(path);
+        let read = path
+            .symlink_metadata()
+            .and_then(|meta| meta.is_file().then(|| std::fs::read(&path)).transpose());
+        match read {
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+                Ok(None)
+            }
+            read => Ok(read?),
+        }
+    }
+}
+
+/// Whether `file` has a header that maw wrote, or conflict text that is not its
+/// content.
+///
+/// Text with a marker as maw writes them for `ws_name` never counts as content:
+/// nobody can tell it from what a sync wrote. Other conflict text does, such as
+/// in a test of a merge tool, if `base`, the version of main, has the very same,
+/// from the first marker to the last and as often.
+fn has_conflict(file: &[u8], base: &[u8], ws_name: &str) -> bool {
+    if maw_core::merge::materialize::is_tool_placeholder_blob(file) {
+        return true;
+    }
+    let mut known: HashMap<&[u8], usize> = HashMap::new();
+    for text in conflict_texts(base) {
+        *known.entry(text).or_default() += 1;
+    }
+    conflict_texts(file).into_iter().any(|text| {
+        let is_known = match known.get_mut(text) {
+            Some(left @ 1..) => {
+                *left -= 1;
+                true
+            }
+            _ => false,
+        };
+        !is_known || has_marker_of_maw(text, ws_name)
+    })
+}
+
+/// Whether one of the lines is a marker as a sync of `ws_name` writes it.
+pub fn has_marker_of_maw(text: &[u8], ws_name: &str) -> bool {
+    text.split(|b| *b == b'\n').any(|line| {
+        let line = line.trim_ascii_end();
+        line == b"||||||| base"
+            || is_closing_marker_of_maw(line)
+            || line
+                .strip_prefix(b"<<<<<<< ")
+                .is_some_and(|side| side == b"epoch (current)" || side == ws_name.as_bytes())
+    })
+}
+
+/// The parts of a file that are, or can be the rest of, a conflict. They do not
+/// overlap.
+///
+/// - `<<<<<<<` up to the `>>>>>>>` after it. If that is missing, up to the next
+///   `<<<<<<<` or the end.
+/// - Without a `<<<<<<<` before: everything up to a base or closing marker as maw
+///   writes them. Others can be something else (`>>>>>>>` is also a quoted mail,
+///   `=======` a heading).
+fn conflict_texts(file: &[u8]) -> Vec<&[u8]> {
+    let mut texts = Vec::new();
+    // Where the text that is not in `texts` begins, and whether with `<<<<<<<`.
+    let (mut start, mut is_open) = (0, false);
+    let mut end = 0;
+    for line in file.split_inclusive(|b| *b == b'\n') {
+        let line_start = end;
+        end += line.len();
+        let line = line.trim_ascii_end();
+        if line.starts_with(b"<<<<<<<") {
+            if is_open {
+                texts.push(&file[start..line_start]);
+            }
+            (start, is_open) = (line_start, true);
+        } else if (is_open && line.starts_with(b">>>>>>>"))
+            || (!is_open && (line == b"||||||| base" || is_closing_marker_of_maw(line)))
+        {
+            texts.push(&file[start..end]);
+            (start, is_open) = (end, false);
+        }
+    }
+    if is_open {
+        texts.push(&file[start..]);
+    }
+    texts
+}
+
+fn is_closing_marker_of_maw(line: &[u8]) -> bool {
+    line == b">>>>>>> epoch"
+        || (line.starts_with(b">>>>>>> ") && line.ends_with(b" (workspace changes)"))
+}
+
 fn compute(
     root: &Path,
     ws_name: &str,
@@ -254,19 +401,16 @@ fn compute(
     // Verify the sidecar against reality: do the recorded paths still carry
     // operation-introduced conflict markers (committed or dirty)?
     let tracked: BTreeSet<PathBuf> = state.recorded_paths.iter().cloned().collect();
-    let marker_evidence = super::resolve::find_conflicted_files_filtered(ws_path, Some(&tracked))?;
 
     // A failed HEAD scan means we cannot distinguish a committed placeholder
     // from a committed manual resolution. Fail closed and retain every entry.
-    if let Some(placeholders) = &head_scan {
-        let mut evidence: BTreeSet<PathBuf> = marker_evidence.into_iter().collect();
-        evidence.extend(
-            placeholders
-                .iter()
-                .filter(|path| tracked.contains(*path))
-                .cloned(),
-        );
-        let surviving: BTreeSet<PathBuf> = tracked.intersection(&evidence).cloned().collect();
+    if head_scan.is_some() {
+        let files = Files::open(root, ws_name, ws_path)?;
+        let surviving: BTreeSet<PathBuf> = tracked
+            .iter()
+            .filter(|path| files.is_open(path))
+            .cloned()
+            .collect();
 
         if surviving.len() < tracked.len() {
             // Best-effort persistence: read paths still return the verified
@@ -280,4 +424,87 @@ fn compute(
     }
 
     Ok(state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{conflict_texts, has_conflict};
+
+    /// What a sync writes for one conflict, without the header.
+    const BLOCK: &str = "<<<<<<< epoch (current)\none\n||||||| base\n5\n=======\nside\n>>>>>>> side (workspace changes)\n";
+
+    fn check(file: &str, base: &str) -> bool {
+        has_conflict(file.as_bytes(), base.as_bytes(), "side")
+    }
+
+    #[test]
+    fn a_header_of_maw_is_a_conflict() {
+        for header in [
+            "# structured conflict at a\n",
+            "// BINARY CONFLICT at a b\n",
+            "# add/add conflict at a\n",
+            "# modify/delete conflict at a\n",
+        ] {
+            assert!(check(header, ""), "{header}");
+            assert!(check(header, header), "{header}");
+        }
+    }
+
+    /// Only what the base has, all of it and as often, is content of the file.
+    #[test]
+    fn conflict_text_that_the_base_does_not_have_is_a_conflict() {
+        let own = "<<<<<<< a\n1\n=======\n2\n>>>>>>> b\n";
+        assert!(!check("a <<<<<<< b\nTitle\n=======\n", ""));
+        assert!(!check("", BLOCK));
+        assert!(check(own, ""));
+        assert!(!check(own, own));
+        assert!(!check(&format!("x\n{own}y\n"), &format!("y\n{own}x\n")));
+        assert!(check(&format!("{own}{own}"), own), "once more");
+        assert!(!check(&format!("{own}{own}"), &format!("{own}{own}")));
+        assert!(check(&own.replace("=======\n", ""), own), "a part of it");
+        assert!(!check(own, &format!("{BLOCK}{own}")));
+    }
+
+    /// Nothing in the base hides what a sync wrote: not the same markers, and
+    /// not the very same conflict.
+    #[test]
+    fn what_a_sync_writes_never_passes_as_content() {
+        let of_a_deleted_file = BLOCK.replace("epoch (current)", "side");
+        for block in [BLOCK, &of_a_deleted_file] {
+            let lines: Vec<&str> = block.split_inclusive('\n').collect();
+            // Every rest of the conflict that has a marker of its own.
+            for from in 0..lines.len() {
+                for to in from + 1..=lines.len() {
+                    let rest = lines[from..to].concat();
+                    let has_marker = [0, 2, 6].iter().any(|m| (from..to).contains(m));
+                    let file = format!("1\n{rest}9\n");
+                    for base in ["", block, &rest, &file, &format!("{file}{file}")] {
+                        assert_eq!(check(&file, base), has_marker, "{file}\n---\n{base}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn what_only_looks_like_the_end_of_a_conflict_is_none() {
+        for line in [">>>>>>> quoted mail", ">>>>>>>", "||||||| x", "======="] {
+            assert!(!check(&format!("a\n{line}\nb\n"), ""), "{line}");
+        }
+        for line in [">>>>>>> epoch", ">>>>>>> w (workspace changes)\r"] {
+            assert!(check(&format!("a\n{line}\nb\n"), ""), "{line}");
+        }
+    }
+
+    /// Any order takes time in proportion to the size: with one comparison for
+    /// each pair of markers this would take minutes.
+    #[test]
+    fn many_markers_are_no_problem() {
+        let line = |n: usize| format!("<<<<<<< fixture-{n:06}\n");
+        let base: String = (0..200_000).map(line).collect();
+        let reversed: String = (0..200_000).rev().map(line).collect();
+        assert_eq!(conflict_texts(base.as_bytes()).len(), 200_000);
+        assert!(!check(&reversed, &base));
+        assert!(check(&(reversed + &line(0)), &base));
+    }
 }

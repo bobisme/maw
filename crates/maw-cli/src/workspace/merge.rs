@@ -3632,7 +3632,7 @@ fn refuse_open_conflicts(
         let header_fix = if unique_prefixes.len() == 1 {
             let prefix = unique_prefixes.iter().next().copied().unwrap_or("#");
             format!(
-                "Delete the leading '{prefix}' header lines (\"{prefix} structured conflict at ...\" and its metadata lines)"
+                "Delete the leading '{prefix}' header lines (\"{prefix} structured conflict at ...\" or similar, and its metadata lines)"
             )
         } else {
             "Delete the leading maw header lines using each file's displayed comment prefix"
@@ -3656,7 +3656,7 @@ fn refuse_open_conflicts(
             && !state
                 .recorded_paths
                 .iter()
-                .any(|path| has_maw_markers(ws_path, path));
+                .any(|path| has_maw_markers(ws_name, ws_path, path));
         if !(force && only_looks_like_it) {
             let unresolved = state.unresolved_paths();
             let file_list = unresolved
@@ -3712,16 +3712,10 @@ fn refuse_open_conflicts(
     Ok(())
 }
 
-/// Whether the file at `path`, on disk or in HEAD, has a conflict marker with
-/// one of the labels maw writes. An unreadable file counts as one that has.
-fn has_maw_markers(ws_path: &Path, path: &Path) -> bool {
-    let marked = |bytes: &[u8]| {
-        bytes.split(|b| *b == b'\n').any(|line| {
-            line.starts_with(b"<<<<<<< epoch")
-                || line.starts_with(b">>>>>>> epoch")
-                || (line.starts_with(b">>>>>>> ") && line.ends_with(b" (workspace changes)"))
-        })
-    };
+/// Whether the file at `path`, on disk or in HEAD, has a conflict marker as maw
+/// writes it. An unreadable file counts as one that has.
+fn has_maw_markers(ws_name: &str, ws_path: &Path, path: &Path) -> bool {
+    let marked = |bytes: &[u8]| super::conflict_state::has_marker_of_maw(bytes, ws_name);
     let on_disk = match std::fs::read(ws_path.join(path)) {
         Ok(bytes) => marked(&bytes),
         Err(e) => e.kind() != io::ErrorKind::NotFound,

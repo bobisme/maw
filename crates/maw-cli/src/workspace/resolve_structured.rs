@@ -471,8 +471,6 @@ fn first_blank_line_end(content: &[u8]) -> Option<usize> {
 
 fn begins_with_known_header(content: &[u8]) -> bool {
     maw_core::merge::materialize::is_tool_placeholder_blob(content)
-        || content.starts_with(b"# add/add conflict at ")
-        || content.starts_with(b"# modify/delete conflict at ")
 }
 
 fn header_first_line_matches_path(content: &[u8], path: &Path) -> bool {

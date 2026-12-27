@@ -339,6 +339,10 @@ pub fn header_prefix_of_blob(content: &[u8]) -> Option<&'static str> {
 ///   text-conflict stub produced by `render_content_conflict`.
 /// * `<prefix> BINARY CONFLICT at <path> — …\n` — first line of the
 ///   binary-conflict stub produced by `render_binary_content_conflict`.
+/// * `# add/add conflict at <path>\n` and
+///   `# modify/delete conflict at <path>\n` — first lines of what
+///   `render_add_add_conflict` and `render_modify_delete_conflict` produce,
+///   always with `#` (bn-21c4l).
 ///
 /// where `<prefix>` is whatever [`header_prefix_for`] returns for the
 /// conflicted path — historically always `#`, now comment-syntax-aware
@@ -365,6 +369,8 @@ pub const TOOL_PLACEHOLDER_PREFIXES: &[&[u8]] = &[
     b"# BINARY CONFLICT at ",
     b"// BINARY CONFLICT at ",
     b"-- BINARY CONFLICT at ",
+    b"# add/add conflict at ",
+    b"# modify/delete conflict at ",
 ];
 
 /// Return `true` if `content` starts with any byte sequence in
@@ -1421,6 +1427,58 @@ mod tests {
                 TOOL_PLACEHOLDER_PREFIXES.contains(&binary.as_bytes()),
                 "TOOL_PLACEHOLDER_PREFIXES missing BINARY CONFLICT form for `{prefix}`"
             );
+        }
+    }
+
+    /// Whatever kind of conflict there is, the merge gate knows its text.
+    #[test]
+    fn every_rendered_conflict_is_a_placeholder() {
+        let fx = Fx::new();
+        let file_id = FileId::new(1);
+        for bytes in [&b"text\n"[..], b"\0binary"] {
+            let side = |name: &str, more: &[u8]| side(name, fx.blob(&[bytes, more].concat()));
+            for path in ["a.txt", "a.rs", "a.sql"].map(PathBuf::from) {
+                let kinds = [
+                    Conflict::Content {
+                        path: path.clone(),
+                        file_id,
+                        base: Some(fx.blob(bytes)),
+                        sides: vec![side("epoch", b"1"), side("a", b"2")],
+                        atoms: Vec::new(),
+                    },
+                    Conflict::Content {
+                        path: path.clone(),
+                        file_id,
+                        base: None,
+                        sides: vec![side("epoch", b"1"), side("a", b"2")],
+                        atoms: Vec::new(),
+                    },
+                    Conflict::AddAdd {
+                        path: path.clone(),
+                        sides: vec![side("epoch", b"1"), side("a", b"2")],
+                    },
+                    Conflict::ModifyDelete {
+                        path: path.clone(),
+                        file_id,
+                        modifier: side("a", b"1"),
+                        deleter: side("epoch", b""),
+                        modified_content: side("a", b"1").content,
+                        rename_hint: None,
+                        df_hint: None,
+                    },
+                ];
+                for conflict in kinds {
+                    let what = format!("{conflict:?}");
+                    let mut tree = ConflictTree::new(epoch());
+                    tree.conflicts.insert(path.clone(), conflict);
+                    let out = materialize(&tree, fx.repo.as_ref()).expect("materialize");
+                    let Some(FinalEntry::Rendered { content, .. }) = out.entries.get(&path) else {
+                        panic!("not rendered: {what}");
+                    };
+                    assert!(is_tool_placeholder_blob(content), "{what}");
+                    assert!(placeholder_blob_has_markers(content), "{what}");
+                }
+            }
         }
     }
 

@@ -1570,9 +1570,9 @@ fn run_diff_and_collect_marker_files(
 fn resolve_workspace_base_ref(ws_path: &Path) -> Option<String> {
     let ws_name = ws_path.file_name()?.to_str()?;
 
-    // Walk up to the repo root to run ref queries against the common git dir.
-    let repo_root = ws_path.parent()?.parent()?;
-    let repo = maw_git::GixRepo::open(repo_root).ok()?;
+    // The refs are those of the repository, whichever worktree asks (bn-21c4l:
+    // two directories up is `.maw` in the consolidated layout, no repository).
+    let repo = maw_git::GixRepo::open(ws_path).ok()?;
 
     for candidate in [
         format!("refs/manifold/epoch/ws/{ws_name}"),
