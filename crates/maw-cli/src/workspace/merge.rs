@@ -2633,7 +2633,7 @@ pub fn show_conflicts(workspaces: &[String], format: OutputFormat) -> Result<()>
                         // older conflict (bn-1c0yx).
                         let main = epoch.as_str().parse()?;
                         if let Some((base, original)) =
-                            super::sync::links::original_of_head(ws_path, main)?
+                            super::sync::links::own_version_of_head(ws_id.as_str(), ws_path, main)?
                         {
                             let base = EpochId::new(&base.to_string())?;
                             let original = GitOid::new(&original.to_string())?;
@@ -3283,7 +3283,7 @@ fn replace_open_conflicts(
 ) -> Result<Option<BehindSource>> {
     let state = super::conflict_state::effective_conflict_state(root, ws_id.as_str(), ws_path)?;
     let open = state.unresolved_paths();
-    if open.is_empty() || !super::sync::links::can_replace(ws_path, &open) {
+    if open.is_empty() || !super::sync::links::can_replace(root, ws_id.as_str(), ws_path, &open) {
         return Ok(None);
     }
     let Some(source) = replay_if_behind(root, ws_id, ws_path, epoch, lock)? else {

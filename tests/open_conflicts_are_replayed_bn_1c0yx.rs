@@ -139,6 +139,15 @@ impl Fixture {
         self.maw_ok(&["ws", "sync", "twin", "--undo"]);
     }
 
+    /// The same new commit in `side`, which can have an open conflict, and in
+    /// `twin`, which has not been synced.
+    fn commit_on_top(&self, path: &str, content: Option<&str>) {
+        for ws in ["side", "twin"] {
+            self.write(ws, path, content);
+            self.commit(ws, &format!("on top: {path}"));
+        }
+    }
+
     /// The refs that keep the original commits.
     fn tables(&self) -> Vec<String> {
         let refs = [
@@ -293,7 +302,8 @@ fn a_conflict_that_main_takes_back_is_gone() {
     }
 }
 
-/// Every kind of conflict, for every kind of change that main makes next.
+/// Every kind of conflict, for every kind of change that main makes next, without
+/// and with a commit on top.
 #[test]
 fn every_kind_of_conflict_is_replayed() {
     let versions: [Option<&str>; 4] = [Some("5"), Some("x"), Some("\0binary"), None];
@@ -304,22 +314,27 @@ fn every_kind_of_conflict_is_replayed() {
                 if side == Some("5") || first == Some("5") || side == first || then == first {
                     continue;
                 }
-                let what = format!("side {side:?}, main {first:?}, then {then:?}");
-                let f = Fixture::empty(Layout::Consolidated);
-                f.write("side", "a.txt", content(side).as_deref());
-                f.commit("side", "side");
-                f.twin();
-                f.main_has("a.txt", content(first).as_deref());
-                f.sync("side");
-                assert!(f.conflicted("side"), "{what}");
-                f.main_has("a.txt", content(then).as_deref());
-                f.sync("side");
-                let agree = then == Some("5") || then == side;
-                assert_eq!(f.conflicted("side"), !agree, "{what}");
-                if then == Some("5") {
-                    assert_eq!(f.read("side", "a.txt"), content(side), "{what}");
+                for on_top in [false, true] {
+                    let what = format!("side {side:?}, main {first:?}, then {then:?}, {on_top}");
+                    let f = Fixture::empty(Layout::Consolidated);
+                    f.write("side", "a.txt", content(side).as_deref());
+                    f.commit("side", "side");
+                    f.twin();
+                    f.main_has("a.txt", content(first).as_deref());
+                    f.sync("side");
+                    assert!(f.conflicted("side"), "{what}");
+                    if on_top {
+                        f.commit_on_top("more.txt", Some("more\n"));
+                    }
+                    f.main_has("a.txt", content(then).as_deref());
+                    f.sync("side");
+                    let agree = then == Some("5") || then == side;
+                    assert_eq!(f.conflicted("side"), !agree, "{what}");
+                    if then == Some("5") {
+                        assert_eq!(f.read("side", "a.txt"), content(side), "{what}");
+                    }
+                    f.is_as_after_one_sync(&what);
                 }
-                f.is_as_after_one_sync(&what);
             }
         }
     }
@@ -365,18 +380,209 @@ fn a_resolution_survives_later_syncs() {
     });
 }
 
-/// A commit on top that leaves the conflict, or a part of it, open: nothing
-/// moves until it is resolved. Then it goes on.
+/// bn-2n1lm: commits on top of an open conflict, before and between syncs. The
+/// workspace is as if it had made all of them first and then synced once.
 #[test]
-fn a_conflict_below_a_commit_has_to_be_resolved_first() {
-    type OnTop = fn(&Fixture);
-    let cases: [(&str, OnTop); 6] = [
-        ("another file", |f| {
-            f.write("side", "more.txt", Some("more\n"));
-            f.commit("side", "on top");
+fn commits_on_top_of_an_open_conflict_are_replayed() {
+    both(|f| {
+        f.main_has("a.txt", Some(&text("one")));
+        f.sync("side");
+        f.commit_on_top("more.txt", Some("more\n"));
+        f.commit_on_top("dir/new.txt", Some("new\n"));
+        let steps = [("two", "a.txt"), ("x", "b.txt"), ("three", "a.txt")];
+        for (n, (step, file)) in steps.into_iter().enumerate() {
+            f.main_has(file, Some(&text(step)));
+            let said = f.maw_ok(&["exec", "side", "--", "true"]);
+            assert!(said.contains("CONFLICT: 1 file(s)"), "{step}: {said}");
+            let since = format!("since {} merges ago", n + 2);
+            assert!(said.contains(&since), "{step}: {said}");
+            f.is_not_merged();
+            f.sync("side");
+            let a = f.read("side", "a.txt").expect("a.txt");
+            assert_eq!(markers(&a), 1, "{step}: {a}");
+            assert!(a.contains("side 2"), "{step}: {a}");
+            assert!(f.conflicted("side"), "{step}");
+            f.is_not_merged();
+            f.is_as_after_one_sync(step);
+            f.commit_on_top("more.txt", Some(&format!("more after {step}\n")));
+            f.forget();
+        }
+        assert_eq!(f.trees("side").len(), 2 + 2 + 3);
+
+        f.main_has("a.txt", Some(&text("5")));
+        let said = f.maw_ok(&["exec", "side", "--", "git", "status"]);
+        assert!(said.contains("No longer in conflict with main"), "{said}");
+        assert_eq!(f.read("side", "a.txt"), Some(text("side 2")));
+        assert!(!f.conflicted("side"));
+        f.is_as_after_one_sync("main is back");
+        f.maw_ok(&["ws", "merge", "side", "--message", "side"]);
+        let main = |file: &str| git_ok(&f.root, &["show", &format!("main:{file}")]);
+        assert_eq!(main("a.txt"), text("side 2"));
+        assert_eq!(main("b.txt"), text("x"));
+        assert_eq!(main("more.txt"), "more after three\n");
+        assert_eq!(main("dir/new.txt"), "new\n");
+    });
+}
+
+/// What a commit on top does to files that main changes before and after it, and
+/// takes back, while another file has the conflict: what it does without that.
+#[test]
+fn a_commit_on_top_merges_with_main_as_ever() {
+    type Change = fn(&Fixture, &str);
+    let changes: [(&str, Change); 6] = [
+        ("edit", |f, ws| {
+            let b = f.read(ws, "b.txt").expect("b.txt");
+            f.write(ws, "b.txt", Some(&b.replace("1\n2\n", "1\ntop\n")));
         }),
-        ("one of two files", |f| {
-            f.write("side", "a.txt", Some(&text("resolved")));
+        ("delete", |f, ws| f.write(ws, "b.txt", None)),
+        ("rename", |f, ws| {
+            let dir = f.repo.workspace_path(ws);
+            git_ok(&dir, &["mv", "b.txt", "moved.txt"]);
+        }),
+        ("rename and edit", |f, ws| {
+            let dir = f.repo.workspace_path(ws);
+            git_ok(&dir, &["mv", "b.txt", "moved.txt"]);
+            let b = f.read(ws, "moved.txt").expect("moved.txt");
+            f.write(ws, "moved.txt", Some(&b.replace("1\n2\n", "1\ntop\n")));
+        }),
+        ("merge main", |f, ws| {
+            if ws == "side" {
+                f.main_has("branch.txt", Some("main has it\n"));
+                f.main_has("b.txt", Some(&text("second")));
+            }
+            let dir = f.repo.workspace_path(ws);
+            git_ok(&dir, &["merge", "-q", "--no-ff", "--no-commit", "main"]);
+            f.write(ws, "with_main.txt", Some("on top\n"));
+        }),
+        ("merge a branch", |f, ws| {
+            let dir = f.repo.workspace_path(ws);
+            let merge = ["merge", "-q", "--no-ff", "--no-commit", "branch"];
+            git_ok(&dir, &merge);
+        }),
+    ];
+    for (what, change) in changes {
+        for then in [Some("then"), Some("b"), None] {
+            let what = format!("{what}, then main {then:?}");
+            let f = Fixture::new(Layout::Consolidated);
+            git_ok(&f.root, &["branch", "branch", "main"]);
+            f.maw_ok(&["ws", "create", "third", "--from", "main"]);
+            f.write("third", "branch.txt", Some("branch\n"));
+            f.commit("third", "in a branch");
+            let branch = f.head("third");
+            git_ok(&f.root, &["branch", "-f", "branch", &branch]);
+
+            f.main_has("a.txt", Some(&text("one")));
+            f.sync("side");
+            f.main_has("b.txt", Some(&text("first")));
+            f.sync("side");
+            // The same change in a workspace without a conflict.
+            f.maw_ok(&["ws", "create", "plain", "--from", "main"]);
+            for ws in ["side", "plain"] {
+                change(&f, ws);
+                f.commit(ws, "on top");
+            }
+            f.main_has("b.txt", then.map(text).as_deref());
+            f.main_has("a.txt", Some(&text("two")));
+            f.sync("side");
+            f.sync("plain");
+            let a = f.read("side", "a.txt").expect("a.txt");
+            assert_eq!(markers(&a), 1, "{what}: {a}");
+            assert!(a.contains("two") && a.contains("side 2"), "{what}: {a}");
+            for file in ["b.txt", "moved.txt", "branch.txt", "with_main.txt"] {
+                let plain = f.read("plain", file).map(|c| c.replace("plain", "side"));
+                assert_eq!(f.read("side", file), plain, "{what}: {file}");
+            }
+            assert_eq!(f.read("side", "mine.txt").as_deref(), Some("mine\n"));
+            git_ok(&f.repo.workspace_path("side"), &["diff", "--quiet", "HEAD"]);
+        }
+    }
+}
+
+/// Resolving one file of two is a commit on top as well.
+#[test]
+fn one_of_two_conflicts_is_resolved() {
+    for layout in Layout::ALL {
+        let f = Fixture::empty(layout);
+        for file in ["a.txt", "b.txt"] {
+            f.write("side", file, Some(&text(&format!("side {file}"))));
+        }
+        f.commit("side", "side");
+        f.main_has("a.txt", Some(&text("one")));
+        f.main_has("b.txt", Some(&text("one b")));
+        f.sync("side");
+        f.write("side", "b.txt", Some(&text("resolved")));
+        f.commit("side", "resolve b.txt");
+
+        f.main_has("a.txt", Some(&text("two")));
+        f.sync("side");
+        assert_eq!(f.read("side", "b.txt"), Some(text("resolved")));
+        let a = f.read("side", "a.txt").expect("a.txt");
+        assert_eq!(markers(&a), 1, "{a}");
+        assert!(a.contains("two") && a.contains("side a.txt"), "{a}");
+
+        // A new conflict of the resolution, and it is like any other.
+        f.main_has("b.txt", Some(&text("two b")));
+        f.sync("side");
+        let b = f.read("side", "b.txt").expect("b.txt");
+        assert_eq!(markers(&b), 1, "{b}");
+        assert!(b.contains("two b") && b.contains("resolved"), "{b}");
+        assert!(!b.contains("side b.txt"), "{b}");
+
+        let before = f.head("side");
+        f.main_has("b.txt", Some(&text("one b")));
+        f.sync("side");
+        assert_eq!(f.read("side", "b.txt"), Some(text("resolved")));
+        f.maw_ok(&["ws", "sync", "side", "--undo"]);
+        assert_eq!(f.head("side"), before);
+        assert_eq!(f.read("side", "b.txt").as_deref(), Some(b.as_str()));
+        f.sync("side");
+        f.maw_ok(&["ws", "resolve", "side", "--keep", "side"]);
+        assert_eq!(f.read("side", "a.txt"), Some(text("side a.txt")));
+        assert_eq!(f.read("side", "b.txt"), Some(text("resolved")));
+        f.maw_ok(&["ws", "merge", "side", "--message", "side"]);
+        let main = |file: &str| git_ok(&f.root, &["show", &format!("main:{file}")]);
+        assert_eq!(main("a.txt"), text("side a.txt"));
+        assert_eq!(main("b.txt"), text("resolved"));
+    }
+}
+
+/// Before the sync, a conflict is shown with the version of the workspace, also
+/// if HEAD has the text of an older one.
+#[test]
+fn a_conflict_below_a_commit_is_shown_with_both_versions() {
+    both(|f| {
+        f.main_has("a.txt", Some(&text("one")));
+        f.sync("side");
+        for (n, step) in ["two", "three"].into_iter().enumerate() {
+            f.commit_on_top("more.txt", Some(&format!("more {n}\n")));
+            f.main_has("a.txt", Some(&text(step)));
+            for args in [
+                &["ws", "conflicts", "side"][..],
+                &["ws", "conflicts", "side", "--format", "json"],
+                &["ws", "merge", "side", "--check"],
+                &["ws", "merge", "side", "--check", "--format", "json"],
+            ] {
+                let (_, said) = f.maw(args);
+                assert!(said.contains("a.txt"), "{args:?}: {said}");
+                assert!(!said.contains("structured conflict"), "{args:?}: {said}");
+                assert!(!said.contains("<<<<<<<"), "{args:?}: {said}");
+            }
+            let (_, said) = f.maw(&["ws", "conflicts", "side"]);
+            assert!(said.contains("side 2") && said.contains(step), "{said}");
+            f.sync("side");
+        }
+    });
+}
+
+/// A commit on top that changes a file with a conflict and leaves it open:
+/// nothing moves until it is resolved. Then it goes on.
+#[test]
+fn a_half_resolved_file_has_to_be_resolved_first() {
+    type OnTop = fn(&Fixture);
+    let cases: [(&str, OnTop); 5] = [
+        ("another line of the file", |f| {
+            let a = f.read("side", "a.txt").expect("a.txt");
+            f.write("side", "a.txt", Some(&a.replace("\n9\n", "\nlast\n")));
             f.commit("side", "on top");
         }),
         ("the header only", |f| {

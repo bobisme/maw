@@ -219,6 +219,16 @@ fn random_replays_keep_both_sides_changes() {
     assert!(merges > 0, "no workspace ever merged main");
 }
 
+/// The workspace and main delete a file, and main adds it again. In between, a
+/// commit of the workspace that is not its last had a conflict. So the original
+/// commits are replayed, and main's new file conflicts with the deletion.
+#[test]
+fn a_replay_of_the_original_commits_is_right() {
+    let (judged, violations) = run_seed(90084, &mut 0);
+    assert!(violations.is_empty(), "{}", violations.join("\n"));
+    assert!(judged > 6, "{judged}");
+}
+
 /// The files of a workspace's HEAD. Markers have the name of the workspace.
 fn files_of(dir: &Path, name: &str) -> Vec<String> {
     let list = git_ok(dir, &["ls-tree", "-r", "HEAD"]);
@@ -420,9 +430,18 @@ fn jj_commit(dir: &Path, parent: &str, maw: &Path, commit: &str) -> String {
 
 /// One change without what jj and maw see differently: jj does not follow a
 /// rename, and two edits next to each other are a conflict for only one of them.
-fn plain_change(dir: &Path, rng: &mut Rng, tag: &str) {
-    let path = dir.join(rng.file());
-    if rng.below(5) == 0 && path.exists() {
+///
+/// Only changes a file of `files`, and only deletes one of `may_go`. Returns which.
+fn plain_change(
+    dir: &Path,
+    rng: &mut Rng,
+    tag: &str,
+    files: &[&'static str],
+    may_go: &[&str],
+) -> &'static str {
+    let file = files[usize::try_from(rng.below(files.len() as u64)).expect("small")];
+    let path = dir.join(file);
+    if rng.below(5) == 0 && path.exists() && may_go.contains(&file) {
         std::fs::remove_file(&path).expect("delete");
     } else {
         let old = std::fs::read_to_string(&path).unwrap_or_default();
@@ -437,6 +456,7 @@ fn plain_change(dir: &Path, rng: &mut Rng, tag: &str) {
         std::fs::write(&path, lines.join("\n") + "\n").expect("write");
     }
     commit(dir, tag);
+    file
 }
 
 /// bn-1c0yx: the reference. After each move of main, `maw ws sync` leaves a
@@ -446,7 +466,14 @@ fn plain_change(dir: &Path, rng: &mut Rng, tag: &str) {
 /// second `jj rebase` of the result can lose a change. If main makes the same one
 /// and then takes it back, jj has forgotten that the workspace made it ("same-change
 /// rule" in jj's documentation). maw has not.
-fn run_jj_seed(seed: u64) -> (u64, u64, Vec<String>) {
+///
+/// If `on_top` (bn-2n1lm), the workspace also commits on top of open conflicts:
+/// changes to other files, and resolutions of one of them. From then on jj cannot
+/// start from the original commits, so main deletes nothing there. And a resolution
+/// takes nothing of main back: if main does so too, and a later commit changes the
+/// same place, that is a conflict for maw and git merge, not for jj (bn-2clti).
+#[expect(clippy::too_many_lines, reason = "one history, step by step")]
+fn run_jj_seed(seed: u64, on_top: bool) -> (u64, u64, Vec<String>) {
     let mut rng = Rng(seed);
     let repo = TestRepo::new();
     let body = |i: usize| {
@@ -476,7 +503,7 @@ fn run_jj_seed(seed: u64) -> (u64, u64, Vec<String>) {
     let mut first = None;
     for _ in 0..=rng.below(3) {
         let before = repo.workspace_head("side");
-        plain_change(&side, &mut rng, "side");
+        plain_change(&side, &mut rng, "side", &FILES, &FILES);
         let head = repo.workspace_head("side");
         if head != before {
             tip = jj_commit(reference, &tip, &side, &head);
@@ -486,14 +513,19 @@ fn run_jj_seed(seed: u64) -> (u64, u64, Vec<String>) {
     let first = first.expect("a commit");
 
     let (mut open, mut ended, mut was_open) = (0, 0, false);
+    let main_deletes: &[&str] = if on_top { &[] } else { &FILES };
+    let mut is_on_top = false;
+    let mut log = Vec::new();
     for step in 0..6 {
         repo.maw_ok(&["ws", "sync", "mover"]);
         if rng.below(4) == 0 {
             git_ok(&mover, &["rm", "-rqf", "--ignore-unmatch", "."]);
             git_ok(&mover, &["checkout", &base, "--", "."]);
             commit(&mover, "main: take everything back");
+            log.push("main takes everything back".to_owned());
         } else {
-            plain_change(&mover, &mut rng, "main");
+            let file = plain_change(&mover, &mut rng, "main", &FILES, main_deletes);
+            log.push(format!("main: {file}"));
         }
         let _ = repo.maw_raw(&["ws", "merge", "mover", "--message", "main moves"]);
         let _ = repo.maw_raw(&["ws", "sync", "side"]);
@@ -526,12 +558,64 @@ fn run_jj_seed(seed: u64) -> (u64, u64, Vec<String>) {
             }
         }
         if !wrong.is_empty() {
-            wrong.push(format!("seed {seed}, step {step}"));
+            wrong.push(format!("seed {seed}, step {step}: {}", log.join("; ")));
             return (open, ended, wrong);
         }
-        open += u64::from(!conflicts.is_empty());
-        ended += u64::from(was_open && conflicts.is_empty());
+        open += u64::from(!conflicts.is_empty() && (is_on_top || !on_top));
+        ended += u64::from(was_open && conflicts.is_empty() && (is_on_top || !on_top));
         was_open = !conflicts.is_empty();
+        if on_top && was_open && rng.below(2) == 0 {
+            is_on_top = true;
+            let mut left = conflicts;
+            for _ in 0..=rng.below(2) {
+                let before = repo.workspace_head("side");
+                let file = if rng.below(3) == 0 && !left.is_empty() {
+                    let which = usize::try_from(rng.below(left.len() as u64)).expect("small");
+                    let file = left.swap_remove(which);
+                    let file = FILES.into_iter().find(|f| *f == file).expect("a file");
+                    let main = git_raw(
+                        &side,
+                        &["show", &format!("{}:{file}", repo.current_epoch())],
+                    );
+                    let main = String::from_utf8_lossy(&main.stdout).into_owned();
+                    let mut lines: Vec<String> = main.lines().map(ToOwned::to_owned).collect();
+                    for i in lines.len()..usize::try_from(LINES).expect("small") {
+                        lines.push(format!("resolved {i} in {file}"));
+                    }
+                    let at = usize::try_from(rng.below(3) * 10 + 3).expect("small");
+                    lines[at] = format!("resolved {}", rng.below(1000));
+                    std::fs::write(side.join(file), lines.join("\n") + "\n").expect("write");
+                    commit(&side, "resolve");
+                    log.push(format!("side resolves {file}"));
+                    file
+                } else {
+                    let mut others = FILES.to_vec();
+                    others.retain(|file| !left.contains(file));
+                    let file = plain_change(&side, &mut rng, "top", &others, &FILES[..4]);
+                    log.push(format!("side on top: {file}"));
+                    file
+                };
+                if repo.workspace_head("side") == before {
+                    continue;
+                }
+                jj_ok(reference, &["new", "--quiet", &tip, "-m", "on top"]);
+                let to = reference.join(file);
+                if let Ok(content) = std::fs::read(side.join(file)) {
+                    std::fs::create_dir_all(to.parent().expect("parent")).expect("mkdir");
+                    std::fs::write(&to, content).expect("write");
+                } else {
+                    std::fs::remove_file(&to).expect("delete");
+                }
+                let id = jj_ok(
+                    reference,
+                    &["log", "--no-graph", "-r", "@", "-T", "change_id"],
+                );
+                id.trim().clone_into(&mut tip);
+            }
+        }
+        if is_on_top {
+            continue;
+        }
         let any = format!("conflicts() & {first}::{tip}");
         let any = jj_ok(
             reference,
@@ -544,8 +628,7 @@ fn run_jj_seed(seed: u64) -> (u64, u64, Vec<String>) {
     (open, ended, Vec::new())
 }
 
-#[test]
-fn random_replays_agree_with_jj() {
+fn agrees_with_jj(on_top: bool) {
     if std::process::Command::new("jj")
         .arg("--version")
         .output()
@@ -559,14 +642,26 @@ fn random_replays_agree_with_jj() {
     let (mut open, mut ended) = (0, 0);
     let mut violations = Vec::new();
     for seed in first..first + seeds {
-        let (o, e, wrong) = run_jj_seed(seed);
+        let (o, e, wrong) = run_jj_seed(seed, on_top);
         open += o;
         ended += e;
         violations.extend(wrong);
     }
-    eprintln!("like jj: {open} syncs left a conflict, {ended} ended one, {seeds} seeds");
+    eprintln!(
+        "like jj, on top: {on_top}: {open} syncs left a conflict, {ended} ended one, {seeds} seeds"
+    );
     assert!(violations.is_empty(), "{}", violations.join("\n"));
     assert!(open > 0 && ended > 0, "too few: {open}, {ended}");
+}
+
+#[test]
+fn random_replays_agree_with_jj() {
+    agrees_with_jj(false);
+}
+
+#[test]
+fn random_replays_on_top_of_a_conflict_agree_with_jj() {
+    agrees_with_jj(true);
 }
 
 /// A commit on top of `parent` with exactly these files.

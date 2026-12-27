@@ -1,7 +1,7 @@
 # Conflicts that never nest: replay from the original commits
 
-Design for bn-1c0yx (part of bn-2xsnt). Agreed with Bob on 2026-12-26. Step 1 is
-built: `crates/maw-cli/src/workspace/sync/links.rs`.
+Design for bn-1c0yx (part of bn-2xsnt). Agreed with Bob on 2026-12-26. Steps 1 and
+2 (bn-2n1lm) are built: `crates/maw-cli/src/workspace/sync/links.rs` and `rebase.rs`.
 
 ## The problem
 
@@ -97,13 +97,32 @@ is the main that `c` is based on.
 |---|---|
 | has an entry | replay its source |
 | no entry, and no file with an open conflict from its parent | as today: main `E2` plus what `c` changed since `E1` |
-| no entry, and some files of its parent's open conflict are as they were | step 2: the parent's result, plus what `c` changed in the other files |
+| no entry, and some files of its parent's open conflict are as they were | the parent's result, plus what `c` changed in the other files |
 | no entry, and it changed such a file but left markers in it | refuse (see "Half-resolved files") |
 
-In step 1, only the last commit decides about the last two rows: if it still has
-the conflict, the sync refuses. If it does not, what is below it does not matter for
-the files, and a commit in between can have markers inside markers. It is replayed
-from its original too, so that does not grow.
+Only the last commit decides about the last row. If it is a commit in between, what
+is below the last one does not matter for the files, and it can have markers inside
+markers. It is replayed from its original too, so that does not grow.
+
+**Row 3.** What `c` changed itself is not `c` minus its parent: main may have
+taken back since what the parent's files have of it (bn-1f3ga). It is the difference
+between two replays by row 2, one of the parent S' and one of `c`, both with the
+markers taken for text and both based on `E1`:
+
+    result(c) = result(S)  +  (row2(c) - row2(S'))
+
+What comes of the markers is the same in both, so it is no difference and never gets
+into a result. For a path that differs, the version of `row2(c)` is taken as it is,
+merged with main or in a conflict of its own. If a file that `c` left as the sync
+wrote it is among them after all, the sync refuses.
+
+`c` counts as on top of S' as long as one of the files with a conflict is still, to
+the byte, what the sync wrote. The replay of `c` gets an entry with source `c`. The
+commit S' below that is not in the workspace any more then, but `c` keeps it, and with
+it its own table: the next sync finds the way from `c` to S' to S.
+
+If a merge brought two different open conflicts together, there is no one commit below
+that has both. That is refused like the last row.
 
 The second row is why a resolution survives. A file that somebody resolved to X
 is a normal file on `E1`, so the result is `E2 + (X - E1)`: X, if main did not
@@ -144,10 +163,9 @@ Each is useful by itself and is reviewed by itself.
 
 1. **The links, rows 1 and 2.** An open conflict that nobody has committed on
    top of is synced any number of times. A resolved one is replayed without
-   markers in the commits below it. Commits on top of an open conflict: refused,
-   as today.
-2. **Row 3.** Commits on top of an open conflict.
-3. **Half-resolved files**, if it turns out that people do that.
+   markers in the commits below it. (Built: bn-1c0yx.)
+2. **Row 3.** Commits on top of an open conflict. (Built: bn-2n1lm.)
+3. **Half-resolved files**, if it turns out that people do that (bn-5vqqd).
 
 Then bn-17he1 (old nested markers) and bn-2xei4 (show both changes with their
 commits), which gets simpler: the original commit is known.

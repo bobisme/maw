@@ -16,7 +16,9 @@
 //!    A first-parent delta of a merge also holds what the merge brought in
 //!    from the epoch, and replaying that puts old content over newer.
 //!    A commit that an earlier sync with conflicts made is not replayed. The
-//!    one it was made from is, in its place (see [`super::links`]).
+//!    one it was made from is, in its place (see [`super::links`]). A commit on
+//!    top of an open conflict changes the result of the replay below it by what
+//!    it changed itself ([`on_top_of`]).
 //! 4. After each fold, [`materialize`] the tree to obtain a final
 //!    `(mode, oid_or_content)` per path. Rendered marker blobs are
 //!    written via `GitRepo::write_blob`; the resulting tree is built by
@@ -70,7 +72,7 @@ use maw_git::{self as git, GitRepo, TreeEdit};
 use super::checks::{
     dirty_status_entries, format_dirty_paths, sync_worktree_to_epoch, sync_worktree_to_epoch_quiet,
 };
-use super::links::{Link, Links, Unresolved, file_at};
+use super::links::{Link, Links, OpenConflicts, Unresolved, file_at};
 use super::lock::WorkspaceRebaseLock;
 use crate::workspace::conflict_state::recorded_conflict_paths;
 
@@ -204,6 +206,8 @@ pub struct Replay {
     sanity_flagged_paths: Vec<PathBuf>,
     /// What the replayed commits were made from (bn-1c0yx).
     links: Links,
+    /// Files that have a conflict in `head` as an earlier sync wrote it.
+    pub open_before: std::collections::BTreeSet<PathBuf>,
 }
 
 impl Replay {
@@ -362,8 +366,15 @@ pub fn replay(
         .filter(|c| !in_new_epoch.contains(c))
         .collect();
     let links = Links::read(&repo)?;
-    if let Some(unresolved) = links.unresolved(&repo, ws_name, &commits, old_git)? {
-        return Err(unresolved.into());
+    let unresolved = |commit, paths: std::collections::BTreeSet<PathBuf>| Unresolved {
+        ws_name: ws_name.to_owned(),
+        commit,
+        paths: paths.into_iter().collect(),
+    };
+    let mut conflicts = OpenConflicts::new(&repo, &links, ws_name, new_git, old_git);
+    let open_at_head = conflicts.of(head_git)?;
+    if !open_at_head.edited.is_empty() {
+        return Err(unresolved(head_git, open_at_head.edited).into());
     }
 
     if commits.is_empty() {
@@ -379,6 +390,7 @@ pub fn replay(
             sanity_flagged_steps: 0,
             sanity_flagged_paths: Vec::new(),
             links: Links::default(),
+            open_before: open_at_head.untouched,
         });
     }
 
@@ -419,6 +431,16 @@ pub fn replay(
     let mut made_links = Links::default();
     // The commit replayed before, and whether it was the source of another.
     let mut previous: Option<(git::GitOid, bool)> = None;
+    // bn-2n1lm: the replays that a later commit is on top of, by what was
+    // replayed. `None` until it was.
+    let mut below: std::collections::HashMap<git::GitOid, Option<ConflictTree>> =
+        std::collections::HashMap::new();
+    for commit in commits.iter().rev().copied() {
+        let open = conflicts.of(links.source(commit)?.unwrap_or(commit))?;
+        if let Some(from) = open.from.filter(|_| !open.untouched.is_empty()) {
+            below.insert(links.source(from)?.unwrap_or(from), None);
+        }
+    }
 
     for (i, commit_git) in commits.iter().copied().enumerate() {
         // bn-1c0yx: a commit that maw made in a sync with conflicts is replayed
@@ -428,8 +450,6 @@ pub fn replay(
         let commit_git = source.unwrap_or(commit_git);
         let commit_hex = commit_git.to_string();
         let short_sha = &commit_hex[..std::cmp::min(12, commit_hex.len())];
-        let commit_core = GitOid::new(&commit_hex)
-            .map_err(|e| anyhow::anyhow!("malformed commit OID {commit_hex}: {e}"))?;
         let commit_info = repo_dyn
             .read_commit(commit_git)
             .map_err(|e| anyhow::anyhow!("Failed to read commit {short_sha}: {e}"))?;
@@ -461,7 +481,9 @@ pub fn replay(
         let follows = previous.is_none_or(|(commit, was_source)| {
             was_source == is_source && (!is_source || commit == parent_oids[0])
         });
-        let start_over = parent_oids.len() > 1 || commit_base != base_git || !follows;
+        let open = conflicts.of(commit_git)?;
+        let start_over =
+            parent_oids.len() > 1 || commit_base != base_git || !follows || open.from.is_some();
         previous = Some((commit_git, is_source));
         let diff_from = if start_over {
             if commit_base != base_git {
@@ -475,76 +497,52 @@ pub fn replay(
             parent_oids[0]
         };
 
-        let diff_from_core = GitOid::new(&diff_from.to_string())
-            .map_err(|e| anyhow::anyhow!("malformed parent OID: {e}"))?;
-        let mut commit_patch = diff_patchset(
-            repo_dyn,
-            &diff_from_core,
-            &commit_core,
-            &ws_id,
-            &base_epoch_id,
-            50,
-        )
-        .map_err(|e| anyhow::anyhow!("Failed to extract patchset for {short_sha}: {e}"))?;
-
-        let conflicts_before = state.conflicts.len();
-
-        // Pre-pass: for every Add/Modify in the workspace patch that also hits
-        // a path changed by the epoch (alice's side), install a
-        // `Conflict::Content` on the clean entry so `apply_unilateral_patchset`
-        // enters its conflict-propagation branch. The V1 propagation
-        // replaces-and-collapses, but we `materialize` BEFORE the next fold,
-        // and we inspect the conflicts pre-apply to surface them here.
-        //
-        // This pass may also mutate the patch (e.g. drop `Modified(to)` for
-        // rename pairs that were resolved into a pre-installed clean entry
-        // at `to` — see `promote_overlaps_to_conflicts` for the rationale).
-        let mut sanity_flagged_this_step: Vec<PathBuf> = Vec::new();
-        promote_overlaps_to_conflicts(
-            repo_dyn,
-            &mut state,
-            &mut commit_patch,
-            &epoch_delta,
-            &mut ws_origins,
-            ws_name,
-            &base_epoch_id,
+        let mut conflicts_before = state.conflicts.len();
+        let step = Step {
+            repo: repo_dyn,
+            ws_id: &ws_id,
+            base_epoch_id: &base_epoch_id,
             sanity_cfg,
+            epoch_delta: &epoch_delta,
+        };
+        let mut sanity_flagged_this_step: Vec<PathBuf> = Vec::new();
+        state = step.apply(
+            state,
+            diff_from,
+            commit_git,
+            &mut ws_origins,
             &mut sanity_flagged_this_step,
-        )
-        .map_err(|e| anyhow::anyhow!("{e} (while replaying {short_sha})"))?;
+        )?;
+        if let Some(from) = open.from.filter(|_| !open.untouched.is_empty()) {
+            let result_below = below.get(&links.source(from)?.unwrap_or(from));
+            let Some(Some(result_below)) = result_below else {
+                // Not the history that the sync made.
+                return Err(unresolved(commit_git, open.untouched).into());
+            };
+            let fresh = seed_conflict_tree_from_epoch(repo_dyn, new_git, base_epoch_id.clone())?;
+            let state_below = step.apply(
+                fresh,
+                diff_from,
+                from,
+                &mut WorkspaceOrigins::new(),
+                &mut Vec::new(),
+            )?;
+            conflicts_before = result_below.conflicts.len();
+            state = on_top_of(repo_dyn, result_below, &state_below, &state)?;
+            if let Some(path) = open.untouched.iter().find(|path| {
+                state.clean.get(*path) != result_below.clean.get(*path)
+                    || state.conflicts.get(*path) != result_below.conflicts.get(*path)
+            }) {
+                return Err(unresolved(commit_git, [path.clone()].into()).into());
+            }
+            sanity_flagged_this_step.retain(|path| !open.untouched.contains(path));
+        }
+        if let Some(result) = below.get_mut(&commit_git) {
+            *result = Some(state.clone());
+        }
         if !sanity_flagged_this_step.is_empty() {
             sanity_flagged_steps += 1;
             sanity_flagged_paths_total.extend(sanity_flagged_this_step);
-        }
-
-        // Snapshot for sidecar before apply_unilateral_patchset's V1 "modifed
-        // replaces/collapses" semantics collapse the newly-injected conflicts
-        // back into clean. The commit's rendered-marker tree is what lands on
-        // disk, but the sidecar gets the pre-collapse state so
-        // `find_conflicted_files` + `ws resolve` can see the per-side detail.
-        let snapshot_with_conflicts = if state.has_conflicts() {
-            Some(state.clone())
-        } else {
-            None
-        };
-
-        // Apply the commit's changes.
-        state = apply_unilateral_patchset(state, commit_patch.clone()).map_err(|e| {
-            anyhow::anyhow!("apply_unilateral_patchset failed for {short_sha}: {e}")
-        })?;
-
-        // If we captured a conflict-bearing snapshot before the V1 collapse,
-        // restore its conflicts now so they survive to the sidecar. The clean
-        // map from the post-apply state is still authoritative for everything
-        // not in that snapshot's conflicts.
-        if let Some(snap) = snapshot_with_conflicts {
-            for (path, conflict) in snap.conflicts {
-                if !state.conflicts.contains_key(&path) {
-                    state.conflicts.insert(path.clone(), conflict);
-                    // Evict any collapsed-to-clean entry so the conflict wins.
-                    state.clean.remove(&path);
-                }
-            }
         }
 
         let step_introduced_conflicts = state.conflicts.len() > conflicts_before;
@@ -639,7 +637,8 @@ pub fn replay(
     }
 
     if links.source(head_git)?.is_none() {
-        refuse_nested(&repo, ws_name, head_git, new_git, &state)?;
+        let known = &open_at_head.untouched;
+        refuse_nested(&repo, ws_name, head_git, new_git, &state, known)?;
     }
 
     let landed = repo_dyn
@@ -657,24 +656,153 @@ pub fn replay(
         sanity_flagged_steps,
         sanity_flagged_paths: sanity_flagged_paths_total,
         links: made_links,
+        open_before: open_at_head.untouched,
     })
+}
+
+/// What all steps of a replay from the same version of main have in common.
+struct Step<'a> {
+    repo: &'a dyn GitRepo,
+    ws_id: &'a WorkspaceId,
+    base_epoch_id: &'a EpochId,
+    sanity_cfg: PostRebaseSanityConfig,
+    /// What main has changed since.
+    epoch_delta: &'a EpochDelta,
+}
+
+impl Step<'_> {
+    /// `state` with what changed from one commit of the workspace to another.
+    fn apply(
+        &self,
+        mut state: ConflictTree,
+        from: git::GitOid,
+        commit: git::GitOid,
+        ws_origins: &mut WorkspaceOrigins,
+        sanity_flagged: &mut Vec<PathBuf>,
+    ) -> Result<ConflictTree> {
+        let short_sha = &commit.to_string()[..12];
+        let from = GitOid::new(&from.to_string())
+            .map_err(|e| anyhow::anyhow!("malformed parent OID: {e}"))?;
+        let commit = GitOid::new(&commit.to_string())
+            .map_err(|e| anyhow::anyhow!("malformed commit OID {commit}: {e}"))?;
+        let mut commit_patch = diff_patchset(
+            self.repo,
+            &from,
+            &commit,
+            self.ws_id,
+            self.base_epoch_id,
+            50,
+        )
+        .map_err(|e| anyhow::anyhow!("Failed to extract patchset for {short_sha}: {e}"))?;
+
+        // Pre-pass: for every Add/Modify in the workspace patch that also hits
+        // a path changed by the epoch (alice's side), install a
+        // `Conflict::Content` on the clean entry so `apply_unilateral_patchset`
+        // enters its conflict-propagation branch. The V1 propagation
+        // replaces-and-collapses, but we `materialize` BEFORE the next fold,
+        // and we inspect the conflicts pre-apply to surface them here.
+        //
+        // This pass may also mutate the patch (e.g. drop `Modified(to)` for
+        // rename pairs that were resolved into a pre-installed clean entry
+        // at `to` — see `promote_overlaps_to_conflicts` for the rationale).
+        promote_overlaps_to_conflicts(
+            self.repo,
+            &mut state,
+            &mut commit_patch,
+            self.epoch_delta,
+            ws_origins,
+            self.ws_id.as_str(),
+            self.base_epoch_id,
+            self.sanity_cfg,
+            sanity_flagged,
+        )
+        .map_err(|e| anyhow::anyhow!("{e} (while replaying {short_sha})"))?;
+
+        // Snapshot for sidecar before apply_unilateral_patchset's V1 "modifed
+        // replaces/collapses" semantics collapse the newly-injected conflicts
+        // back into clean. The commit's rendered-marker tree is what lands on
+        // disk, but the sidecar gets the pre-collapse state so
+        // `find_conflicted_files` + `ws resolve` can see the per-side detail.
+        let snapshot_with_conflicts = if state.has_conflicts() {
+            Some(state.clone())
+        } else {
+            None
+        };
+
+        // Apply the commit's changes.
+        state = apply_unilateral_patchset(state, commit_patch.clone()).map_err(|e| {
+            anyhow::anyhow!("apply_unilateral_patchset failed for {short_sha}: {e}")
+        })?;
+
+        // If we captured a conflict-bearing snapshot before the V1 collapse,
+        // restore its conflicts now so they survive to the sidecar. The clean
+        // map from the post-apply state is still authoritative for everything
+        // not in that snapshot's conflicts.
+        if let Some(snap) = snapshot_with_conflicts {
+            for (path, conflict) in snap.conflicts {
+                if !state.conflicts.contains_key(&path) {
+                    state.conflicts.insert(path.clone(), conflict);
+                    // Evict any collapsed-to-clean entry so the conflict wins.
+                    state.clean.remove(&path);
+                }
+            }
+        }
+        Ok(state)
+    }
+}
+
+/// The replay of a commit on top of an open conflict (bn-2n1lm): `result`, the
+/// replay of the commit below, with what the commit changed itself.
+///
+/// `before` and `after` are the commit below and this one, both taken as if they
+/// had no open conflict. The markers are in both, so that what comes of them is no
+/// difference between the two and does not get into the result.
+fn on_top_of(
+    repo: &dyn GitRepo,
+    result: &ConflictTree,
+    before: &ConflictTree,
+    after: &ConflictTree,
+) -> Result<ConflictTree> {
+    let files = |state: &ConflictTree| {
+        materialize(state, repo)
+            .map(|output| output.entries)
+            .map_err(|e| anyhow::anyhow!("materialize failed: {e}"))
+    };
+    let (old, new) = (files(before)?, files(after)?);
+    let mut state = result.clone();
+    for path in old.keys().chain(new.keys()) {
+        if old.get(path) == new.get(path) {
+            continue;
+        }
+        state.clean.remove(path);
+        state.conflicts.remove(path);
+        if let Some(entry) = after.clean.get(path) {
+            state.clean.insert(path.clone(), entry.clone());
+        }
+        if let Some(conflict) = after.conflicts.get(path) {
+            state.conflicts.insert(path.clone(), conflict.clone());
+        }
+    }
+    Ok(state)
 }
 
 /// Never put a conflict into a conflict: refuse if the workspace's side of one
 /// is itself a conflict that maw wrote. It has no link if an older maw wrote it,
-/// or if somebody amended the commit.
+/// or if somebody amended the commit. `known` are the files whose conflict comes
+/// from the original commits.
 fn refuse_nested(
     repo: &git::GixRepo,
     ws_name: &str,
     head: git::GitOid,
     main: git::GitOid,
     state: &ConflictTree,
+    known: &std::collections::BTreeSet<PathBuf>,
 ) -> Result<()> {
     let is_conflict = |commit, path: &std::path::Path| -> Result<bool> {
         Ok(file_at(repo, commit, path)?.is_some_and(|file| is_tool_placeholder_blob(&file)))
     };
     let mut paths = Vec::new();
-    for path in state.conflicts.keys() {
+    for path in state.conflicts.keys().filter(|path| !known.contains(*path)) {
         if is_conflict(head, path)? && !is_conflict(main, path)? {
             paths.push(path.clone());
         }

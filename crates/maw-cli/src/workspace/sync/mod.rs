@@ -49,8 +49,8 @@ pub use rebase::{
 /// bn-mq6j: loud, unmissable — WARNING-prefixed and duplicated to stderr so
 /// this doesn't blend into ordinary stdout noise.
 ///
-/// If it is behind, it has uncommitted changes, or commits on top that do not
-/// resolve them: else the sync would have replaced them (bn-1c0yx).
+/// If it is behind, it has uncommitted changes, or somebody changed such a file
+/// and did not resolve it: else the sync would have replaced them (bn-1c0yx).
 fn print_open_conflicts(
     root: &Path,
     ws_name: &str,
@@ -223,13 +223,16 @@ pub fn sync(name: Option<&str>, all: bool, no_rebase: bool, format: OutputFormat
 
 /// Whether the workspace has open conflicts that a sync does not replace by those
 /// it has with main now (bn-1c0yx): it is up to date, has uncommitted changes, or
-/// commits on top that do not resolve them.
+/// a commit on top changed such a file and did not resolve it.
 fn keeps_its_conflicts(
+    root: &Path,
+    ws_name: &str,
     state: &super::conflict_state::EffectiveConflictState,
     ws_path: &Path,
     is_stale: bool,
 ) -> bool {
-    state.is_conflicted() && !(is_stale && links::can_replace(ws_path, &state.unresolved_paths()))
+    state.is_conflicted()
+        && !(is_stale && links::can_replace(root, ws_name, ws_path, &state.unresolved_paths()))
 }
 
 /// `maw ws sync [<name>] --undo` (see [`mod@undo`]).
@@ -319,7 +322,7 @@ fn sync_one_text(name: Option<&str>, no_rebase: bool) -> Result<()> {
     // residual committed conflicts instead of silently claiming "up to date".
     let conflict_state = report_cleared_stale_sidecar(&root, &workspace_name, &ws_path);
     if let Some(ref state) = conflict_state
-        && keeps_its_conflicts(state, &ws_path, ws_status.is_stale)
+        && keeps_its_conflicts(&root, &workspace_name, state, &ws_path, ws_status.is_stale)
     {
         print_open_conflicts(&root, &workspace_name, &ws_path, state, ws_status.is_stale);
         return Ok(());
@@ -479,7 +482,7 @@ fn build_sync_json(name: Option<&str>, no_rebase: bool) -> Result<SyncJsonOutput
         super::conflict_state::effective_conflict_state(&root, &workspace_name, &ws_path).ok();
 
     if let Some(ref state) = conflict_state
-        && keeps_its_conflicts(state, &ws_path, ws_status.is_stale)
+        && keeps_its_conflicts(&root, &workspace_name, state, &ws_path, ws_status.is_stale)
     {
         let n = state.conflict_count();
         return Ok(SyncJsonOutput {
@@ -732,7 +735,7 @@ fn sync_all(no_rebase: bool) -> Result<()> {
             .workspace_path(&root, name);
         let ws_status = backend.status(&ws.id).map_err(|e| anyhow::anyhow!("{e}"))?;
         if super::conflict_state::effective_conflict_state(&root, name, &ws_path)
-            .is_ok_and(|state| keeps_its_conflicts(&state, &ws_path, true))
+            .is_ok_and(|state| keeps_its_conflicts(&root, name, &state, &ws_path, true))
         {
             skipped_with_work.push(format!(
                 "{name} (unresolved conflicts from an earlier sync \u{2014} maw ws resolve {name} --list)"
@@ -1133,7 +1136,7 @@ fn replay_before_command(root: &Path, name: &str, ws_path: &Path) -> Result<()> 
     let ready = preview::current_standing(root, name, ws_path)
         .is_ok_and(|standing| standing.behind && standing.conflict.is_none())
         && super::conflict_state::effective_conflict_state(root, name, ws_path)
-            .is_ok_and(|state| !keeps_its_conflicts(&state, ws_path, true))
+            .is_ok_and(|state| !keeps_its_conflicts(root, name, &state, ws_path, true))
         && dirty_status_entries(ws_path).is_ok_and(|dirty| dirty.is_empty());
     if !ready {
         return Ok(());

@@ -27,6 +27,11 @@
 //! If one side changed a file and the other deleted it (and the workspace did
 //! not rename it), the new tip has a whole conflict.
 //!
+//! maw replays the original commits of a workspace again if one of the replayed
+//! ones has a conflict (bn-1c0yx). So [`ReplayFaithfulness`] also takes a result
+//! that is right for the commit the old tip was itself replayed from. It remembers
+//! that one, and does not ask maw.
+//!
 //! Not judged: a path under (or over) a path both sides disagree on (a file
 //! against a directory), and a path both sides changed where something else
 //! than a regular file is involved.
@@ -73,6 +78,8 @@ impl fmt::Display for ReplayViolation {
 #[derive(Debug, Default)]
 pub struct ReplayFaithfulness {
     heads: BTreeMap<String, String>,
+    /// Replayed tip -> the tip that somebody made.
+    made_from: BTreeMap<String, String>,
     replays_judged: u64,
 }
 
@@ -123,7 +130,15 @@ impl ReplayFaithfulness {
                 continue;
             }
             self.replays_judged += 1;
-            out.extend(check_replay(root, &ws, old, &new, &epoch)?);
+            let original = self.made_from.get(old).unwrap_or(old).clone();
+            let found = check_replay(root, &ws, old, &new, &epoch)?;
+            if !found.is_empty()
+                && (original == *old
+                    || !check_replay(root, &ws, &original, &new, &epoch)?.is_empty())
+            {
+                out.extend(found);
+            }
+            self.made_from.insert(new, original);
         }
         Ok(out)
     }

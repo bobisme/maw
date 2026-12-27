@@ -214,7 +214,7 @@ pub fn standing(root: &Path, ws_name: &str, ws_path: &Path, epoch: &str) -> Resu
     let Some(base) = recorded_base.clone().filter(|base| base != epoch) else {
         return as_it_is();
     };
-    if !open.is_empty() && !super::links::can_replace(ws_path, &open) {
+    if !open.is_empty() && !super::links::can_replace(root, ws_name, ws_path, &open) {
         return as_it_is();
     }
     let repo = GixRepo::open(ws_path)?;
@@ -376,12 +376,18 @@ fn record_of(root: &Path, ws_name: &str, replay: &Replay) -> Record {
         .map(|p| p.display().to_string())
         .collect();
     // The conflict is the one of the previous record if the workspace has not
-    // been synced since, or was synced and has it open.
+    // been synced since, or was synced and has it open, with or without commits on
+    // top.
     let conflict_since = (!conflicts.is_empty()).then(|| {
         read_record(root, ws_name)
             .filter(|r| r.base == replay.old_epoch())
-            .filter(|r| r.epoch != r.base || r.head == replay.head.to_string())
-            .filter(|r| r.conflicts.iter().any(|path| conflicts.contains(path)))
+            .filter(|r| {
+                let is_known = r.epoch != r.base || r.head == replay.head.to_string();
+                r.conflicts.iter().any(|path| {
+                    conflicts.contains(path)
+                        && (is_known || replay.open_before.contains(Path::new(path)))
+                })
+            })
             .and_then(|r| r.conflict_since)
             .unwrap_or_else(|| replay.new_epoch().to_owned())
     });

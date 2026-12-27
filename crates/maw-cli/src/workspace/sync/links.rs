@@ -14,6 +14,10 @@
 //! commits. An amended commit has another id and is a commit of the user. `maw
 //! gc` removes a table when git has deleted the commits it made ([`prune`]).
 //!
+//! A commit on top of an open conflict has the markers in it as well. It is
+//! replayed with what it changed, and the files that it left as the sync wrote them
+//! come from the replay of the commit below ([`OpenConflicts`], bn-2n1lm).
+//!
 //! See `notes/conflicts-from-the-original-commits.md`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -21,8 +25,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result};
 use maw_core::merge::materialize::is_tool_placeholder_blob;
-use maw_core::refs::CONFLICTS_PREFIX;
-use maw_git::{EntryMode, GitOid, GitRepo as _, GixRepo, RefName, TreeEntry};
+use maw_core::refs::{CONFLICTS_PREFIX, read_ref, workspace_epoch_ref};
+use maw_git::{EntryMode, GitOid, GitRepo as _, GixRepo, RefName, TreeEdit, TreeEntry};
 use serde::{Deserialize, Serialize};
 
 use super::checks::dirty_status_entries;
@@ -51,8 +55,8 @@ impl Link {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Links(BTreeMap<String, Link>);
 
-/// A commit of the user that still has a conflict in it. It cannot be replayed:
-/// the markers would be taken for content.
+/// A commit of the user with a file that has a conflict and was changed since. It
+/// cannot be replayed: the markers would be taken for content.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Unresolved {
     pub ws_name: String,
@@ -138,46 +142,6 @@ impl Links {
             .transpose()
     }
 
-    /// The conflict that the last of `commits` (oldest first) still has, if the
-    /// user made it on top of an open one. `base` is what they are based on.
-    ///
-    /// Commits before it do not matter: what the workspace has is what the last
-    /// one has.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if a commit or file cannot be read.
-    pub fn unresolved(
-        &self,
-        repo: &GixRepo,
-        ws_name: &str,
-        commits: &[GitOid],
-        base: GitOid,
-    ) -> Result<Option<Unresolved>> {
-        let mut open: HashMap<GitOid, BTreeSet<PathBuf>> = HashMap::new();
-        let mut last = None;
-        for &commit in commits {
-            if let Some(link) = self.get(commit) {
-                open.insert(commit, link.open.clone());
-                last = None;
-                continue;
-            }
-            let mut paths = BTreeSet::new();
-            for parent in repo.read_commit(commit)?.parents {
-                if let Some(of_parent) = open.get(&parent) {
-                    paths.extend(still_open(repo, ws_name, of_parent, parent, commit, base)?);
-                }
-            }
-            last = (!paths.is_empty()).then(|| Unresolved {
-                ws_name: ws_name.to_owned(),
-                commit,
-                paths: paths.iter().cloned().collect(),
-            });
-            open.insert(commit, paths);
-        }
-        Ok(last)
-    }
-
     fn extend(&mut self, other: Self) {
         self.0.extend(other.0);
     }
@@ -259,42 +223,194 @@ pub fn prune(repo: &GixRepo, dry_run: bool) -> Result<usize> {
     Ok(removed)
 }
 
-/// Which of the files with a conflict in `parent` still have it in `commit`,
-/// made on top of it: where they were, or under another name.
-fn still_open(
-    repo: &GixRepo,
-    ws_name: &str,
-    open_in_parent: &BTreeSet<PathBuf>,
-    parent: GitOid,
-    commit: GitOid,
+/// The conflicts that a commit has from a replayed one: itself, or one below it.
+#[derive(Clone, Debug, Default)]
+pub struct Open {
+    /// The replayed commit that they are from. `None` if neither the commit nor a
+    /// parent of it has any.
+    pub from: Option<GitOid>,
+    /// Files that are as the sync wrote them.
+    pub untouched: BTreeSet<PathBuf>,
+    /// Files that somebody changed or renamed since, and that still have one.
+    pub edited: BTreeSet<PathBuf>,
+}
+
+/// Finds the open conflicts of commits (bn-2n1lm).
+pub struct OpenConflicts<'a> {
+    repo: &'a GixRepo,
+    links: &'a Links,
+    ws_name: &'a str,
+    /// No commit that this one has can have an open conflict.
+    main: GitOid,
+    /// What the workspace is based on. Text that looks like a conflict and is in
+    /// this version of a file is its content.
     base: GitOid,
-) -> Result<Vec<PathBuf>> {
-    let mut open = Vec::new();
-    let mut gone = false;
-    for path in open_in_parent {
-        match file_at(repo, commit, path)? {
-            Some(file) => {
-                let base = file_at(repo, base, path)?.unwrap_or_default();
-                if has_conflict(&file, &base, ws_name) {
-                    open.push(path.clone());
+    known: HashMap<GitOid, Open>,
+}
+
+impl<'a> OpenConflicts<'a> {
+    pub fn new(
+        repo: &'a GixRepo,
+        links: &'a Links,
+        ws_name: &'a str,
+        main: GitOid,
+        base: GitOid,
+    ) -> Self {
+        Self {
+            repo,
+            links,
+            ws_name,
+            main,
+            base,
+            known: HashMap::new(),
+        }
+    }
+
+    /// # Errors
+    ///
+    /// Returns an error if a commit or file cannot be read.
+    pub fn of(&mut self, commit: GitOid) -> Result<Open> {
+        if self.links.0.is_empty() {
+            return Ok(Open::default());
+        }
+        if !self.known.contains_key(&commit) {
+            for commit in self.repo.walk_commits(self.main, commit, true)? {
+                if !self.known.contains_key(&commit) {
+                    let open = self.find(commit)?;
+                    self.known.insert(commit, open);
                 }
             }
-            None => gone = true,
         }
+        Ok(self.known.get(&commit).cloned().unwrap_or_default())
     }
-    if gone {
-        let tree = |commit| Ok::<_, anyhow::Error>(repo.read_commit(commit)?.tree_oid);
-        for entry in repo.diff_trees(Some(tree(parent)?), tree(commit)?)? {
-            let path = PathBuf::from(&entry.path);
-            let is_new = entry.old_oid.is_zero() && !entry.new_oid.is_zero();
-            if is_new
-                && file_at(repo, commit, &path)?.is_some_and(|file| is_tool_placeholder_blob(&file))
-            {
-                open.push(path);
+
+    /// The parents of `commit` are known, or `main` has them.
+    fn find(&self, commit: GitOid) -> Result<Open> {
+        if let Some(link) = self.links.get(commit) {
+            return Ok(Open {
+                from: (!link.open.is_empty()).then_some(commit),
+                untouched: link.open.clone(),
+                edited: BTreeSet::new(),
+            });
+        }
+        let parents = self.repo.read_commit(commit)?.parents;
+        let below: Vec<&Open> = parents
+            .iter()
+            .filter_map(|parent| self.known.get(parent))
+            .filter(|open| !open.untouched.is_empty() || !open.edited.is_empty())
+            .collect();
+        let mut found = Open::default();
+        for from in below.iter().filter_map(|open| open.from) {
+            if found.from.replace(from) == Some(from) {
+                continue;
+            }
+            let Some(link) = self.links.get(from) else {
+                continue;
+            };
+            let mut changed = BTreeSet::new();
+            for path in &link.open {
+                let now = entry_at(self.repo, commit, path)?;
+                if now.is_some() && now == entry_at(self.repo, from, path)? {
+                    found.untouched.insert(path.clone());
+                } else {
+                    changed.insert(path.clone());
+                }
+            }
+            found
+                .edited
+                .extend(self.still_open(&changed, from, commit)?);
+        }
+        // Two conflicts that a merge brought together: there is no one commit
+        // below that has both.
+        if below.iter().any(|open| open.from != found.from) {
+            found.edited.append(&mut found.untouched);
+        }
+        Ok(found)
+    }
+
+    /// Which of these files, with a conflict in the replayed commit `from`, still
+    /// have it in `commit`: where they were, or under another name.
+    fn still_open(
+        &self,
+        paths: &BTreeSet<PathBuf>,
+        from: GitOid,
+        commit: GitOid,
+    ) -> Result<Vec<PathBuf>> {
+        let repo = self.repo;
+        let mut open = Vec::new();
+        let mut gone = false;
+        for path in paths {
+            match file_at(repo, commit, path)? {
+                Some(file) => {
+                    let base = file_at(repo, self.base, path)?.unwrap_or_default();
+                    if has_conflict(&file, &base, self.ws_name) {
+                        open.push(path.clone());
+                    }
+                }
+                None => gone = true,
             }
         }
+        if gone {
+            let tree = |commit| Ok::<_, anyhow::Error>(repo.read_commit(commit)?.tree_oid);
+            for entry in repo.diff_trees(Some(tree(from)?), tree(commit)?)? {
+                let path = PathBuf::from(&entry.path);
+                let is_new = entry.old_oid.is_zero() && !entry.new_oid.is_zero();
+                if is_new
+                    && file_at(repo, commit, &path)?
+                        .is_some_and(|file| is_tool_placeholder_blob(&file))
+                {
+                    open.push(path);
+                }
+            }
+        }
+        Ok(open)
     }
-    Ok(open)
+
+    /// The version of the workspace of all files at `commit`, without the text of
+    /// a conflict, and what it is based on: two commits, made if there is none.
+    ///
+    /// For showing a conflict. A replay does not need it.
+    fn own_version(&mut self, commit: GitOid) -> Result<Option<(GitOid, GitOid)>> {
+        let commit = self.links.source(commit)?.unwrap_or(commit);
+        let Some(base) = self.repo.merge_base(commit, self.main)? else {
+            return Ok(None);
+        };
+        let open = self.of(commit)?;
+        let Some(from) = open.from.filter(|_| !open.untouched.is_empty()) else {
+            return Ok(Some((base, commit)));
+        };
+        let Some((base_below, own_below)) = self.own_version(from)? else {
+            return Ok(None);
+        };
+        let with_files_of = |commit: GitOid, other: GitOid, parent: GitOid| -> Result<GitOid> {
+            let mut edits = Vec::new();
+            for path in &open.untouched {
+                let name = path.display().to_string();
+                edits.push(match entry_at(self.repo, other, path)? {
+                    Some((mode, oid)) => TreeEdit::Upsert {
+                        path: name,
+                        mode,
+                        oid,
+                    },
+                    None => TreeEdit::Remove { path: name },
+                });
+            }
+            let tree = self.repo.read_commit(commit)?.tree_oid;
+            let tree = self.repo.edit_tree(tree, &edits)?;
+            let message = format!("maw: {commit} without conflict text");
+            Ok(self.repo.create_commit(tree, &[parent], &message, None)?)
+        };
+        let base = with_files_of(base, base_below, base)?;
+        Ok(Some((base, with_files_of(commit, own_below, base)?)))
+    }
+}
+
+fn entry_at(repo: &GixRepo, commit: GitOid, path: &Path) -> Result<Option<(EntryMode, GitOid)>> {
+    let path = path
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("not UTF-8: {}", path.display()))?;
+    let file = repo.read_blob_at_path(commit, path)?;
+    Ok(file.map(|(mode, oid, _bytes)| (mode, oid)))
 }
 
 /// The content of a file. `None` if the commit has no file there.
@@ -306,30 +422,42 @@ pub fn file_at(repo: &GixRepo, commit: GitOid, path: &Path) -> Result<Option<Vec
     Ok(file.map(|(_mode, _oid, bytes)| bytes))
 }
 
-/// The commit that HEAD of a workspace was made from, and what of `main` that
-/// was based on. `None` if the user made HEAD.
+/// The version of the workspace of all files at HEAD, without the text of the
+/// conflicts that a sync left, as what it is based on and a commit. `None` if HEAD
+/// has no such text.
 ///
 /// # Errors
 ///
 /// Returns an error if a commit cannot be read.
-pub fn original_of_head(ws_path: &Path, main: GitOid) -> Result<Option<(GitOid, GitOid)>> {
+pub fn own_version_of_head(
+    ws_name: &str,
+    ws_path: &Path,
+    main: GitOid,
+) -> Result<Option<(GitOid, GitOid)>> {
     let repo = GixRepo::open(ws_path)?;
-    let Some(source) = Links::read(&repo)?.source(repo.rev_parse("HEAD")?)? else {
+    let links = Links::read(&repo)?;
+    let head = repo.rev_parse("HEAD")?;
+    let mut conflicts = OpenConflicts::new(&repo, &links, ws_name, main, main);
+    if conflicts.of(head)?.untouched.is_empty() {
         return Ok(None);
-    };
-    let base = repo.merge_base(source, main)?;
-    Ok(base.map(|base| (base, source)))
+    }
+    conflicts.own_version(head)
 }
 
-/// Whether a sync can replace the open conflicts of a workspace: they are all of
-/// the commit at HEAD, that commit is one that maw made, and nothing is
+/// Whether a sync can replace the open conflicts of a workspace: they are as an
+/// earlier sync wrote them, also if there are commits on top, and nothing is
 /// uncommitted. If that cannot be told: no.
-pub fn can_replace(ws_path: &Path, open: &[PathBuf]) -> bool {
-    let is_linked = || -> Result<bool> {
+pub fn can_replace(root: &Path, ws_name: &str, ws_path: &Path, open: &[PathBuf]) -> bool {
+    let is_untouched = || -> Result<bool> {
+        let Some(base) = read_ref(root, &workspace_epoch_ref(ws_name))? else {
+            return Ok(false);
+        };
+        let base = base.as_str().parse()?;
         let repo = GixRepo::open(ws_path)?;
         let links = Links::read(&repo)?;
-        let link = links.get(repo.rev_parse("HEAD")?);
-        Ok(link.is_some_and(|link| open.iter().all(|path| link.open.contains(path))))
+        let head = repo.rev_parse("HEAD")?;
+        let found = OpenConflicts::new(&repo, &links, ws_name, base, base).of(head)?;
+        Ok(found.edited.is_empty() && open.iter().all(|path| found.untouched.contains(path)))
     };
-    is_linked().unwrap_or(false) && dirty_status_entries(ws_path).is_ok_and(|d| d.is_empty())
+    is_untouched().unwrap_or(false) && dirty_status_entries(ws_path).is_ok_and(|d| d.is_empty())
 }
