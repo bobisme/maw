@@ -542,10 +542,7 @@ fn sync_worktree_to_epoch_inner(
     }
 
     if announce {
-        println!(
-            "  \u{2713} {ws_name} - synced to epoch {}",
-            &epoch_oid[..12]
-        );
+        println!("  \u{2713} {ws_name} - synced to main {}", &epoch_oid[..12]);
     }
     Ok(SyncOutcome::Synced)
 }

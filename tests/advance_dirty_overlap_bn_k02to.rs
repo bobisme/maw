@@ -180,7 +180,7 @@ fn same_line_is_a_conflict_and_cannot_be_merged_unresolved() {
     let (json, _) = advance_conflicts(&repo, &[("a.txt", "content")]);
     let disk = repo.read_file("w1", "a.txt").expect("a.txt");
     for part in [
-        "<<<<<<< epoch",
+        "<<<<<<< main (current)",
         "line 5 MAIN",
         "line 5 WORKSPACE",
         ">>>>>>> w1",
@@ -212,14 +212,15 @@ fn same_line_is_a_conflict_and_cannot_be_merged_unresolved() {
 /// The resolve commands printed by the conflict report work as written.
 #[test]
 fn printed_resolve_commands_pick_either_side() {
-    for (keep, want) in [("epoch", "MAIN"), ("w1", "WORKSPACE")] {
+    for (keep, want) in [("main", "MAIN"), ("w1", "WORKSPACE")] {
         let repo = setup();
         repo.modify_file("w1", "a.txt", &lines(&[(5, "WORKSPACE")]));
         repo.modify_file("w2", "a.txt", &lines(&[(5, "MAIN"), (30, "MAIN")]));
         land_w2(&repo);
         let (_, stderr) = advance_conflicts(&repo, &[("a.txt", "content")]);
         assert!(
-            stderr.contains(&format!("maw ws resolve w1 --keep {keep}")),
+            stderr.contains(&format!("maw ws resolve w1 --keep {keep}"))
+                && !stderr.contains("cannot be merged as text"),
             "{stderr}"
         );
         repo.maw_ok(&["ws", "resolve", "w1", "--keep", keep]);
@@ -302,7 +303,7 @@ fn changed_here_deleted_on_main_is_a_conflict() {
         repo.read_file("w1", "a.txt").as_deref(),
         Some(lines(&[(5, "WORKSPACE")]).as_str())
     );
-    assert!(stderr.contains("the epoch deleted this file"), "{stderr}");
+    assert!(stderr.contains("main deleted this file"), "{stderr}");
 
     // Editing or committing the file is not a decision; accepting it is.
     repo.modify_file("w1", "a.txt", "kept on purpose\n");

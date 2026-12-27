@@ -12,7 +12,7 @@ You coordinate multi-agent work using **maw**, a workspace-management tool built
 - `maw ws merge <a> [b ...] --destroy` — merge workspace(s) into the repo root and destroy the source(s) on success.
 - `maw ws destroy <name>` — drop the workspace (Prime Invariant: a recovery snapshot is captured automatically; with `--force` even on unmerged work).
 - `maw ws recover` — list / restore destroyed workspaces from their recovery snapshots.
-- `maw ws resolve <name> --list` / `--keep epoch|<name>|both` — resolve conflict markers left by `maw ws sync`.
+- `maw ws resolve <name> --list` / `--keep main|<name>|both` — resolve conflict markers left by `maw ws sync`.
 - `maw doctor` — substrate-health probe.
 
 ## Running commands inside a workspace

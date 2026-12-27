@@ -22,6 +22,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
+use maw_core::merge::materialize::{main_side, side_of_label};
 
 use maw_git::GitRepo as _;
 
@@ -193,7 +194,7 @@ fn try_reconstruct_sidecar_from_placeholders(
                 } else if let Some(rest) = line.strip_prefix(side_marker.as_str()) {
                     // Format: `<prefix> side <ws-name> blob: <oid>`
                     if let Some((ws_part, oid_part)) = rest.split_once(" blob: ") {
-                        let ws_name = ws_part.trim().to_owned();
+                        let ws_name = side_of_label(ws_part.trim()).to_owned();
                         let oid_str = oid_part.trim();
                         match verify_oid_exists(oid_str, &repo, rel_path) {
                             Ok(oid) => {
@@ -257,7 +258,7 @@ fn try_reconstruct_sidecar_from_placeholders(
                 if let Some(rest) = line.strip_prefix(side_marker.as_str()) {
                     // Format: `<prefix> side: <ws-name>  @  <oid>`
                     if let Some((ws_part, oid_part)) = rest.split_once("  @  ") {
-                        let ws_name = ws_part.trim().to_owned();
+                        let ws_name = side_of_label(ws_part.trim()).to_owned();
                         let oid_str = oid_part.trim();
                         match verify_oid_exists(oid_str, &repo, rel_path) {
                             Ok(oid) => {
@@ -301,7 +302,7 @@ fn try_reconstruct_sidecar_from_placeholders(
             for line in content.lines() {
                 if let Some(rest) = line.strip_prefix("# modifier: ") {
                     if let Some((ws_part, oid_part)) = rest.split_once(" @ ") {
-                        let ws_name = ws_part.trim().to_owned();
+                        let ws_name = side_of_label(ws_part.trim()).to_owned();
                         let oid_str = oid_part.trim();
                         match verify_oid_exists(oid_str, &repo, rel_path) {
                             Ok(oid) => {
@@ -313,7 +314,7 @@ fn try_reconstruct_sidecar_from_placeholders(
                 } else if let Some(rest) = line.strip_prefix("# deleter:  ")
                     && let Some((ws_part, oid_part)) = rest.split_once(" @ ")
                 {
-                    let ws_name = ws_part.trim().to_owned();
+                    let ws_name = side_of_label(ws_part.trim()).to_owned();
                     let oid_str = oid_part.trim();
                     match verify_oid_exists(oid_str, &repo, rel_path) {
                         Ok(oid) => {
@@ -828,10 +829,11 @@ pub fn run(
             "Must specify --keep or --list.\n\
              \n  Examples:\n\
              \n    maw ws resolve {workspace} --keep <workspace-name>       # resolve all\n\
-             \n    maw ws resolve {workspace} --keep epoch                  # keep epoch (rebase) side\n\
+             \n    maw ws resolve {workspace} --keep {}                   # keep main's side\n\
              \n    maw ws resolve {workspace} --keep both                   # keep all sides concatenated\n\
              \n    maw ws resolve {workspace} --keep src/main.rs=<name>     # resolve one file\n\
-             \n    maw ws resolve {workspace} --list                        # list conflicts"
+             \n    maw ws resolve {workspace} --list                        # list conflicts",
+            main_side(workspace)
         );
     }
 
@@ -1823,6 +1825,11 @@ fn resolve_chunks(
                     .or(file_side);
 
                 if let Some(side_name) = side {
+                    // bn-34ixf: `main` is main's side, unless a workspace has that name.
+                    let names = [&block.left_name, &block.right_name];
+                    let is_main =
+                        side_name == "main" && !names.iter().any(|name| name_matches("main", name));
+                    let side_name = if is_main { "epoch" } else { side_name };
                     if side_name == "both" {
                         // Concatenate both sides (left then right)
                         output.push_str(&block.left_content);
@@ -1899,6 +1906,8 @@ fn extract_name_from_marker(line: &str) -> String {
         .trim_start_matches('>')
         .trim_start_matches('|')
         .trim();
+    // Main's side, not a workspace that is called main (bn-34ixf).
+    let trimmed = side_of_label(trimmed);
 
     trimmed.find('(').map_or_else(
         || trimmed.to_string(),

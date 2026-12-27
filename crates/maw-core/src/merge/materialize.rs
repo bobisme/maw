@@ -219,41 +219,93 @@ impl From<serde_json::Error> for SidecarError {
 // Marker rendering
 // ---------------------------------------------------------------------------
 
-/// Label used after `<<<<<<<` for a given side, e.g. `"epoch (current)"` for
-/// the epoch side or `"alice"` for an arbitrary side name. We preserve the
-/// legacy "(current)" suffix when the side is named `"epoch"` so that
-/// downstream consumers that special-case that label (the marker gate,
-/// `maw ws resolve`, the stdout banner in `sync/rebase.rs`) keep seeing what
-/// they expect.
-fn open_label(ws_name: &str) -> String {
-    if ws_name == "epoch" {
-        "epoch (current)".to_owned()
+/// The name that the epoch side of a conflict has in a [`ConflictTree`].
+pub const EPOCH_SIDE: &str = "epoch";
+
+/// What people see for it in a file with a conflict (bn-34ixf). Not just `main`:
+/// git writes that itself when somebody merges main, and a workspace can have
+/// that name.
+pub const MAIN_LABEL: &str = "main (current)";
+
+/// What a maw before 1.0.0-pre.27 wrote in its place.
+pub const OLD_MAIN_LABEL: &str = "epoch (current)";
+
+/// The side that has this name in the lines that maw writes at the top of a file
+/// with a conflict. Older ones have the name of the side itself.
+#[must_use]
+pub fn side_of_label(label: &str) -> &str {
+    if label == MAIN_LABEL {
+        EPOCH_SIDE
     } else {
-        ws_name.to_owned()
+        label
     }
 }
 
-/// Label used after `>>>>>>>` for a given side. The `"(workspace changes)"`
-/// suffix matches the banner printed by `sync/rebase.rs` and is recognised by
-/// the resolver's label parser (which strips the parenthesised tail).
-fn close_label(ws_name: &str) -> String {
-    if ws_name == "epoch" {
-        "epoch".to_owned()
+/// What `--keep` calls main's side in this workspace. One that is called `main`
+/// itself keeps that name for its own side.
+#[must_use]
+pub fn main_side(workspace: &str) -> &'static str {
+    if workspace == "main" {
+        EPOCH_SIDE
     } else {
-        format!("{ws_name} (workspace changes)")
+        "main"
     }
 }
 
-/// Build the opening marker line for a given side, e.g.
-/// `"<<<<<<< epoch (current)"` or `"<<<<<<< alice"`.
-fn marker_open(ws_name: &str) -> String {
-    format!("<<<<<<< {}", open_label(ws_name))
+/// What main's side is called in the text of a conflict.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Names {
+    Main,
+    /// As a maw before 1.0.0-pre.27 wrote it.
+    Epoch,
 }
 
-/// Build the trailing marker line for a given side, e.g.
-/// `">>>>>>> alice (workspace changes)"` or `">>>>>>> epoch"`.
-fn marker_close(ws_name: &str) -> String {
-    format!(">>>>>>> {}", close_label(ws_name))
+impl Names {
+    /// The name of a side in the lines around the conflict.
+    fn label(self, side: &str) -> &str {
+        match self {
+            Self::Main if side == EPOCH_SIDE => MAIN_LABEL,
+            _ => side,
+        }
+    }
+
+    /// The name after `<<<<<<<`.
+    fn open_label(self, side: &str) -> &str {
+        match self {
+            Self::Epoch if side == EPOCH_SIDE => OLD_MAIN_LABEL,
+            _ => self.label(side),
+        }
+    }
+
+    /// The name after `>>>>>>>`. The `"(workspace changes)"` suffix is recognised by
+    /// the resolver's label parser (which strips the parenthesised tail).
+    fn close_label(self, side: &str) -> String {
+        if side == EPOCH_SIDE {
+            self.label(side).to_owned()
+        } else {
+            format!("{side} (workspace changes)")
+        }
+    }
+
+    /// The opening marker line for a side, e.g. `"<<<<<<< main (current)"` or
+    /// `"<<<<<<< alice"`.
+    fn open(self, side: &str) -> String {
+        format!("<<<<<<< {}", self.open_label(side))
+    }
+
+    /// The closing marker line for a side, e.g. `">>>>>>> alice (workspace changes)"`
+    /// or `">>>>>>> main (current)"`.
+    fn close(self, side: &str) -> String {
+        format!(">>>>>>> {}", self.close_label(side))
+    }
+
+    /// Main's side in a sentence.
+    fn short(self, side: &str) -> &str {
+        match self {
+            Self::Main if side == EPOCH_SIDE => "main",
+            _ => side,
+        }
+    }
 }
 
 const MARKER_BASE: &str = "||||||| base";
@@ -480,11 +532,11 @@ fn read_side_blob(
 /// ```text
 /// # structured conflict at <path>
 /// # base blob: <oid>
-/// # side epoch blob: <oid>
+/// # side main (current) blob: <oid>
 /// # side <ws> blob: <oid>
 ///
 /// <merged-clean-content>
-/// <<<<<<< epoch (current)
+/// <<<<<<< main (current)
 /// <epoch hunk>
 /// ||||||| base
 /// <base hunk>
@@ -533,6 +585,7 @@ fn render_content_conflict(
     base: Option<&GitOid>,
     sides: &[ConflictSide],
     atoms: &[crate::model::conflict::ConflictAtom],
+    names: Names,
 ) -> Result<Vec<u8>, MaterializeError> {
     // Load base + sides. We tolerate missing base (pure add/edit).
     let base_bytes: Option<Vec<u8>> = match base {
@@ -550,7 +603,12 @@ fn render_content_conflict(
     let any_binary = base_bytes.as_deref().is_some_and(|b| !looks_text(b))
         || side_bytes.iter().any(|b| !looks_text(b));
     if any_binary {
-        return Ok(render_binary_content_conflict(path, sides, &side_bytes));
+        return Ok(render_binary_content_conflict(
+            path,
+            sides,
+            &side_bytes,
+            names,
+        ));
     }
 
     let mut out: Vec<u8> = Vec::new();
@@ -583,7 +641,12 @@ fn render_content_conflict(
     }
     for s in sides {
         out.extend_from_slice(
-            format!("{prefix} side {} blob: {}\n", s.workspace, s.content).as_bytes(),
+            format!(
+                "{prefix} side {} blob: {}\n",
+                names.label(&s.workspace),
+                s.content
+            )
+            .as_bytes(),
         );
     }
     out.push(b'\n');
@@ -597,6 +660,7 @@ fn render_content_conflict(
             &ours.workspace,
             &side_bytes[1],
             &theirs.workspace,
+            names,
         )
     {
         out.extend_from_slice(&merged);
@@ -604,13 +668,13 @@ fn render_content_conflict(
     }
 
     // Whole-file fallback (see doc comment above).
-    render_whole_file_marker_blocks(&mut out, base_bytes.as_deref(), sides, &side_bytes);
+    render_whole_file_marker_blocks(&mut out, base_bytes.as_deref(), sides, &side_bytes, names);
     Ok(out)
 }
 
 /// Run a hunk-level 3-way text merge of `ours` and `theirs` against `base`
 /// (empty when `None`), labelling marker lines exactly as the whole-file
-/// renderer would (`epoch (current)` / `base` / `<ws> (workspace changes)`).
+/// renderer would (`main (current)` / `base` / `<ws> (workspace changes)`).
 ///
 /// Returns `Some(bytes)` only when the driver produced conflict hunks. A
 /// clean result returns `None` so the caller falls back to whole-file
@@ -623,14 +687,15 @@ fn hunk_level_merge(
     ours_ws: &str,
     theirs: &[u8],
     theirs_ws: &str,
+    names: Names,
 ) -> Option<Vec<u8>> {
     let result = maw_git::merge::merge_text(
         base.unwrap_or(b""),
         ours,
         theirs,
-        &open_label(ours_ws),
+        names.open_label(ours_ws),
         "base",
-        &close_label(theirs_ws),
+        &names.close_label(theirs_ws),
     )
     .ok()?;
     match result {
@@ -647,10 +712,11 @@ fn render_whole_file_marker_blocks(
     base_bytes: Option<&[u8]>,
     sides: &[ConflictSide],
     side_bytes: &[Vec<u8>],
+    names: Names,
 ) {
     // First side — always carries the full header-to-base triplet.
     let first = &sides[0];
-    out.extend_from_slice(marker_open(&first.workspace).as_bytes());
+    out.extend_from_slice(names.open(&first.workspace).as_bytes());
     out.push(b'\n');
     push_with_trailing_newline(out, &side_bytes[0]);
     out.extend_from_slice(MARKER_BASE.as_bytes());
@@ -671,11 +737,11 @@ fn render_whole_file_marker_blocks(
         out.extend_from_slice(MARKER_SEP.as_bytes());
         out.push(b'\n');
         push_with_trailing_newline(out, &side_bytes[i]);
-        out.extend_from_slice(marker_close(&side.workspace).as_bytes());
+        out.extend_from_slice(names.close(&side.workspace).as_bytes());
         out.push(b'\n');
         // Re-open a new block for the subsequent side so the structure stays
         // `<<<<<<< / ||||||| base / (empty) / ======= / ... / >>>>>>>`.
-        out.extend_from_slice(marker_open(&first.workspace).as_bytes());
+        out.extend_from_slice(names.open(&first.workspace).as_bytes());
         out.push(b'\n');
         push_with_trailing_newline(out, &side_bytes[0]);
         out.extend_from_slice(MARKER_BASE.as_bytes());
@@ -693,7 +759,7 @@ fn render_whole_file_marker_blocks(
     out.extend_from_slice(MARKER_SEP.as_bytes());
     out.push(b'\n');
     push_with_trailing_newline(out, &side_bytes[last_idx]);
-    out.extend_from_slice(marker_close(&last.workspace).as_bytes());
+    out.extend_from_slice(names.close(&last.workspace).as_bytes());
     out.push(b'\n');
 }
 
@@ -714,6 +780,7 @@ fn render_binary_content_conflict(
     path: &Path,
     sides: &[ConflictSide],
     side_bytes: &[Vec<u8>],
+    names: Names,
 ) -> Vec<u8> {
     // bn-drk3: same per-extension comment token as the text-conflict header
     // (`render_content_conflict`) — see `header_prefix_for` for rationale.
@@ -732,7 +799,12 @@ fn render_binary_content_conflict(
     );
     for side in sides {
         out.extend_from_slice(
-            format!("{prefix} side: {}  @  {}\n", side.workspace, side.content).as_bytes(),
+            format!(
+                "{prefix} side: {}  @  {}\n",
+                names.label(&side.workspace),
+                side.content
+            )
+            .as_bytes(),
         );
     }
     out.push(b'\n');
@@ -743,7 +815,7 @@ fn render_binary_content_conflict(
     // section at the end so tools like `file` / `diff` still see *something*.
     let first = &sides[0];
     let last = sides.last().unwrap_or(first);
-    out.extend_from_slice(marker_open(&first.workspace).as_bytes());
+    out.extend_from_slice(names.open(&first.workspace).as_bytes());
     out.push(b'\n');
     out.extend_from_slice(b"(binary content -- bytes not inlined)\n");
     out.extend_from_slice(MARKER_BASE.as_bytes());
@@ -751,7 +823,7 @@ fn render_binary_content_conflict(
     out.extend_from_slice(MARKER_SEP.as_bytes());
     out.push(b'\n');
     out.extend_from_slice(b"(binary content -- bytes not inlined)\n");
-    out.extend_from_slice(marker_close(&last.workspace).as_bytes());
+    out.extend_from_slice(names.close(&last.workspace).as_bytes());
     out.push(b'\n');
 
     // Suffix: raw bytes of the first side (epoch, in the rebase flow) so
@@ -761,7 +833,7 @@ fn render_binary_content_conflict(
     out.extend_from_slice(
         format!(
             "\n{prefix} ----- verbatim bytes of side `{}` below (chosen arbitrarily) -----\n",
-            first.workspace
+            names.label(&first.workspace)
         )
         .as_bytes(),
     );
@@ -780,20 +852,26 @@ fn render_add_add_conflict(
     repo: &dyn GitRepo,
     path: &Path,
     sides: &[ConflictSide],
+    names: Names,
 ) -> Result<Vec<u8>, MaterializeError> {
     let mut side_bytes: Vec<Vec<u8>> = Vec::with_capacity(sides.len());
     for s in sides {
         side_bytes.push(read_side_blob(repo, path, &s.content)?);
     }
     if side_bytes.iter().any(|b| !looks_text(b)) {
-        return Ok(render_binary_content_conflict(path, sides, &side_bytes));
+        return Ok(render_binary_content_conflict(
+            path,
+            sides,
+            &side_bytes,
+            names,
+        ));
     }
 
     let mut out: Vec<u8> = Vec::new();
     out.extend_from_slice(format!("# add/add conflict at {}\n\n", path.display()).as_bytes());
 
     let first = &sides[0];
-    out.extend_from_slice(marker_open(&first.workspace).as_bytes());
+    out.extend_from_slice(names.open(&first.workspace).as_bytes());
     out.push(b'\n');
     push_with_trailing_newline(&mut out, &side_bytes[0]);
     out.extend_from_slice(MARKER_BASE.as_bytes());
@@ -809,9 +887,9 @@ fn render_add_add_conflict(
         out.extend_from_slice(MARKER_SEP.as_bytes());
         out.push(b'\n');
         push_with_trailing_newline(&mut out, &side_bytes[i]);
-        out.extend_from_slice(marker_close(&side.workspace).as_bytes());
+        out.extend_from_slice(names.close(&side.workspace).as_bytes());
         out.push(b'\n');
-        out.extend_from_slice(marker_open(&first.workspace).as_bytes());
+        out.extend_from_slice(names.open(&first.workspace).as_bytes());
         out.push(b'\n');
         push_with_trailing_newline(&mut out, &side_bytes[0]);
         out.extend_from_slice(MARKER_BASE.as_bytes());
@@ -823,7 +901,7 @@ fn render_add_add_conflict(
     out.extend_from_slice(MARKER_SEP.as_bytes());
     out.push(b'\n');
     push_with_trailing_newline(&mut out, &side_bytes[last_idx]);
-    out.extend_from_slice(marker_close(&last.workspace).as_bytes());
+    out.extend_from_slice(names.close(&last.workspace).as_bytes());
     out.push(b'\n');
     Ok(out)
 }
@@ -844,6 +922,10 @@ fn render_add_add_conflict(
 /// (bn-2dy1): one side has a FILE at the carried collision-root path while the
 /// other has files under it as a directory. The note explains the clash and
 /// the resolution semantics.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the fields of the conflict, and how to render it"
+)]
 fn render_modify_delete_conflict(
     repo: &dyn GitRepo,
     path: &Path,
@@ -852,6 +934,7 @@ fn render_modify_delete_conflict(
     modified_content: &GitOid,
     rename_hint: Option<&Path>,
     df_hint: Option<&Path>,
+    names: Names,
 ) -> Result<Vec<u8>, MaterializeError> {
     let modifier_bytes = read_side_blob(repo, path, modified_content)?;
 
@@ -860,12 +943,18 @@ fn render_modify_delete_conflict(
     out.extend_from_slice(
         format!(
             "# modifier: {} @ {}\n",
-            modifier.workspace, modifier.content
+            names.label(&modifier.workspace),
+            modifier.content
         )
         .as_bytes(),
     );
     out.extend_from_slice(
-        format!("# deleter:  {} @ {}\n", deleter.workspace, deleter.content).as_bytes(),
+        format!(
+            "# deleter:  {} @ {}\n",
+            names.label(&deleter.workspace),
+            deleter.content
+        )
+        .as_bytes(),
     );
     // bn-heb8: when the epoch renamed the file, tell the user where to find
     // the content and how to carry their edit forward.
@@ -896,10 +985,14 @@ fn render_modify_delete_conflict(
             )
             .as_bytes(),
         );
+        let (keep, restores) = match names {
+            Names::Main => (main_side(&modifier.workspace), "main's"),
+            Names::Epoch => (EPOCH_SIDE, "the epoch's"),
+        };
         out.extend_from_slice(
             format!(
                 "# to resolve: --keep {}  keeps this workspace content\n\
-                 #             --keep epoch  removes it and restores the epoch's version of '{}'\n",
+                 #             --keep {keep}  removes it and restores {restores} version of '{}'\n",
                 modifier.workspace,
                 region.display()
             )
@@ -908,7 +1001,7 @@ fn render_modify_delete_conflict(
     }
     out.push(b'\n');
 
-    out.extend_from_slice(marker_open(&modifier.workspace).as_bytes());
+    out.extend_from_slice(names.open(&modifier.workspace).as_bytes());
     out.push(b'\n');
     if looks_text(&modifier_bytes) {
         push_with_trailing_newline(&mut out, &modifier_bytes);
@@ -921,8 +1014,9 @@ fn render_modify_delete_conflict(
     // "what was there before the delete" anchor.
     out.extend_from_slice(MARKER_SEP.as_bytes());
     out.push(b'\n');
-    out.extend_from_slice(format!("(deleted by {})\n", deleter.workspace).as_bytes());
-    out.extend_from_slice(marker_close(&deleter.workspace).as_bytes());
+    let who = names.short(&deleter.workspace);
+    out.extend_from_slice(format!("(deleted by {who})\n").as_bytes());
+    out.extend_from_slice(names.close(&deleter.workspace).as_bytes());
     out.push(b'\n');
 
     // Preserve the verbatim binary modifier bytes so automation opening the
@@ -931,7 +1025,7 @@ fn render_modify_delete_conflict(
         out.extend_from_slice(
             format!(
                 "\n# ----- verbatim bytes of modifier `{}` below -----\n",
-                modifier.workspace
+                names.label(&modifier.workspace)
             )
             .as_bytes(),
         );
@@ -973,6 +1067,27 @@ pub fn materialize(
     tree: &ConflictTree,
     repo: &dyn GitRepo,
 ) -> Result<MaterializedOutput, MaterializeError> {
+    materialize_with(tree, repo, Names::Main)
+}
+
+/// [`materialize`] as a maw before 1.0.0-pre.27 did it: main's side is called
+/// `epoch` in the text of the conflicts.
+///
+/// # Errors
+///
+/// As [`materialize`].
+pub fn materialize_as_older_maw(
+    tree: &ConflictTree,
+    repo: &dyn GitRepo,
+) -> Result<MaterializedOutput, MaterializeError> {
+    materialize_with(tree, repo, Names::Epoch)
+}
+
+fn materialize_with(
+    tree: &ConflictTree,
+    repo: &dyn GitRepo,
+    names: Names,
+) -> Result<MaterializedOutput, MaterializeError> {
     let mut entries: BTreeMap<PathBuf, FinalEntry> = BTreeMap::new();
 
     // Clean entries pass through unchanged.
@@ -986,8 +1101,8 @@ pub fn materialize(
         let content = match conflict {
             Conflict::Content {
                 base, sides, atoms, ..
-            } => render_content_conflict(repo, path, base.as_ref(), sides, atoms)?,
-            Conflict::AddAdd { sides, .. } => render_add_add_conflict(repo, path, sides)?,
+            } => render_content_conflict(repo, path, base.as_ref(), sides, atoms, names)?,
+            Conflict::AddAdd { sides, .. } => render_add_add_conflict(repo, path, sides, names)?,
             Conflict::ModifyDelete {
                 modifier,
                 deleter,
@@ -1003,6 +1118,7 @@ pub fn materialize(
                 modified_content,
                 rename_hint.as_deref(),
                 df_hint.as_deref(),
+                names,
             )?,
             Conflict::DivergentRename { .. } => {
                 return Err(MaterializeError::UnsupportedDivergentRename { path: path.clone() });
@@ -1324,6 +1440,100 @@ mod tests {
         fn blob(&self, bytes: &[u8]) -> GitOid {
             let git_oid = self.repo.write_blob(bytes).expect("write_blob");
             GitOid::new(&git_oid.to_string()).expect("valid 40-char hex")
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // bn-34ixf: what an older maw wrote
+    // -----------------------------------------------------------------------
+
+    /// Byte for byte what 1.0.0-pre.26 wrote. `--accept-current` finds the lines at
+    /// the top of such a file with it. The path has the text of today's label.
+    #[test]
+    fn the_text_of_an_older_maw() {
+        let fx = Fx::new();
+        let [base, main, own] = [b"base\n", b"main\n", b"mine\n"].map(|text| fx.blob(text));
+        let [bin_main, bin_own] = [b"\0main", b"\0mine"].map(|bytes| fx.blob(bytes));
+        let path = PathBuf::from("a\n# side main (current) blob: b");
+        let id = FileId::new(7);
+        let modify_delete =
+            |modifier: ConflictSide, deleter: ConflictSide, df: bool| Conflict::ModifyDelete {
+                path: path.clone(),
+                file_id: id,
+                modified_content: modifier.content.clone(),
+                modifier,
+                deleter,
+                rename_hint: (!df).then(|| PathBuf::from("main (current)")),
+                df_hint: df.then(|| PathBuf::from("--keep main  removes")),
+            };
+        let content = |base: Option<&GitOid>, main: &GitOid, own: &GitOid| Conflict::Content {
+            path: path.clone(),
+            file_id: id,
+            base: base.cloned(),
+            sides: vec![side("epoch", main.clone()), side("main", own.clone())],
+            atoms: vec![],
+        };
+        let at = path.display();
+        let markers = "<<<<<<< epoch (current)\nmain\n||||||| base\nbase\n=======\nmine\n\
+                       >>>>>>> main (workspace changes)\n";
+        let not_inlined = "(binary content -- bytes not inlined)";
+        let cases = [
+            (
+                content(Some(&base), &main, &own),
+                format!(
+                    "# structured conflict at {at}\n# base blob: {base}\n\
+                     # side epoch blob: {main}\n# side main blob: {own}\n\n{markers}"
+                ),
+            ),
+            (
+                content(None, &bin_main, &bin_own),
+                format!(
+                    "# BINARY CONFLICT at {at} \u{2014} inlined markers would corrupt the file.\n\
+                     # Pick a side with: maw ws resolve <workspace> --keep <side-name>\n\
+                     # side: epoch  @  {bin_main}\n# side: main  @  {bin_own}\n\n\
+                     <<<<<<< epoch (current)\n{not_inlined}\n||||||| base\n=======\n\
+                     {not_inlined}\n>>>>>>> main (workspace changes)\n\n\
+                     # ----- verbatim bytes of side `epoch` below (chosen arbitrarily) -----\n\
+                     \0main"
+                ),
+            ),
+            (
+                modify_delete(side("main", own.clone()), side("epoch", base.clone()), true),
+                format!(
+                    "# modify/delete conflict at {at}\n# modifier: main @ {own}\n\
+                     # deleter:  epoch @ {base}\n\
+                     # note: D/F path clash \u{2014} '--keep main  removes' is a FILE on one side \
+                     and a directory on the other\n\
+                     # to resolve: --keep main  keeps this workspace content\n\
+                     #             --keep epoch  removes it and restores the epoch's version of \
+                     '--keep main  removes'\n\n\
+                     <<<<<<< main\nmine\n||||||| base\n=======\n(deleted by epoch)\n>>>>>>> epoch\n"
+                ),
+            ),
+            (
+                modify_delete(
+                    side("epoch", main.clone()),
+                    side("main", base.clone()),
+                    false,
+                ),
+                format!(
+                    "# modify/delete conflict at {at}\n# modifier: epoch @ {main}\n\
+                     # deleter:  main @ {base}\n\
+                     # note: deleted by rename \u{2014} content now lives at main (current)\n\
+                     # to carry your edit: apply your changes at main (current) instead\n\n\
+                     <<<<<<< epoch (current)\nmain\n||||||| base\n=======\n(deleted by main)\n\
+                     >>>>>>> main (workspace changes)\n"
+                ),
+            ),
+        ];
+        for (conflict, expected) in cases {
+            let mut tree = ConflictTree::new(epoch());
+            tree.conflicts.insert(path.clone(), conflict);
+            let out = materialize_as_older_maw(&tree, fx.repo.as_ref()).expect("render");
+            let FinalEntry::Rendered { content, .. } = &out.entries[&path] else {
+                panic!("not rendered");
+            };
+            assert_eq!(String::from_utf8_lossy(content), expected);
         }
     }
 
@@ -1661,7 +1871,7 @@ mod tests {
         };
         let text = std::str::from_utf8(&content).expect("operation should succeed");
         assert!(
-            text.contains("<<<<<<< epoch (current)"),
+            text.contains("<<<<<<< main (current)"),
             "first side label missing; got:\n{text}"
         );
         assert!(
@@ -1669,7 +1879,7 @@ mod tests {
             "closing label must use second side's name (`feature`), not `epoch`; got:\n{text}"
         );
         assert!(
-            !text.contains(">>>>>>> epoch (workspace changes)"),
+            !text.contains(">>>>>>> main (current) (workspace changes)"),
             "closing label must not say `epoch`; got:\n{text}"
         );
     }
@@ -2122,7 +2332,7 @@ mod tests {
             "base blob OID missing from header; got:\n{text}"
         );
         assert!(
-            text.contains(&format!("// side epoch blob: {epoch_oid}\n")),
+            text.contains(&format!("// side main (current) blob: {epoch_oid}\n")),
             "epoch side blob OID missing from header; got:\n{text}"
         );
         assert!(
@@ -2139,7 +2349,7 @@ mod tests {
         );
         // Labels match the legacy contract exactly.
         assert!(
-            text.contains("<<<<<<< epoch (current)\n"),
+            text.contains("<<<<<<< main (current)\n"),
             "epoch open label missing; got:\n{text}"
         );
         assert!(
@@ -2216,7 +2426,7 @@ mod tests {
         );
         assert!(text.contains("epoch only line"), "got:\n{text}");
         assert!(text.contains("workspace only line"), "got:\n{text}");
-        assert!(text.contains("<<<<<<< epoch (current)"), "got:\n{text}");
+        assert!(text.contains("<<<<<<< main (current)"), "got:\n{text}");
         assert!(
             text.contains(">>>>>>> feature (workspace changes)"),
             "got:\n{text}"

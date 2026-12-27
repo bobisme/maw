@@ -119,22 +119,20 @@ fn sync_new_conflict_prints_warning_to_stdout_and_stderr_and_exits_zero() {
     let stderr = String::from_utf8_lossy(&out.stderr);
 
     assert!(
-        stdout.contains("WARNING: Rebase complete"),
-        "stdout must carry the WARNING-prefixed summary; got:\n{stdout}"
+        stdout.contains("CONFLICT: 1 file(s) in 'b' conflict with main")
+            && stdout.contains("  - shared.txt\n"),
+        "stdout must say what conflicts; got:\n{stdout}"
     );
     assert!(
-        stdout.contains("WARNING: Workspace 'b' has") && stdout.contains("unresolved conflict"),
-        "stdout must carry the WARNING-prefixed unresolved-conflict line; got:\n{stdout}"
+        stderr.contains("CONFLICT: 1 file(s) in 'b' have conflict markers: shared.txt"),
+        "stderr must say it too, so it survives stdout-swallowing wrappers; stderr:\n{stderr}"
     );
-    assert!(
-        stderr.contains("WARNING: Rebase complete"),
-        "the conflict summary must be duplicated to stderr so it survives \
-         stdout-swallowing wrappers; stderr:\n{stderr}"
-    );
-    assert!(
-        stderr.contains("WARNING: Workspace 'b' has"),
-        "stderr:\n{stderr}"
-    );
+    for text in [&stdout, &stderr] {
+        assert!(
+            text.contains("How to resolve them: maw ws conflicts b"),
+            "{text}"
+        );
+    }
 }
 
 #[test]

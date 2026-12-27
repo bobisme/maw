@@ -63,7 +63,7 @@ use maw_cli::workspace;
 ///        maw ws merge <name> --into default --destroy --message "feat: ..."
 ///   6. Resolve conflicts if needed, then retry the merge:
 ///        maw ws resolve <name> --list
-///        maw ws resolve <name> --keep epoch | --keep <name> | --keep both
+///        maw ws resolve <name> --keep main | --keep <name> | --keep both
 ///
 ///   If your project uses an orchestrator (e.g. edict), merge through it;
 ///   it runs maw ws merge for you after its checks. Pushing (maw push) is

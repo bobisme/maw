@@ -122,12 +122,12 @@ fn print_touched_text(touched: &WorkspaceTouched) {
     if touched.is_stale {
         println!();
         println!(
-            "WARNING: Workspace '{}' is behind the current epoch (created at epoch {}, repository merge state has moved forward).",
+            "WARNING: Workspace '{}' is behind main (created at epoch {}, repository merge state has moved forward).",
             touched.workspace,
             &touched.base_epoch[..12]
         );
         println!(
-            "  Run `maw ws sync {}` to rebase onto the latest epoch.",
+            "  Run `maw ws sync {}` to take main's changes.",
             touched.workspace
         );
     }

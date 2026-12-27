@@ -14,7 +14,7 @@
 //! rewrites (or deletes) the sidecar to reflect the remaining state.
 //!
 //! V1 scope:
-//! * `--keep epoch` — pick the side whose `workspace == "epoch"` (see
+//! * `--keep main` (or `epoch`) — pick the side whose `workspace == "epoch"` (see
 //!   [`crates/maw-cli/src/workspace/sync/rebase.rs`] `promote_overlaps_to_conflicts`
 //!   which seeds that literal label).
 //! * `--keep <ws-name>` — pick the side whose `workspace == <ws-name>`.
@@ -41,7 +41,9 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
 
-use maw_core::merge::materialize::{FinalEntry, looks_text, materialize};
+use maw_core::merge::materialize::{
+    FinalEntry, MAIN_LABEL, looks_text, main_side, materialize, materialize_as_older_maw,
+};
 use maw_core::merge::types::ConflictTree;
 use maw_core::model::conflict::{Conflict, ConflictSide, ConflictSideMode};
 use maw_core::model::types::{EpochId, GitOid};
@@ -204,14 +206,16 @@ pub fn list_conflicts(
     }
 
     if entries.is_empty() {
-        println!("No structured conflicts in '{workspace}'.");
+        println!("No conflicts in '{workspace}'.");
         return Ok(());
     }
 
-    println!("{} structured conflict(s) in '{workspace}':", entries.len());
+    println!("{} conflict(s) in '{workspace}':", entries.len());
     for (path, conflict) in &entries {
         let shape = conflict.variant_name();
-        let sides_desc = conflict.workspaces().join(", ");
+        let sides = conflict.workspaces();
+        let sides: Vec<&str> = sides.iter().map(|side| shown(conflict, side)).collect();
+        let sides_desc = sides.join(", ");
         match conflict {
             Conflict::Content { atoms, .. } => {
                 if atoms.is_empty() {
@@ -260,24 +264,85 @@ pub fn list_conflicts(
     Ok(())
 }
 
-/// Print the "To resolve:" `--keep` option summary shared by the `--list`
-/// text output above.
+/// The command that finishes a resolution.
+pub fn commit_command(workspace: &str) -> String {
+    format!("maw exec {workspace} -- git commit -am \"fix: resolve conflicts with main\"")
+}
+
 fn print_resolve_hint(workspace: &str) {
     println!();
-    println!("To resolve:");
-    println!("  maw ws resolve {workspace} --keep epoch            # keep epoch version");
+    println!("To resolve, for each file one of these:");
+    println!("  - Edit it. Delete the conflict markers, and the lines that maw wrote at the top.");
     println!(
-        "  maw ws resolve {workspace} --keep <ws-name>        # keep a specific workspace side"
+        "  - maw ws resolve {workspace} --keep {} <file>    main's side where the two conflict",
+        main_side(workspace)
     );
     println!(
-        "  maw ws resolve {workspace} --keep both             # keep all sides (concatenated)"
+        "  - maw ws resolve {workspace} --keep {workspace} <file>    {workspace}'s side where the two conflict"
     );
     println!(
-        "  maw ws resolve {workspace} --keep union            # keep all sides (deduped, ours-first)"
+        "  - maw ws resolve {workspace} --keep both <file>    the lines of both (--keep union: the same line once)"
     );
+    println!("Then commit: {}", commit_command(workspace));
+}
+
+/// Of files with a recorded conflict that is not resolved yet: those that still
+/// have it in them, those with only the lines that maw wrote at the top, and those
+/// without either.
+fn by_state_of_file<'a>(
+    ws_path: &Path,
+    paths: impl IntoIterator<Item = &'a PathBuf>,
+) -> [Vec<&'a PathBuf>; 3] {
+    let mut states = [const { Vec::new() }; 3];
+    for path in paths {
+        let state = match std::fs::read(ws_path.join(path)) {
+            Ok(file) if contains_conflict_marker_line(&file) => 0,
+            Ok(file) if begins_with_known_header(&file) => 1,
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => 0,
+            _ => 2,
+        };
+        states[state].push(path);
+    }
+    states
+}
+
+fn names(paths: &[&PathBuf]) -> String {
+    let paths: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
+    paths.join(", ")
+}
+
+fn print_how_to_delete_header(workspace: &str, paths: &[&PathBuf]) {
+    let paths: Vec<PathBuf> = paths.iter().map(|path| (*path).clone()).collect();
     println!(
-        "  maw ws resolve {workspace} --accept-current -- PATH # preserve a manual resolution"
+        "  Delete these lines, or: {}",
+        accept_current_command(workspace, &paths)
     );
+}
+
+/// What there is still to do after some conflicts were resolved.
+fn print_what_is_left(workspace: &str, ws_path: &Path, left: &BTreeSet<PathBuf>) {
+    let [marked, with_header, resolved] = by_state_of_file(ws_path, left);
+    println!();
+    if !resolved.is_empty() {
+        println!("Resolved, but not committed: {}", names(&resolved));
+    }
+    if !with_header.is_empty() {
+        println!(
+            "Without conflict markers, but still with the lines that maw wrote at the top: {}",
+            names(&with_header)
+        );
+        print_how_to_delete_header(workspace, &with_header);
+    }
+    if !marked.is_empty() {
+        println!("Still with conflict markers: {}", names(&marked));
+        println!("  What each side wanted: maw ws conflicts {workspace}");
+    }
+    if marked.is_empty() && with_header.is_empty() {
+        println!(
+            "No file has conflict markers any more. Commit, and the conflicts are resolved: {}",
+            commit_command(workspace)
+        );
+    }
 }
 
 /// Render `--list` with any placeholder-only paths included in the same
@@ -396,34 +461,54 @@ fn list_conflicts_with_placeholders(
         return Ok(());
     }
 
-    if structured_count > 0 {
-        list_conflicts(tree, workspace, filter_paths, format)?;
+    let open: Vec<String> = entries
+        .iter()
+        .filter(|(path, _)| !pending_current.contains(*path))
+        .map(|(path, _)| path.display().to_string())
+        .collect();
+    if !open.is_empty() {
+        list_conflicts(tree, workspace, &open, format)?;
         println!();
     }
-    if !placeholder_only.is_empty() {
+    // Those without markers on disk are resolved there, and named below.
+    let unrecorded: Vec<&PathBuf> = placeholder_only
+        .iter()
+        .filter(|path| !pending_current.contains(*path))
+        .collect();
+    if !unrecorded.is_empty() {
         println!(
-            "{} additional conflict path(s) remain in committed maw placeholder state:",
-            placeholder_only.len()
+            "{} more file(s) have the text of a conflict that is not recorded:",
+            unrecorded.len()
         );
-        for path in &placeholder_only {
-            println!("  {}  [placeholder-only]", path.display());
-        }
-    }
-    if pending_current.is_empty() {
-        println!();
-        println!("To resolve the remaining placeholder:");
-        println!("  maw ws resolve {workspace} --keep <side>");
-    } else {
-        println!("Current content appears manually resolved and awaits explicit acceptance:");
-        for path in &pending_current {
+        for path in &unrecorded {
             println!("  {}", path.display());
         }
-        println!();
-        println!("To preserve those exact current bytes:");
-        println!(
-            "  {}",
-            accept_current_command(workspace, &pending_current.into_iter().collect::<Vec<_>>())
-        );
+        println!("To resolve: edit them and commit.");
+    }
+    if !pending_current.is_empty() {
+        if !unrecorded.is_empty() {
+            println!();
+        }
+        let [_, with_header, resolved] = by_state_of_file(ws_path, &pending_current);
+        if !resolved.is_empty() {
+            println!("Resolved, but not committed: {}", names(&resolved));
+        }
+        if !with_header.is_empty() {
+            println!(
+                "Without conflict markers, but still with the lines that maw wrote at the top: {}",
+                names(&with_header)
+            );
+        }
+        let all_resolved = open.is_empty() && unrecorded.is_empty();
+        if !with_header.is_empty() && all_resolved {
+            println!("To commit without these lines:");
+            let paths: Vec<PathBuf> = pending_current.iter().cloned().collect();
+            println!("  {}", accept_current_command(workspace, &paths));
+        } else if !with_header.is_empty() {
+            print_how_to_delete_header(workspace, &with_header);
+        } else if all_resolved {
+            println!("To commit: {}", commit_command(workspace));
+        }
     }
     Ok(())
 }
@@ -638,8 +723,9 @@ fn run_accept_current(
     let repo = git::GixRepo::open(ws_path).map_err(|error| {
         anyhow::anyhow!("Failed to open git repo at {}: {error}", ws_path.display())
     })?;
-    let projection = materialize(&tree, &repo)
-        .map_err(|error| anyhow::anyhow!("failed to reconstruct conflict placeholders: {error}"))?;
+    let failed = |error| anyhow::anyhow!("failed to reconstruct conflict placeholders: {error}");
+    let projection = materialize(&tree, &repo).map_err(failed)?;
+    let older = materialize_as_older_maw(&tree, &repo).map_err(failed)?;
 
     let known: BTreeSet<PathBuf> = tree
         .conflicts
@@ -715,9 +801,14 @@ fn run_accept_current(
             Some(FinalEntry::Rendered {
                 content: rendered, ..
             }) => {
-                let expected = rendered_header(rendered)?;
-                if current.starts_with(expected) {
-                    Some(current[expected.len()..].to_vec())
+                let mut rest = current.strip_prefix(rendered_header(rendered)?);
+                if rest.is_none()
+                    && let Some(FinalEntry::Rendered { content, .. }) = older.entries.get(path)
+                {
+                    rest = current.strip_prefix(rendered_header(content)?);
+                }
+                if let Some(rest) = rest {
+                    Some(rest.to_vec())
                 } else if begins_with_known_header(&current) {
                     bail!(
                         "Refusing --accept-current because the maw header in '{}' does not \
@@ -930,6 +1021,33 @@ pub fn parse_decisions(raw: &[String]) -> Result<Vec<Decision>> {
 // Side picking
 // ---------------------------------------------------------------------------
 
+/// Whether a side of the conflict is a workspace called `main`.
+fn has_workspace_main(conflict: &Conflict) -> bool {
+    conflict
+        .workspaces()
+        .iter()
+        .flat_map(|side| side.split(','))
+        .any(|side| side.trim() == "main" || side.trim().starts_with("main#"))
+}
+
+/// The side that `--keep <name>` means. The name can be the one in the file too.
+fn side_named(conflict: &Conflict, name: &str) -> String {
+    if name == MAIN_LABEL || (name == "main" && !has_workspace_main(conflict)) {
+        EPOCH_LABEL.to_owned()
+    } else {
+        name.to_owned()
+    }
+}
+
+/// What people see for a side.
+fn shown<'a>(conflict: &Conflict, side: &'a str) -> &'a str {
+    if side == EPOCH_LABEL && !has_workspace_main(conflict) {
+        "main"
+    } else {
+        side
+    }
+}
+
 /// Outcome of matching `target` against a side list.
 enum SideMatch<'a> {
     /// A single side matched unambiguously (exact / comma-split / prefix).
@@ -1027,10 +1145,13 @@ fn pick_single_side_oid(conflict: &Conflict, target: &str) -> Result<Option<GitO
                     );
                 }
                 SideMatch::None => {
-                    let available: Vec<&str> = sides.iter().map(|s| s.workspace.as_str()).collect();
+                    let available: Vec<&str> = sides
+                        .iter()
+                        .map(|s| shown(conflict, &s.workspace))
+                        .collect();
                     bail!(
                         "Side '{}' not found for path. Available: [{}], plus 'both'.",
-                        target,
+                        shown(conflict, target),
                         available.join(", ")
                     );
                 }
@@ -1051,9 +1172,9 @@ fn pick_single_side_oid(conflict: &Conflict, target: &str) -> Result<Option<GitO
             } else {
                 bail!(
                     "Side '{}' not found. Available: [{}, {}] (modifier, deleter).",
-                    target,
-                    modifier.workspace,
-                    deleter.workspace
+                    shown(conflict, target),
+                    shown(conflict, &modifier.workspace),
+                    shown(conflict, &deleter.workspace)
                 );
             }
         }
@@ -1515,7 +1636,7 @@ fn apply_decision(
             )
             .map_err(|e| {
                 anyhow::anyhow!(
-                    "--keep epoch 3-way merge failed for {}: {e}",
+                    "cannot take main's side of {}: the 3-way merge failed: {e}",
                     rel_path.display()
                 )
             })?;
@@ -1566,7 +1687,7 @@ fn apply_decision(
         .is_none()
     {
         eprintln!(
-            "warning: --keep epoch is using legacy blob-replace semantics for {}; \
+            "warning: main's whole version replaces {}; \
              no merge-base OID is available so non-overlapping workspace edits may be \
              dropped. Verify with: maw exec {workspace} -- git diff HEAD~1 -- {}",
             rel_path.display(),
@@ -1791,7 +1912,7 @@ fn apply_decision(
                 eprintln!(
                     "note: discarded workspace edit at {} \
                      (blob {oid} — recover with: git cat-file blob {oid})\n\
-                     note: epoch renamed this file to {}; apply your edit there",
+                     note: main renamed this file to {}; apply your edit there",
                     rel_path.display(),
                     new_path.display(),
                 );
@@ -2329,13 +2450,14 @@ fn run_structured_impl(
         bail!(
             "Must specify --keep, --accept-current, or --list.\n\
              \n  Examples:\n\
-             \n    maw ws resolve {workspace} --keep epoch              # keep epoch side\n\
-             \n    maw ws resolve {workspace} --keep <ws-name>          # keep specific workspace\n\
+             \n    maw ws resolve {workspace} --keep {}               # main's side\n\
+             \n    maw ws resolve {workspace} --keep {workspace}        # the workspace's side\n\
              \n    maw ws resolve {workspace} --keep both               # keep all sides\n\
              \n    maw ws resolve {workspace} --keep union              # keep all sides, deduped\n\
              \n    maw ws resolve {workspace} --keep PATH=<name>        # resolve one file\n\
              \n    maw ws resolve {workspace} --accept-current -- PATH # accept manual resolution\n\
-             \n    maw ws resolve {workspace} --list                    # list conflicts"
+             \n    maw ws resolve {workspace} --list                    # list conflicts",
+            main_side(workspace)
         );
     }
 
@@ -2444,6 +2566,7 @@ fn run_structured_impl(
             } => Some(region.clone()),
             _ => None,
         };
+        let target = side_named(&conflict, &target);
         match apply_decision(repo_dyn, &conflict, &target, rel, workspace, sanity_cfg) {
             Ok(outcome) => {
                 // A Deleted outcome on a D/F conflict means the user kept the
@@ -2498,17 +2621,18 @@ fn run_structured_impl(
         });
         if region_still_contested {
             eprintln!(
-                "note: epoch side of D/F clash at '{}' NOT restored yet — other conflicts \
+                "note: main's side of D/F clash at '{}' NOT restored yet — other conflicts \
                  under this region are still unresolved. It will be restored when the last \
-                 one is resolved with --keep epoch.",
-                region.display()
+                 one is resolved with --keep {}.",
+                region.display(),
+                main_side(workspace)
             );
             continue;
         }
         match restore_epoch_region(repo_dyn, root, workspace, ws_path, region) {
             Ok(restored) => {
                 for rel in restored {
-                    println!("  restored from epoch: {}", rel.display());
+                    println!("  restored from main: {}", rel.display());
                     resolved.push(rel);
                 }
             }
@@ -2528,7 +2652,7 @@ fn run_structured_impl(
                     format!("'{}'", v.replace('\'', "'\\''"))
                 };
                 eprintln!(
-                    "WARNING: failed to restore epoch side of D/F clash at '{}': {e}\n  \
+                    "WARNING: failed to restore main's side of D/F clash at '{}': {e}\n  \
                      Restore manually (move whatever is at that path aside first):\n    \
                      test ! -e {abs} && test ! -L {abs} && git -C {ws} --literal-pathspecs \
                      restore --source={source} --worktree -- {rel}",
@@ -2648,30 +2772,29 @@ fn run_structured_impl(
             // bn-3mbj / bn-1nwn: surface how each resolution was produced so
             // agents and users know whether per-hunk semantics were applied.
             if three_way_clean.contains(p) {
-                println!(
-                    "  resolved: {} (3-way merge: ws intent on top of epoch)",
-                    p.display()
-                );
+                println!("  resolved: {} (what both sides changed)", p.display());
             } else if three_way_ws_wins.contains(p) {
                 println!(
-                    "  resolved: {} (3-way merge: ws intent on top of epoch, ws wins on overlap)",
+                    "  resolved: {} (what both sides changed; {workspace}'s side where they conflict)",
                     p.display()
                 );
             } else if three_way_epoch_wins.contains(p) {
                 println!(
-                    "  resolved: {} (kept epoch in conflicted hunk(s); preserved cleanly-merged changes from both sides)",
+                    "  resolved: {} (what both sides changed; main's side where they conflict)",
                     p.display()
                 );
             } else if three_way_union.contains(p) {
                 println!(
-                    "  resolved: {} (kept both sides in conflicted hunk(s); preserved cleanly-merged changes from both sides)",
+                    "  resolved: {} (what both sides changed; the lines of both where they conflict)",
                     p.display()
                 );
             } else if three_way_union_dedup.contains(p) {
                 println!(
-                    "  resolved: {} (kept both sides in conflicted hunk(s), deduped identical lines; preserved cleanly-merged changes from both sides)",
+                    "  resolved: {} (what both sides changed; the lines of both where they conflict, the same line once)",
                     p.display()
                 );
+            } else if std::fs::symlink_metadata(ws_path.join(p)).is_err() {
+                println!("  resolved: {} (deleted)", p.display());
             } else {
                 println!("  resolved: {}", p.display());
             }
@@ -2685,15 +2808,15 @@ fn run_structured_impl(
             if sanity_warnings.is_empty() {
                 match &auto_commit_msg {
                     Some(sha) => println!(
-                        "\nAll structured conflicts resolved and committed ({}).",
+                        "\nAll conflicts are resolved and committed ({}).",
                         &sha[..sha.len().min(12)]
                     ),
                     None if !resolved.is_empty() => println!(
-                        "\nAll structured conflicts resolved. Auto-commit created no commit.\n  \
+                        "\nAll conflicts are resolved. There was nothing to commit.\n  \
                          Check: maw exec {workspace} -- git status --short"
                     ),
                     None => {
-                        println!("\nAll structured conflicts resolved.");
+                        println!("\nAll conflicts are resolved.");
                     }
                 }
                 println!(
@@ -2742,15 +2865,7 @@ fn run_structured_impl(
                 );
             }
         } else {
-            let total_original = remaining_paths.len() + resolved.len();
-            println!(
-                "\n{} of {} conflict(s) resolved, {} remaining. \
-                 Run `maw ws resolve {workspace} --list` to continue, \
-                 or `maw exec {workspace} -- git commit -m ...` to save progress.",
-                resolved.len(),
-                total_original,
-                remaining_paths.len(),
-            );
+            print_what_is_left(workspace, ws_path, &remaining_paths);
         }
     }
 

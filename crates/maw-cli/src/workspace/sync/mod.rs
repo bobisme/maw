@@ -46,8 +46,8 @@ pub use rebase::{
 // respectively, without needing re-exports here.
 // See crates/maw-cli/src/workspace/advance.rs.
 
-/// bn-mq6j: loud, unmissable — WARNING-prefixed and duplicated to stderr so
-/// this doesn't blend into ordinary stdout noise.
+/// A workspace that a sync leaves as it is, because it has open conflicts. All of it
+/// is on stdout. One line goes to stderr too, for who reads only that (bn-mq6j).
 ///
 /// If it is behind, it has uncommitted changes, or somebody changed such a file
 /// and did not resolve it: else the sync would have replaced them (bn-1c0yx).
@@ -58,27 +58,34 @@ fn print_open_conflicts(
     state: &super::conflict_state::EffectiveConflictState,
     is_stale: bool,
 ) {
-    let n = state.conflict_count();
-    let mut lines = vec![if is_stale {
-        format!(
-            "WARNING: Workspace '{ws_name}' was not synced: it has {n} unresolved conflict(s) from an earlier sync:"
-        )
+    let (is, from) = if is_stale {
+        ("was not synced: it", " from an earlier sync")
     } else {
-        format!("WARNING: Workspace '{ws_name}' is up to date, but has {n} unresolved conflict(s):")
-    }];
-    for path in state.unresolved_paths() {
-        lines.push(format!("  - {}", path.display()));
+        ("is up to date, but", "")
+    };
+    let left = super::conflict_state::conflicts_in_files(root, ws_name, ws_path, state);
+    let (what, next, paths) = if left.is_empty() {
+        let commit = super::resolve_structured::commit_command(ws_name);
+        let what = "has resolved conflicts that are not committed";
+        (what.to_owned(), commit, state.unresolved_paths())
+    } else {
+        let what = format!("has {} unresolved conflict(s){from}", left.len());
+        let next = format!("How to resolve them: maw ws conflicts {ws_name}");
+        (what, next, left)
+    };
+    let head = format!("WARNING: Workspace '{ws_name}' {is} {what}");
+    let paths: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
+    eprintln!("{head}: {}. {next}", preview::name_some(&paths));
+    println!("{head}:");
+    for path in paths {
+        println!("  - {path}");
     }
-    lines.push(format!("  Resolve: maw ws resolve {ws_name} --list"));
+    println!("  {next}");
     if is_stale {
-        lines.push(format!("  Then: maw ws sync {ws_name}"));
+        println!("  Then: maw ws sync {ws_name}");
     }
     if let Some(command) = undo::possible(root, ws_name, ws_path) {
-        lines.push(format!("  Or go back to before that sync: {command}"));
-    }
-    for line in lines {
-        println!("{line}");
-        eprintln!("{line}");
+        println!("  Or go back to before that sync: {command}");
     }
 }
 
@@ -399,7 +406,7 @@ fn sync_one_text(name: Option<&str>, no_rebase: bool) -> Result<()> {
         Some(_) => {}
     }
 
-    println!("Workspace '{workspace_name}' is stale (behind current epoch), syncing...");
+    println!("Workspace '{workspace_name}' is stale (behind main), syncing...");
     println!();
 
     // In the git worktree model, "syncing" means updating the worktree's
@@ -994,7 +1001,7 @@ pub fn auto_sync_if_stale(name: &str, _path: &Path) -> Result<()> {
         drop(lock);
         if claim_stale_warning_slot() {
             eprintln!(
-                "WARNING: Workspace '{name}' is behind the current epoch (another merge advanced repository state), \
+                "WARNING: Workspace '{name}' is behind main (another merge advanced repository state), \
                  but git could not determine commit count. Skipping auto-sync to preserve committed work."
             );
             eprintln!(
@@ -1006,7 +1013,7 @@ pub fn auto_sync_if_stale(name: &str, _path: &Path) -> Result<()> {
 
     if git_operation_in_progress(&ws_path) {
         eprintln!(
-            "note: workspace '{name}' is behind the current epoch; not synced during a git \
+            "note: workspace '{name}' is behind main; not synced during a git \
              merge, rebase, cherry-pick, revert or bisect"
         );
         return Ok(());
@@ -1045,7 +1052,7 @@ pub fn auto_sync_if_stale(name: &str, _path: &Path) -> Result<()> {
         drop(lock);
         if claim_stale_warning_slot() {
             eprintln!(
-                "WARNING: Workspace '{name}' is behind the current epoch, but has uncommitted changes. \
+                "WARNING: Workspace '{name}' is behind main, but has uncommitted changes. \
                  Skipping auto-sync to preserve uncommitted work."
             );
             eprintln!("{}", format_dirty_paths(&dirty_entries));
@@ -1082,9 +1089,7 @@ pub fn auto_sync_if_stale(name: &str, _path: &Path) -> Result<()> {
     // sync_worktree_to_epoch_inner provides the remaining safety.
     drop(lock);
 
-    eprintln!(
-        "Workspace '{name}' is behind the current epoch \u{2014} auto-syncing before running command..."
-    );
+    eprintln!("Workspace '{name}' is behind main \u{2014} auto-syncing before running command...");
 
     let outcome = sync_worktree_to_epoch(
         &root,
@@ -1156,7 +1161,7 @@ fn replay_before_command(root: &Path, name: &str, ws_path: &Path) -> Result<()> 
         return Ok(());
     }
     eprintln!(
-        "Workspace '{name}' is behind the current epoch \u{2014} replaying its {} commit(s) onto it before running command...",
+        "Workspace '{name}' is behind main \u{2014} replaying its {} commit(s) onto it before running command...",
         replay.replayed
     );
     match rebase::move_to_replay(root, name, ws_path, &replay, false, "exec") {

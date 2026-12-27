@@ -744,13 +744,13 @@ fn sync_rebase_marks_workspace_conflicted_on_merge_commit() {
     // Load-bearing assertion #2: at least one tracked file has textual
     // conflict markers committed.
     let markers_cmd = std::process::Command::new("git")
-        .args(["grep", "-l", "<<<<<<< epoch"])
+        .args(["grep", "-l", "<<<<<<< main (current)"])
         .current_dir(&ws_path)
         .output()
         .expect("git grep should run");
     assert!(
         markers_cmd.status.success(),
-        "at least one workspace file should contain `<<<<<<< epoch` markers after rebase.\n\
+        "at least one workspace file should contain `<<<<<<< main (current)` markers after rebase.\n\
          git grep stdout: {}\nstderr: {}",
         String::from_utf8_lossy(&markers_cmd.stdout),
         String::from_utf8_lossy(&markers_cmd.stderr),

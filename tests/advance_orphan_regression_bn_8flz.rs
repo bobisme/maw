@@ -240,8 +240,8 @@ fn advance_already_at_epoch_is_noop() {
     );
 
     assert!(
-        stdout.contains("already at the current epoch"),
-        "should say 'already at the current epoch', got: {stdout}"
+        stdout.contains("already has all of main"),
+        "should say 'already has all of main', got: {stdout}"
     );
 
     // HEAD must not change.

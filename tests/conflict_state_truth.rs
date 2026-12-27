@@ -112,7 +112,7 @@ fn sync_replaying_committed_conflict_does_not_claim_cleanly() {
          content sits in HEAD; got:\n{stdout}"
     );
     assert!(
-        stdout.contains("unresolved conflict"),
+        stdout.contains("CONFLICT: 1 file(s) in 'b' conflict with main"),
         "sync summary must surface the residual committed conflict; got:\n{stdout}"
     );
     assert!(
@@ -120,7 +120,7 @@ fn sync_replaying_committed_conflict_does_not_claim_cleanly() {
         "sync summary must name the conflicted path; got:\n{stdout}"
     );
     assert!(
-        stdout.contains("maw ws resolve b"),
+        stdout.contains("How to resolve them: maw ws conflicts b"),
         "sync summary must print the same resolve guidance as the conflicted \
          branch; got:\n{stdout}"
     );
@@ -821,7 +821,7 @@ fn sync_up_to_date_but_conflicted_workspace_reports_conflict() {
 
     // Must name the resolve command.
     assert!(
-        stdout.contains("maw ws resolve b"),
+        stdout.contains("How to resolve them: maw ws conflicts b"),
         "sync output must tell the user how to resolve; got:\n{stdout}"
     );
 
@@ -962,7 +962,7 @@ fn reconstruction_keep_epoch_preserves_disjoint_edit() {
     // The output line must carry the per-hunk suffix, not bare "resolved: fresh.txt".
     let combined = format!("{keep_stdout}{keep_stderr}");
     assert!(
-        combined.contains("kept epoch in conflicted hunk"),
+        combined.contains("what both sides changed; main's side where they conflict"),
         "resolve --keep epoch must use per-hunk semantics (ThreeWayEpochWins suffix); got:\n{combined}"
     );
 
@@ -1012,7 +1012,7 @@ fn reconstruction_keep_ws_preserves_epoch_disjoint_edit() {
     // Output must contain the per-hunk suffix (3-way ws-wins) — not bare "resolved: fresh.txt".
     let combined = format!("{keep_stdout}{keep_stderr}");
     assert!(
-        combined.contains("ws intent on top of epoch"),
+        combined.contains("what both sides changed; b's side where they conflict"),
         "resolve --keep b must use per-hunk semantics (ThreeWayClean or ThreeWayWsWins); got:\n{combined}"
     );
 
@@ -1059,7 +1059,7 @@ fn reconstruction_keep_both_uses_per_hunk_union() {
     // Output must contain the per-hunk union suffix.
     let combined = format!("{keep_stdout}{keep_stderr}");
     assert!(
-        combined.contains("kept both sides in conflicted hunk"),
+        combined.contains("the lines of both where they conflict"),
         "resolve --keep both must use per-hunk union semantics (ThreeWayUnion suffix); got:\n{combined}"
     );
 

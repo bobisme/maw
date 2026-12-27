@@ -96,7 +96,7 @@ const BLOCKS: &[Block] = &[
             "maw ws conflicts <name>\t# what conflicts, and where",
             "maw ws sync <name>\t# write a conflict with main into the files",
             "maw ws resolve <name> --list\t# conflicted files in the workspace",
-            "maw ws resolve <name> --keep epoch | --keep <name> | --keep both",
+            "maw ws resolve <name> --keep main | --keep <name> | --keep both",
         ],
     },
     Block {

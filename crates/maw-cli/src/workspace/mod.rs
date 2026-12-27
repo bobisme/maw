@@ -1679,8 +1679,8 @@ pub enum WorkspaceCommands {
     ///   NAME              resolve ALL conflicted files to NAME's version
     ///   PATH=NAME         resolve one file to NAME's version
     ///
-    /// NAME can be a workspace name, the special value "epoch" (the side
-    /// introduced by rebase), the special value "both" which concatenates
+    /// NAME can be a workspace name, the special value "main" (main's side
+    /// after a sync; "epoch" is the same), the special value "both" which concatenates
     /// all sides (keeping all content), or the special value "union" which
     /// is like "both" but with per-hunk line dedup and stable ordering
     /// (ours' lines first, then theirs' lines that aren't already present).
@@ -1694,7 +1694,7 @@ pub enum WorkspaceCommands {
     /// Examples:
     ///   maw ws resolve default --list                          # list all conflicts
     ///   maw ws resolve default --list src/main.rs              # list one file
-    ///   maw ws resolve default --keep epoch                    # keep epoch (rebase) side
+    ///   maw ws resolve alice --keep main                       # main's side where the two conflict
     ///   maw ws resolve default --keep bn-2sc3                  # resolve all to merged version
     ///   maw ws resolve default --keep default                  # resolve all to local edits
     ///   maw ws resolve default --keep both                     # keep both sides concatenated

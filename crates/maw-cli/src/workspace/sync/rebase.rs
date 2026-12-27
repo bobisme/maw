@@ -200,7 +200,6 @@ pub struct Replay {
     /// The state after the last commit. `None` if there was none to replay:
     /// the new epoch has everything HEAD has.
     state: Option<ConflictTree>,
-    conflicted_steps: usize,
     /// Steps where the post-rebase sanity check (bn-2upt) flagged a path.
     sanity_flagged_steps: usize,
     sanity_flagged_paths: Vec<PathBuf>,
@@ -252,7 +251,7 @@ pub fn rebase_workspace(
     refuse_uncommitted(ws_name, ws_path, "rebase")?;
     if print {
         println!(
-            "Rebasing workspace '{ws_name}' ({ahead_count} commit(s)) onto epoch {}...",
+            "Rebasing workspace '{ws_name}' ({ahead_count} commit(s)) onto main {}...",
             &new_epoch[..std::cmp::min(12, new_epoch.len())]
         );
         println!();
@@ -386,7 +385,6 @@ pub fn replay(
             replayed: 0,
             landed: true,
             state: None,
-            conflicted_steps: 0,
             sanity_flagged_steps: 0,
             sanity_flagged_paths: Vec::new(),
             links: Links::default(),
@@ -427,7 +425,6 @@ pub fn replay(
     let total = commits.len();
     let mut parent_git = new_git;
     let mut replayed = 0usize;
-    let mut conflicted_steps = 0usize;
     let mut made_links = Links::default();
     // The commit replayed before, and whether it was the source of another.
     let mut previous: Option<(git::GitOid, bool)> = None;
@@ -497,7 +494,6 @@ pub fn replay(
             parent_oids[0]
         };
 
-        let mut conflicts_before = state.conflicts.len();
         let step = Step {
             repo: repo_dyn,
             ws_id: &ws_id,
@@ -527,7 +523,6 @@ pub fn replay(
                 &mut WorkspaceOrigins::new(),
                 &mut Vec::new(),
             )?;
-            conflicts_before = result_below.conflicts.len();
             state = on_top_of(repo_dyn, result_below, &state_below, &state)?;
             if let Some(path) = open.untouched.iter().find(|path| {
                 state.clean.get(*path) != result_below.clean.get(*path)
@@ -543,11 +538,6 @@ pub fn replay(
         if !sanity_flagged_this_step.is_empty() {
             sanity_flagged_steps += 1;
             sanity_flagged_paths_total.extend(sanity_flagged_this_step);
-        }
-
-        let step_introduced_conflicts = state.conflicts.len() > conflicts_before;
-        if step_introduced_conflicts {
-            conflicted_steps += 1;
         }
 
         // Materialize, write blobs, build tree, commit.
@@ -652,7 +642,6 @@ pub fn replay(
         replayed,
         landed,
         state: Some(state),
-        conflicted_steps,
         sanity_flagged_steps,
         sanity_flagged_paths: sanity_flagged_paths_total,
         links: made_links,
@@ -969,18 +958,10 @@ fn fast_forward(
     let conflicts =
         match crate::workspace::conflict_state::effective_conflict_state(root, ws_name, ws_path) {
             Ok(residual) if residual.is_conflicted() => {
-                let n = residual.conflict_count();
-                say!(
-                    "Workspace synced, but has {n} unresolved conflict(s) from an earlier \
-                     rebase still committed in this workspace:"
-                );
                 if print {
-                    for path in residual.unresolved_paths() {
-                        println!("  - {}", path.display());
-                    }
-                    print_conflict_guidance(ws_name);
+                    print_conflicts_of_sync(ws_name, 0, &residual.unresolved_paths(), true);
                 }
-                n
+                residual.conflict_count()
             }
             Ok(_) => {
                 say!("Workspace synced successfully.");
@@ -1079,10 +1060,6 @@ fn move_files_and_refs(
 
 /// Say how the rebase went, and clear the sidecars of an earlier one if it left
 /// no conflict.
-#[expect(
-    clippy::too_many_lines,
-    reason = "one message per outcome, nothing else"
-)]
 fn report_replay(
     root: &Path,
     ws_name: &str,
@@ -1115,7 +1092,6 @@ fn report_replay(
 
     let Replay {
         replayed,
-        conflicted_steps,
         sanity_flagged_steps,
         sanity_flagged_paths,
         ..
@@ -1123,27 +1099,12 @@ fn report_replay(
     let conflict_count = state.conflicts.len();
     let mut effective_conflicts = conflict_count;
     if state.has_conflicts() {
-        say!();
         if *sanity_flagged_steps > 0 {
-            warn_line!(
-                "Rebase complete: {replayed} commit(s) replayed, \
-                 {conflicted_steps} with conflicts ({sanity_flagged_steps} sanity-flagged).",
-            );
-        } else {
-            warn_line!(
-                "Rebase complete: {replayed} commit(s) replayed, \
-                 {conflicted_steps} with conflicts.",
-            );
-        }
-        warn_line!("Workspace '{ws_name}' has {conflict_count} unresolved conflict(s):");
-        for path in state.conflicts.keys() {
-            say!("  - {}", path.display());
-            if print {
-                eprintln!("  - {}", path.display());
-            }
+            warn_line!("{sanity_flagged_steps} commit(s) failed the check after a merge.");
         }
         if print {
-            print_conflict_guidance(ws_name);
+            let paths: Vec<PathBuf> = state.conflicts.keys().cloned().collect();
+            print_conflicts_of_sync(ws_name, *replayed, &paths, false);
         }
     } else {
         // bn-21cj: this replay run introduced no NEW conflicts, but the
@@ -1156,18 +1117,8 @@ fn report_replay(
         match crate::workspace::conflict_state::effective_conflict_state(root, ws_name, ws_path) {
             Ok(residual) if residual.is_conflicted() => {
                 effective_conflicts = residual.conflict_count();
-                say!();
-                warn_line!(
-                    "Rebase complete: {replayed} commit(s) replayed, but \
-                     {effective_conflicts} unresolved conflict(s) from an earlier \
-                     rebase are still committed in this workspace:"
-                );
                 if print {
-                    for path in residual.unresolved_paths() {
-                        println!("  - {}", path.display());
-                        eprintln!("  - {}", path.display());
-                    }
-                    print_conflict_guidance(ws_name);
+                    print_conflicts_of_sync(ws_name, *replayed, &residual.unresolved_paths(), true);
                 }
             }
             Ok(residual) => {
@@ -1228,34 +1179,32 @@ fn report_replay(
     }
 }
 
-/// Print the conflict-resolution guidance block shared by the "new conflicts
-/// this run" and the bn-21cj "residual committed conflicts" summaries, so
-/// agents get identical, copy-pastable next steps either way.
-fn print_conflict_guidance(ws_name: &str) {
+/// What a sync that left conflicts did, and the next step (bn-34ixf). All of it is
+/// on stdout. One line goes to stderr too, for who reads only that (bn-mq6j).
+/// `earlier`: they are from a sync before this one (bn-21cj).
+fn print_conflicts_of_sync(ws_name: &str, replayed: usize, paths: &[PathBuf], earlier: bool) {
+    let n = paths.len();
+    let from = if earlier { " of an earlier sync" } else { "" };
     println!();
-    println!("Conflict markers use labeled sides:");
-    println!("  <<<<<<< epoch   — current epoch version");
-    println!("  ||||||| base");
-    println!("  =======");
-    println!("  >>>>>>> {ws_name}   — workspace changes");
-    println!();
-    println!("To resolve:");
-    println!("  maw ws resolve {ws_name} --list                  # list conflicts");
-    println!("  maw ws resolve {ws_name} --keep epoch            # keep epoch version");
-    println!("  maw ws resolve {ws_name} --keep {ws_name}    # keep workspace version");
-    println!("  maw ws resolve {ws_name} --keep both             # keep both sides");
-    println!("  maw ws resolve {ws_name} --keep union            # keep both sides, deduped");
-    println!();
-    // bn-6xpz: since bn-8zqz, any reader (merge --check, resolve --list,
-    // ws conflicts) auto-clears stale conflict metadata after a manual
-    // resolution commit. The trailing `maw ws sync` step that the old
-    // guidance required is no longer necessary — conflict state clears
-    // automatically on the next maw command.
-    println!("After resolving, commit your changes:");
+    println!("CONFLICT: {n} file(s) in '{ws_name}' conflict with main.");
+    let replayed = if replayed == 0 {
+        String::new()
+    } else {
+        format!(", and its {replayed} commit(s) were replayed")
+    };
     println!(
-        "  maw exec {ws_name} -- git add -A && maw exec {ws_name} -- git commit -m \"fix: resolve rebase conflicts\""
+        "'{ws_name}' has all of main now{replayed}. These files are committed with the conflict markers{from}:"
     );
-    println!("  (Conflict state clears automatically on the next maw command.)");
+    for path in paths {
+        println!("  - {}", path.display());
+    }
+    let next = format!("How to resolve them: maw ws conflicts {ws_name}");
+    println!("{next}");
+    let paths: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
+    eprintln!(
+        "CONFLICT: {n} file(s) in '{ws_name}' have conflict markers{from}: {}. {next}",
+        super::preview::name_some(&paths)
+    );
 }
 
 // ---------------------------------------------------------------------------

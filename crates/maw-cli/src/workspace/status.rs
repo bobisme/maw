@@ -469,7 +469,7 @@ fn print_status_text(
     if !stale_persistent.is_empty() {
         println!();
         println!(
-            "Behind current epoch: {} (repository merge state moved forward since last sync)",
+            "Behind main: {} (repository merge state moved forward since last sync)",
             stale_persistent.join(", ")
         );
         for ws in &stale_persistent {
@@ -479,7 +479,7 @@ fn print_status_text(
     if !stale_ephemeral.is_empty() {
         println!();
         println!(
-            "Behind current epoch: {} (repository merge state moved forward — a merge brings them up to date first)",
+            "Behind main: {} (repository merge state moved forward — a merge brings them up to date first)",
             stale_ephemeral.join(", ")
         );
         for ws in &stale_ephemeral {
@@ -556,9 +556,9 @@ fn print_status_pretty(
     // Stale warning
     if is_stale {
         println!(
-            "{yellow}\u{25b2} WARNING:{reset} Workspace is behind the current epoch — another merge advanced repository state since this one was created."
+            "{yellow}\u{25b2} WARNING:{reset} Workspace is behind main — another merge advanced repository state since this one was created."
         );
-        println!("  {gray}Run `maw ws sync {current_ws}` to rebase onto the latest epoch.{reset}");
+        println!("  {gray}Run `maw ws sync {current_ws}` to take main's changes.{reset}");
         println!();
     }
 
@@ -639,7 +639,7 @@ fn print_status_pretty(
     if !stale_persistent.is_empty() {
         println!();
         println!(
-            "{yellow}Behind current epoch:{reset} {} {gray}(repository merge state moved forward since last sync){reset}",
+            "{yellow}Behind main:{reset} {} {gray}(repository merge state moved forward since last sync){reset}",
             stale_persistent.join(", ")
         );
         for ws in &stale_persistent {
@@ -649,7 +649,7 @@ fn print_status_pretty(
     if !stale_ephemeral.is_empty() {
         println!();
         println!(
-            "{yellow}Behind current epoch:{reset} {} {gray}(repository merge state moved forward — a merge brings them up to date first){reset}",
+            "{yellow}Behind main:{reset} {} {gray}(repository merge state moved forward — a merge brings them up to date first){reset}",
             stale_ephemeral.join(", ")
         );
         for ws in &stale_ephemeral {

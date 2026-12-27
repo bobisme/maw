@@ -312,7 +312,7 @@ fn sync_rebase_replays_commits_ahead_of_workspace_epoch() {
 
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
-        stdout.contains("Rebasing workspace 'feature' (1 commit(s)) onto epoch")
+        stdout.contains("Rebasing workspace 'feature' (1 commit(s)) onto main")
             && !stdout.contains("No commits to replay")
             && stdout.contains("Replayed")
             && stdout.contains("Rebase complete: 1 commit(s) replayed cleanly."),
@@ -1057,7 +1057,7 @@ fn stale_warning_prints_at_most_once_per_invocation() {
         );
         let stderr = String::from_utf8_lossy(&out.stderr);
         let warning_count = stderr
-            .matches("WARNING: Workspace 'feature' is behind the current epoch")
+            .matches("WARNING: Workspace 'feature' is behind main")
             .count();
         assert_eq!(
             warning_count, 1,

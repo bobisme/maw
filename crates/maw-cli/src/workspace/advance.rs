@@ -172,7 +172,7 @@ pub fn advance(name: &str, format: OutputFormat) -> Result<()> {
                     new_epoch: old_epoch,
                     success: false,
                     message: format!(
-                        "Workspace '{name}' is already at the current epoch, but has {} unresolved conflict(s).",
+                        "Workspace '{name}' already has all of main, but has {} unresolved conflict(s).",
                         conflicts.len()
                     ),
                     conflicts,
@@ -190,13 +190,13 @@ pub fn advance(name: &str, format: OutputFormat) -> Result<()> {
                 success: true,
                 conflicts: vec![],
                 recovery_ref: None,
-                message: format!("Workspace '{name}' is already at the current epoch."),
+                message: format!("Workspace '{name}' already has all of main."),
                 invariant: report.is_enabled().then_some(report),
             };
             println!("{}", format.serialize(&result)?);
         } else {
-            println!("Workspace '{name}' is already at the current epoch.");
-            println!("  Epoch: {}...", &current_epoch.as_str()[..12]);
+            println!("Workspace '{name}' already has all of main.");
+            println!("  Main: {}...", &current_epoch.as_str()[..12]);
             println!();
             println!("Nothing to do.");
         }
@@ -209,8 +209,8 @@ pub fn advance(name: &str, format: OutputFormat) -> Result<()> {
 
     if !matches!(format, OutputFormat::Json) {
         println!("Advancing workspace '{name}'...");
-        println!("  From epoch: {old_short}...");
-        println!("  To epoch:   {new_short}...");
+        println!("  From main: {old_short}...");
+        println!("  To main:   {new_short}...");
         println!();
     }
 
@@ -265,8 +265,8 @@ pub fn advance(name: &str, format: OutputFormat) -> Result<()> {
         // This replays committed commits ONTO new_epoch using the structured
         // merge engine. It refuses a dirty workspace before changing anything.
         if !matches!(format, OutputFormat::Json) {
-            println!("  Workspace has {committed_ahead} committed commit(s) ahead of base epoch.");
-            println!("  Replaying commits onto new epoch via rebase...");
+            println!("  Workspace has {committed_ahead} committed commit(s) of its own.");
+            println!("  Replaying them onto main...");
             println!();
         }
 
@@ -313,7 +313,7 @@ pub fn advance(name: &str, format: OutputFormat) -> Result<()> {
                     new_epoch: new_epoch.clone(),
                     success: false,
                     message: format!(
-                        "Workspace '{name}' advanced (with rebase) from epoch {old_short}... to {new_short}... with {} conflict(s).",
+                        "Workspace '{name}' advanced (with rebase) from main {old_short}... to {new_short}... with {} conflict(s).",
                         conflicts.len().max(outcome.conflicts)
                     ),
                     conflicts,
@@ -324,7 +324,7 @@ pub fn advance(name: &str, format: OutputFormat) -> Result<()> {
             );
         }
         let message = format!(
-            "Workspace '{name}' advanced (with rebase) from epoch {old_short}... to {new_short}... successfully."
+            "Workspace '{name}' advanced (with rebase) from main {old_short}... to {new_short}... successfully."
         );
         let result = AdvanceResult {
             workspace: name.to_owned(),
@@ -498,7 +498,7 @@ pub fn advance(name: &str, format: OutputFormat) -> Result<()> {
 
     let message = if success {
         format!(
-            "Workspace '{name}' advanced from epoch {old_short}... to {new_short}... successfully."
+            "Workspace '{name}' advanced from main {old_short}... to {new_short}... successfully."
         )
     } else {
         format!(
@@ -695,7 +695,7 @@ fn replay_dirty_files(
     anchor: &str,
     new_epoch: &str,
 ) -> Result<Vec<WorkingCopyConflict>> {
-    let label = "epoch (current)";
+    let label = maw_core::merge::materialize::MAIN_LABEL;
     let replayed = match (in_place, snapshot) {
         (Some(done), _) => merge_in_place(
             ws_path,
@@ -723,14 +723,14 @@ fn replay_dirty_files(
         Err(e) => {
             let Some(snapshot) = snapshot else {
                 bail!(
-                    "Workspace '{name}' is at the new epoch, but a file edited during the \
+                    "Workspace '{name}' has all of main now, but a file edited during the \
                      advance could not be merged: {e:#}\n  \
                      Next: maw ws resolve {name} --list"
                 );
             };
             super::merge::report_unreplayed_snapshot(ws_path, name, &snapshot.oid, pin);
             bail!(
-                "Workspace '{name}' is at the new epoch, but its uncommitted changes could not \
+                "Workspace '{name}' has all of main now, but its uncommitted changes could not \
                  be replayed: {e:#}\n  They are preserved at {}\n  \
                  Next: maw ws resolve {name} --list",
                 pin.unwrap_or(&snapshot.ref_name)
@@ -888,25 +888,25 @@ fn report_replay_conflicts(
     if !plain.is_empty() {
         eprintln!();
         eprintln!(
-            "  WARNING: {} file(s) with uncommitted changes in '{name}' conflict with the new epoch:",
+            "  WARNING: {} file(s) with uncommitted changes in '{name}' conflict with main:",
             plain.len()
         );
         for c in &plain {
             eprintln!("    [{:>20}] {}", c.conflict_type, c.path);
             if kept_edits.contains(&c.path) {
-                eprintln!("      the epoch deleted this file; your edited version is on disk");
+                eprintln!("      main deleted this file; your edited version is on disk");
                 eprintln!(
                     "      take the deletion: maw exec {name} -- rm -f -- {}",
                     quote(&c.path)
                 );
             } else if c.conflict_type == "delete_mod_conflict" {
-                eprintln!("      you deleted this file; the epoch changed it");
+                eprintln!("      you deleted this file; main changed it");
                 eprintln!(
                     "      keep your deletion: maw exec {name} -- rm -f -- {}",
                     quote(&c.path)
                 );
             } else if !advance_conflicts::has_markers(&ws_path.join(&c.path)) {
-                eprintln!("      cannot be merged as text; the epoch's version is on disk");
+                eprintln!("      cannot be merged as text; main's version is on disk");
                 eprintln!(
                     "      take yours: git -C {} --literal-pathspecs restore --source={} --worktree -- {}",
                     super::merge::shell_quote_path(ws_path),
@@ -918,7 +918,10 @@ fn report_replay_conflicts(
         eprintln!();
         eprintln!("  To resolve files with conflict markers (pick one):");
         eprintln!("    maw ws resolve {name} --list          # list conflicted files");
-        eprintln!("    maw ws resolve {name} --keep epoch    # keep the epoch's version");
+        eprintln!(
+            "    maw ws resolve {name} --keep {}     # keep main's version",
+            maw_core::merge::materialize::main_side(name)
+        );
         eprintln!("    maw ws resolve {name} --keep {name}    # keep your version");
         eprintln!("    maw ws resolve {name} --keep both     # keep both sides");
     }

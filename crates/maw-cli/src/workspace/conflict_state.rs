@@ -48,6 +48,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
+use maw_core::merge::materialize::{MAIN_LABEL, OLD_MAIN_LABEL};
 use maw_git::GitRepo as _;
 
 /// One-line notice printed by read paths when they clear a stale sidecar.
@@ -145,6 +146,31 @@ pub fn recorded_conflict_paths(root: &Path, ws_name: &str, ws_path: &Path) -> Ve
             paths
         },
         |state| state.unresolved_paths(),
+    )
+}
+
+/// Which of the workspace's open conflicts are still in its files. The others were
+/// resolved there, and that is not committed. All of them if that cannot be told.
+pub fn conflicts_in_files(
+    root: &Path,
+    ws_name: &str,
+    ws_path: &Path,
+    state: &EffectiveConflictState,
+) -> Vec<PathBuf> {
+    let open = state.unresolved_paths();
+    let Ok(files) = Files::open(root, ws_name, ws_path) else {
+        return open;
+    };
+    open.into_iter()
+        .filter(|path| state.advance_paths.contains(path) || files.is_open_on_disk(path))
+        .collect()
+}
+
+/// [`conflicts_in_files`] at the cost of [`recorded_conflict_paths`].
+pub fn recorded_conflicts_in_files(root: &Path, ws_name: &str, ws_path: &Path) -> Vec<PathBuf> {
+    compute(root, ws_name, ws_path, false).map_or_else(
+        |_| recorded_conflict_paths(root, ws_name, ws_path),
+        |state| conflicts_in_files(root, ws_name, ws_path, &state),
     )
 }
 
@@ -272,16 +298,21 @@ impl<'a> Files<'a> {
 
     /// Whether the file still has a conflict in it, in HEAD or on disk.
     fn is_open(&self, path: &Path) -> bool {
+        self.is_conflict(path, self.committed(self.head, path)) || self.is_open_on_disk(path)
+    }
+
+    fn is_open_on_disk(&self, path: &Path) -> bool {
+        self.is_conflict(path, self.on_disk(path))
+    }
+
+    fn is_conflict(&self, path: &Path, file: Result<Option<Vec<u8>>>) -> bool {
         let base = self
             .base
             .and_then(|base| self.committed(base, path).ok().flatten())
             .unwrap_or_default();
-        let is_conflict = |file: Result<Option<Vec<u8>>>| {
-            file.map_or(true, |bytes| {
-                bytes.is_some_and(|b| has_conflict(&b, &base, self.ws_name))
-            })
-        };
-        is_conflict(self.committed(self.head, path)) || is_conflict(self.on_disk(path))
+        file.map_or(true, |bytes| {
+            bytes.is_some_and(|b| has_conflict(&b, &base, self.ws_name))
+        })
     }
 
     fn committed(&self, commit: maw_git::GitOid, path: &Path) -> Result<Option<Vec<u8>>> {
@@ -340,9 +371,14 @@ pub fn has_marker_of_maw(text: &[u8], ws_name: &str) -> bool {
         let line = line.trim_ascii_end();
         line == b"||||||| base"
             || is_closing_marker_of_maw(line)
-            || line
-                .strip_prefix(b"<<<<<<< ")
-                .is_some_and(|side| side == b"epoch (current)" || side == ws_name.as_bytes())
+            || line.strip_prefix(b"<<<<<<< ").is_some_and(|side| {
+                [
+                    MAIN_LABEL.as_bytes(),
+                    OLD_MAIN_LABEL.as_bytes(),
+                    ws_name.as_bytes(),
+                ]
+                .contains(&side)
+            })
     })
 }
 
@@ -382,8 +418,11 @@ fn conflict_texts(file: &[u8]) -> Vec<&[u8]> {
 }
 
 fn is_closing_marker_of_maw(line: &[u8]) -> bool {
+    // `epoch`: before 1.0.0-pre.27.
     line == b">>>>>>> epoch"
-        || (line.starts_with(b">>>>>>> ") && line.ends_with(b" (workspace changes)"))
+        || line.strip_prefix(b">>>>>>> ").is_some_and(|side| {
+            side == MAIN_LABEL.as_bytes() || side.ends_with(b" (workspace changes)")
+        })
 }
 
 fn compute(

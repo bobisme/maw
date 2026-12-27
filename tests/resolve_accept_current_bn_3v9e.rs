@@ -123,7 +123,8 @@ fn keep_refuses_hand_resolution_and_accept_current_preserves_it() {
 
     let list = repo.maw_ok(&["ws", "resolve", "b", "--list"]);
     assert!(
-        list.contains("awaits explicit acceptance") && list.contains("--accept-current"),
+        list.contains("still with the lines that maw wrote at the top")
+            && list.contains("--accept-current"),
         "list output must identify the manual-resolution state; got:\n{list}"
     );
 

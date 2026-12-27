@@ -676,7 +676,7 @@ where
     if let Ok(ws_epoch_oid) = resolve_rev_oid(root, &ws_epoch_ref) {
         let short = ws_epoch_oid.get(..12).unwrap_or(&ws_epoch_oid);
         eprintln!(
-            "NOTE: workspace '{}' is behind the current epoch; \
+            "NOTE: workspace '{}' is behind main; \
              diffing against its own base epoch {short} \
              (run `maw ws sync {}` to update).",
             workspace.as_str(),
@@ -705,7 +705,7 @@ where
             if !mb_oid.is_empty() {
                 let short = mb_oid.get(..12).unwrap_or(&mb_oid);
                 eprintln!(
-                    "NOTE: workspace '{}' is behind the current epoch; \
+                    "NOTE: workspace '{}' is behind main; \
                      diffing against merge-base {short} \
                      (run `maw ws sync {}` to update).",
                     workspace.as_str(),

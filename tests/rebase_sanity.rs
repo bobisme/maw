@@ -139,7 +139,8 @@ fn strict_mode_routes_inflated_merge_through_conflict_tree() {
         "stderr should warn about the sanity flag: stderr={stderr} stdout={stdout}",
     );
     assert!(
-        stdout.contains("with conflicts") || stdout.contains("sanity-flagged"),
+        stdout.contains("1 commit(s) failed the check after a merge")
+            && stdout.contains("CONFLICT: 1 file(s) in 'alice' conflict with main"),
         "rebase summary should reflect the conflict: {stdout}",
     );
 

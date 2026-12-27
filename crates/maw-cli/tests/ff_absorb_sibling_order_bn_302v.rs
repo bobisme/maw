@@ -524,10 +524,19 @@ fn follow_maw_until_resolved(root: &Path, site: &str) {
             }
         } else if said.contains("Resolve: maw ws sync sib") {
             maw(root, &["ws", "sync", "sib"]);
+        } else if said
+            .contains("resolved in the files, but not committed: maw exec sib -- git commit -am")
+        {
+            let message = "fix: resolve conflicts with main";
+            maw(
+                root,
+                &["exec", "sib", "--", "git", "commit", "-am", message],
+            );
         }
     }
     let said = maw(root, &["exec", "sib", "--", "true"]);
     assert!(!said.contains("CONFLICT:"), "{site}: {said}");
+    assert!(!said.contains("not committed"), "{site}: {said}");
 }
 
 #[cfg(feature = "failpoints")]

@@ -133,7 +133,7 @@ Conflicts are state, not failure. List them, then pick a side with `--keep`
 maw ws conflicts <name>                 # conflicts with main, or between workspaces
 maw ws sync <name>                      # writes a conflict with main into the files
 maw ws resolve <name> --list            # conflicted files in the workspace
-maw ws resolve <name> --keep epoch      # or: --keep <name> | --keep both | --keep union
+maw ws resolve <name> --keep main       # or: --keep <name> | --keep both | --keep union
 ```
 
 Then retry the merge.

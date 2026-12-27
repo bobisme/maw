@@ -20,6 +20,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
+use maw_core::merge::materialize::{MAIN_LABEL, OLD_MAIN_LABEL};
 use serde::{Deserialize, Serialize};
 
 const FILE_NAME: &str = "maw-advance-conflicts.json";
@@ -177,7 +178,12 @@ pub fn has_markers(path: &Path) -> bool {
         && std::fs::read(path).is_ok_and(|bytes| {
             bytes
                 .split(|b| *b == b'\n')
-                .any(|line| line.starts_with(b"<<<<<<< epoch"))
+                .filter_map(|line| line.strip_prefix(b"<<<<<<< "))
+                .any(|side| {
+                    [MAIN_LABEL, OLD_MAIN_LABEL]
+                        .iter()
+                        .any(|label| side.starts_with(label.as_bytes()))
+                })
         })
 }
 

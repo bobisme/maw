@@ -33,6 +33,7 @@ use serde::{Deserialize, Serialize};
 
 use super::checks::is_default_workspace;
 use super::rebase::Replay;
+use crate::workspace::conflict_state::recorded_conflicts_in_files;
 use crate::workspace::lifecycle::LifecycleState;
 
 /// File name of the record inside `artifacts/ws/<name>/`.
@@ -274,7 +275,8 @@ pub fn standing_for_display(root: &Path, ws_name: &str, ws_path: &Path) -> Stand
 }
 
 /// That the workspace conflicts with main, or no longer does and still has the
-/// markers, in one line. `None` if there is nothing to say.
+/// markers, in one line. `None` if there is nothing to say. Files whose conflict
+/// somebody has resolved on disk do not count any more.
 ///
 /// # Errors
 ///
@@ -288,7 +290,20 @@ pub fn conflict_line(root: &Path, ws_name: &str, ws_path: &Path) -> Result<Optio
             name_some(&paths)
         )));
     }
+    let conflict = conflict.map(|mut conflict| {
+        if conflict.markers {
+            let left = recorded_conflicts_in_files(root, ws_name, ws_path);
+            conflict.paths = left.iter().map(|p| p.display().to_string()).collect();
+        }
+        conflict
+    });
     Ok(conflict.map(|conflict| {
+        if conflict.paths.is_empty() {
+            return format!(
+                "NOTE: the conflicts with main are resolved in the files, but not committed: {}",
+                crate::workspace::resolve_structured::commit_command(ws_name)
+            );
+        }
         format!(
             "CONFLICT: {}. See: maw ws conflicts {ws_name}. Resolve: {}",
             conflict.summary(),
