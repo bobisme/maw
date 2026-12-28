@@ -246,13 +246,14 @@ fn committed_manual_resolution_prunes_only_its_sidecar_entry() {
         "stale entries must be pruned per path: {sidecar}"
     );
 
-    let conflict_view = repo.maw_raw(&["ws", "conflicts", "b", "--format", "json"]);
+    let check = repo.maw_raw(&["ws", "merge", "b", "--into", "default", "--check"]);
     assert!(
-        !conflict_view.status.success(),
+        !check.status.success(),
         "unresolved conflict state should remain blocking"
     );
-    let conflict_json: serde_json::Value = serde_json::from_slice(&conflict_view.stdout)
-        .expect("parse conflicts json from blocking result");
+    let conflict_view = repo.maw_ok(&["ws", "conflicts", "b", "--format", "json"]);
+    let conflict_json: serde_json::Value =
+        serde_json::from_str(&conflict_view).expect("parse conflicts json");
     assert_eq!(
         conflict_json["conflict_count"].as_u64(),
         Some(1),

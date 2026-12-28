@@ -176,6 +176,16 @@ impl GixRepo {
         crate::objects_impl::read_blob_at_path(self, tree_or_commit_oid, path)
     }
 
+    /// The size of an object in bytes, without reading its content.
+    ///
+    /// Replaces: `git cat-file -s <oid>`.
+    ///
+    /// # Errors
+    /// Returns a `GitError` if there is no such object.
+    pub fn object_size(&self, oid: GitOid) -> Result<u64, GitError> {
+        crate::objects_impl::object_size(self, oid)
+    }
+
     /// Recursively list every blob / symlink reachable from `tree_or_commit_oid`.
     ///
     /// Returns one [`BlobEntry`] per file (or symlink), in tree-walk order.

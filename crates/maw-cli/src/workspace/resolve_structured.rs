@@ -295,10 +295,12 @@ fn by_state_of_file<'a>(
 ) -> [Vec<&'a PathBuf>; 3] {
     let mut states = [const { Vec::new() }; 3];
     for path in paths {
-        let state = match std::fs::read(ws_path.join(path)) {
+        let path_on_disk = ws_path.join(path);
+        let state = match std::fs::read(&path_on_disk) {
             Ok(file) if contains_conflict_marker_line(&file) => 0,
             Ok(file) if begins_with_known_header(&file) => 1,
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => 0,
+            // It is there and cannot be read. (Main's directory can be there too.)
+            Err(_) if path_on_disk.is_file() => 0,
             _ => 2,
         };
         states[state].push(path);
@@ -2612,6 +2614,7 @@ fn run_structured_impl(
     // region) restores exactly once — and only when NO unresolved conflict
     // still shares the region (a partial resolution would otherwise recreate
     // the file/directory collision).
+    let mut all_restored = Vec::new();
     for region in &df_regions_to_restore {
         let region_still_contested = tree.conflicts.values().any(|c| {
             matches!(
@@ -2633,6 +2636,7 @@ fn run_structured_impl(
             Ok(restored) => {
                 for rel in restored {
                     println!("  restored from main: {}", rel.display());
+                    all_restored.push(rel.clone());
                     resolved.push(rel);
                 }
             }
@@ -2666,6 +2670,17 @@ fn run_structured_impl(
     }
 
     let remaining_paths = remaining_conflict_paths(&tree, placeholder_paths, &resolved);
+    if !remaining_paths.is_empty()
+        && !all_restored.is_empty()
+        && let Err(e) = stage_resolution_paths(ws_path, &all_restored, None)
+    {
+        // The commit that maw recommends, `git commit -am`, only has files that are
+        // in the index.
+        eprintln!(
+            "WARNING: the restored files are not in the index: {e:#}\n  \
+             Before you commit: maw exec {workspace} -- git add -A"
+        );
+    }
 
     // Persist updated state without erasing placeholder-only evidence. A
     // full resolution clears both schemas; a partial resolution retains an
@@ -2909,10 +2924,18 @@ fn stage_resolution_paths(
         }
     };
 
+    // The paths are names of files. Without --literal-pathspecs, a file called `*`
+    // would stage everything, also what is not tracked (th-21lknw).
+    let git = || {
+        let mut git = Command::new("git");
+        git.arg("--literal-pathspecs");
+        git
+    };
+
     // Resolve the selected pathspecs to paths already known by this index.
     // Passing a restored (new) D/F child directly to `git add -u` is an
     // error, so only feed `-u` the tracked subset returned here.
-    let mut list_tracked = Command::new("git");
+    let mut list_tracked = git();
     list_tracked.args(["ls-files", "-z", "--"]);
     for path in resolved {
         list_tracked.arg(path);
@@ -2938,7 +2961,7 @@ fn stage_resolution_paths(
     // Stage tracked modifications/deletions without recursively adding
     // unrelated untracked files beneath a selected D/F collision root.
     if !tracked.is_empty() {
-        let mut update = Command::new("git");
+        let mut update = git();
         update.args(["add", "-u", "--"]);
         for path in &tracked {
             update.arg(path);
@@ -2968,7 +2991,7 @@ fn stage_resolution_paths(
     if additions.is_empty() {
         return Ok(());
     }
-    let mut add = Command::new("git");
+    let mut add = git();
     add.arg("add").arg("--");
     for path in additions {
         add.arg(path);

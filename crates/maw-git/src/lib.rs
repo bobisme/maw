@@ -12,6 +12,7 @@
 //!   [`TreeEntry`], [`DiffEntry`], etc.).
 //! - [`error`] — the [`GitError`] enum returned by all trait methods.
 
+pub mod changes;
 pub mod error;
 pub mod fs_safety;
 pub mod merge;

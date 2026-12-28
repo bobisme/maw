@@ -389,7 +389,7 @@ fn force_rehash_paths(ws_path: &Path, paths: &[String]) -> Result<()> {
         }
 
         let mut add = Command::new("git");
-        add.args(["add", "-f", "--"]);
+        add.args(["--literal-pathspecs", "add", "-f", "--"]);
         for p in chunk {
             add.arg(p);
         }
@@ -585,7 +585,7 @@ fn initialize_temporary_index(ws_path: &Path, index_path: &Path) -> Result<()> {
 /// caller's staging state.
 fn stage_paths_force(ws_path: &Path, paths: &[String], index_path: &Path) -> Result<()> {
     let mut cmd = Command::new("git");
-    cmd.arg("add").arg("-f").arg("--");
+    cmd.args(["--literal-pathspecs", "add", "-f", "--"]);
     for p in paths {
         cmd.arg(p);
     }
@@ -881,7 +881,7 @@ fn stage_all_for_capture(ws_path: &Path) -> Result<Vec<String>> {
     let mut retry = Command::new("git");
     retry.arg("add").arg("-A").arg("--").arg(".");
     for excluded in &excluded_paths {
-        retry.arg(format!(":(exclude){excluded}"));
+        retry.arg(format!(":(exclude,literal){excluded}"));
     }
 
     let retry_output = retry
@@ -1512,6 +1512,32 @@ mod tests {
         let stderr = "error: '.tmp/sub/' does not have a commit checked out\nerror: unable to index file '.tmp/sub/'\nfatal: adding files failed\n";
         let paths = parse_uncapturable_embedded_repo_paths(stderr);
         assert_eq!(paths, vec![".tmp/sub/".to_string()]);
+    }
+
+    /// Its name is not a pattern: nothing else is left out.
+    #[test]
+    fn capture_skips_only_the_embedded_repo_with_a_star() {
+        let (_dir, root, head_oid) = setup_repo();
+        let git = |dir: &Path, args: &[&str]| {
+            let out = Command::new("git").args(args).current_dir(dir).output();
+            let out = out.expect("git should run");
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        for dir in ["s*", "src", "other"] {
+            fs::create_dir_all(root.join(dir)).expect("create a directory");
+            fs::write(root.join(dir).join("a.txt"), "a\n").expect("write a file");
+        }
+        git(&root.join("s*"), &["init"]);
+
+        let result = capture_before_destroy(&root, "test-ws", &head_oid)
+            .expect("capture should not fail")
+            .expect("there is something to capture");
+        let files = git(
+            &root,
+            &["ls-tree", "-r", "--name-only", result.commit_oid.as_str()],
+        );
+        assert!(files.contains("other/a.txt\nsrc/a.txt\n"), "{files}");
     }
 
     #[test]

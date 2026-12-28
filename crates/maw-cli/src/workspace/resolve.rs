@@ -22,7 +22,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
-use maw_core::merge::materialize::{main_side, side_of_label};
+use maw_core::merge::materialize::{EPOCH_SIDE, main_side, side_of_label};
 
 use maw_git::GitRepo as _;
 
@@ -1256,9 +1256,14 @@ fn list_conflicts(
             if let Ok(content) = std::fs::read_to_string(&full) {
                 let names = extract_side_names(&content);
                 if let Some((left, right)) = names {
+                    let (left, version) = if left == EPOCH_SIDE {
+                        (main_side(workspace), "main's version")
+                    } else {
+                        (left.as_str(), "merged version")
+                    };
                     println!();
                     println!("To resolve:");
-                    println!("  maw ws resolve {workspace} --keep {left}    # keep merged version");
+                    println!("  maw ws resolve {workspace} --keep {left}    # keep {version}");
                     println!("  maw ws resolve {workspace} --keep {right}    # keep local edits");
                     println!(
                         "  maw ws resolve {workspace} --keep both    # keep both (concatenated)"

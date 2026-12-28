@@ -73,6 +73,14 @@ pub fn read_blob(repo: &GixRepo, oid: GitOid) -> Result<Vec<u8>, GitError> {
     Ok(blob.take_data())
 }
 
+pub fn object_size(repo: &GixRepo, oid: GitOid) -> Result<u64, GitError> {
+    let header = repo.repo.find_header(to_gix_oid(oid));
+    let header = header.map_err(|e| GitError::NotFound {
+        message: format!("object {oid}: {e}"),
+    })?;
+    Ok(header.size())
+}
+
 pub fn read_tree(repo: &GixRepo, oid: GitOid) -> Result<Vec<TreeEntry>, GitError> {
     let gix_oid = to_gix_oid(oid);
     let tree = repo

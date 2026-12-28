@@ -21,6 +21,7 @@ pub(crate) mod capture;
 mod clean;
 mod clean_build;
 pub(crate) mod conflict_state;
+mod conflict_view;
 pub(crate) mod create;
 mod create_lock;
 mod describe;
@@ -1626,28 +1627,30 @@ pub enum WorkspaceCommands {
         no_auto_rebase: bool,
     },
 
-    /// Show detailed conflict information for workspace(s)
+    /// Show what conflicts, what each side changed there, and how to resolve it
     ///
-    /// Runs the merge engine's PREPARE + BUILD phases to detect conflicts
-    /// and outputs structured data -- without committing anything.
+    /// Changes nothing. For a workspace that conflicts with main: every place
+    /// where both changed the same lines, what each of them did to it, the
+    /// commits that did it, and the steps to resolve it. The same before
+    /// maw ws sync <workspace>, and after it, when conflict markers are in the
+    /// files.
     ///
-    /// Useful for agents to inspect conflicts before deciding how to
-    /// resolve them. Each conflict includes:
-    ///   - File path and conflict type (content, add/add, modify/delete)
-    ///   - Each workspace's contribution (change kind + content)
-    ///   - Base (common ancestor) content for reference
-    ///   - Localized conflict atoms (exact line ranges / AST regions)
-    ///   - Suggested resolution strategies
+    /// Places that conflict in the same way are shown once, and long changes
+    /// are shortened. All about one file: --file <path>.
     ///
-    /// Note: this command detects pre-merge conflicts: of a workspace with
-    /// main, and between workspaces. It changes nothing. To resolve one with
-    /// main, maw ws sync <workspace> writes conflict markers into the files.
-    /// For these, and for working-copy conflicts after a merge
-    /// (local-vs-merge), use:
+    /// With more than one workspace also the conflicts between them, which
+    /// maw ws merge would find.
+    ///
+    /// Exit code: 0, also if there are conflicts. For scripts: `has_conflicts`
+    /// in --format json, or maw ws merge <workspace> --check. In the JSON,
+    /// `with_main` has everything about conflicts with main, not shortened.
+    ///
+    /// For working-copy conflicts after a merge (local-vs-merge), use:
     ///   maw ws resolve <workspace> --list
     ///
     /// Examples:
     ///   maw ws conflicts alice               # conflicts for alice
+    ///   maw ws conflicts alice --file a.rs   # all about one file
     ///   maw ws conflicts alice bob            # across both workspaces
     ///   maw ws conflicts alice --format json  # machine-parseable output
     #[command(verbatim_doc_comment)]
@@ -1655,6 +1658,10 @@ pub enum WorkspaceCommands {
         /// Workspace names to check for conflicts
         #[arg(required = true)]
         workspaces: Vec<String>,
+
+        /// Show only this file, and all of it: every place and line
+        #[arg(long, value_name = "PATH")]
+        file: Option<PathBuf>,
 
         /// Output format: text, json, or pretty
         #[arg(long)]
@@ -2225,11 +2232,12 @@ pub fn run(cmd: WorkspaceCommands) -> Result<()> {
         }
         WorkspaceCommands::Conflicts {
             workspaces,
+            file,
             format,
             json,
         } => {
             let fmt = OutputFormat::resolve(OutputFormat::with_json_flag(format, json));
-            merge::show_conflicts(&workspaces, fmt)
+            merge::show_conflicts(&workspaces, file.as_deref(), fmt)
         }
         WorkspaceCommands::Resolve {
             workspace,

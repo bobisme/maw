@@ -362,7 +362,7 @@ fn collect_numstat_for_entry_worktree(
         "--find-renames".to_string(),
         base_rev.to_string(),
         "--".to_string(),
-        target_path.to_string(),
+        format!(":(literal){target_path}"),
     ];
     let raw = git_stdout(ws_dir, &args)?;
     parse_numstat_line(&raw)

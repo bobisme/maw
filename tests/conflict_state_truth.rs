@@ -353,20 +353,9 @@ fn placeholder_blob_with_deleted_sidecar_blocks_and_readers_agree() {
     );
 
     // `ws conflicts` must agree (it used to consult a different source).
-    let conflicts = repo.maw_raw(&["ws", "conflicts", "b"]);
+    let conflicts_out = repo.maw_ok(&["ws", "conflicts", "b"]);
     assert!(
-        !conflicts.status.success(),
-        "ws conflicts must flag the placeholder blob\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&conflicts.stdout),
-        String::from_utf8_lossy(&conflicts.stderr)
-    );
-    let conflicts_out = format!(
-        "{}{}",
-        String::from_utf8_lossy(&conflicts.stdout),
-        String::from_utf8_lossy(&conflicts.stderr)
-    );
-    assert!(
-        conflicts_out.contains("shared.txt"),
+        conflicts_out.contains("shared.txt") && !conflicts_out.contains("No conflicts"),
         "ws conflicts must name the tainted path; got:\n{conflicts_out}"
     );
 

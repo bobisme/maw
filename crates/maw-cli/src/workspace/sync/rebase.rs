@@ -218,6 +218,11 @@ impl Replay {
         self.new_epoch.as_str()
     }
 
+    /// The versions of the files that conflict. `None` if there was nothing to replay.
+    pub fn into_conflict_tree(self) -> Option<ConflictTree> {
+        self.state
+    }
+
     /// The paths that both sides changed and that cannot be merged.
     pub fn conflicts(&self) -> Vec<PathBuf> {
         self.state

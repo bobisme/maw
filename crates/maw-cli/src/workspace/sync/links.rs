@@ -444,6 +444,40 @@ pub fn own_version_of_head(
     conflicts.own_version(head)
 }
 
+/// For each file, the newest commit that has the version of the workspace, without
+/// the text of a conflict that a sync left: HEAD, or what HEAD was made from.
+///
+/// # Errors
+///
+/// Returns an error if a commit cannot be read.
+pub fn own_commits(
+    ws_name: &str,
+    repo: &GixRepo,
+    main: GitOid,
+    paths: &[&Path],
+) -> Result<BTreeMap<PathBuf, GitOid>> {
+    let links = Links::read(repo)?;
+    let head = repo.rev_parse("HEAD")?;
+    let mut conflicts = OpenConflicts::new(repo, &links, ws_name, main, main);
+    let mut own = BTreeMap::new();
+    for path in paths {
+        let mut commit = links.source(head)?.unwrap_or(head);
+        loop {
+            let open = conflicts.of(commit)?;
+            let has_text = open.untouched.contains(*path) || open.edited.contains(*path);
+            let Some(from) = open.from.filter(|_| has_text) else {
+                break;
+            };
+            let Some(source) = links.source(from)?.filter(|source| *source != commit) else {
+                break;
+            };
+            commit = source;
+        }
+        own.insert(path.to_path_buf(), commit);
+    }
+    Ok(own)
+}
+
 /// Whether a sync can replace the open conflicts of a workspace: they are as an
 /// earlier sync wrote them, also if there are commits on top, and nothing is
 /// uncommitted. If that cannot be told: no.

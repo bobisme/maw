@@ -413,7 +413,7 @@ pub(crate) fn divergent_paths_by_tree(
             .chain(["add", "-A", "--", "."].iter())
             .map(|s| (*s).to_owned())
             .collect();
-        args.extend(excluded.iter().map(|p| format!(":(exclude){p}")));
+        args.extend(excluded.iter().map(|p| format!(":(exclude,literal){p}")));
         let borrowed: Vec<&str> = args.iter().map(String::as_str).collect();
         run(&borrowed)?;
     }

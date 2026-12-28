@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -52,6 +53,7 @@ mod recover;
 mod checkout_intent;
 
 use super::capture::capture_before_destroy;
+use super::conflict_view::{View, ViewJson, shown};
 use super::destroy_record::{DestroyReason, write_destroy_record};
 use super::{
     MawConfig, get_backend, oplog_runtime::append_operation_with_runtime_checkpoint, repo_root,
@@ -850,6 +852,9 @@ pub struct ConflictsOutput {
     pub message: String,
     /// What to do next (only meaningful when `has_conflicts` is true).
     pub to_fix: Option<String>,
+    /// Everything about the conflicts with main, one entry per workspace that has
+    /// any (bn-2xei4).
+    pub with_main: Vec<ViewJson>,
 }
 
 // ---------------------------------------------------------------------------
@@ -2549,18 +2554,28 @@ fn cleanup_plan_merge_state(manifold_dir: &Path) -> Result<()> {
 // Conflict inspection (maw ws conflicts)
 // ---------------------------------------------------------------------------
 
-/// Show detailed conflict information for the given workspaces.
+/// Show the conflicts of the given workspaces: with main ([`View`]), and with each
+/// other, for which it runs PREPARE + BUILD.
 ///
-/// Runs PREPARE + BUILD to detect conflicts and outputs structured data.
-/// Unlike `check_merge`, this always shows rich conflict details (not just
-/// file names) and targets JSON output for agents.
+/// To show a conflict is not a failure (bn-2xei4): an error means that the
+/// conflicts cannot be told. JSON output is a [`ConflictsOutput`] value.
 ///
-/// Text output lists each conflict with its reason and per-workspace sides.
-/// JSON output is a [`ConflictsOutput`] value — fully parseable by agents.
+/// `file`: only that one, and all of it.
 #[allow(clippy::too_many_lines)]
-pub fn show_conflicts(workspaces: &[String], format: OutputFormat) -> Result<()> {
+pub fn show_conflicts(
+    workspaces: &[String],
+    file: Option<&Path>,
+    format: OutputFormat,
+) -> Result<()> {
     if workspaces.is_empty() {
         bail!("No workspaces specified");
+    }
+    if file.is_some() && workspaces.len() > 1 {
+        bail!(
+            "--file is for the conflicts of one workspace with main.\n  \
+             Example: maw ws conflicts {} --file <path>",
+            workspaces[0]
+        );
     }
 
     let root = repo_root()?;
@@ -2574,15 +2589,6 @@ pub fn show_conflicts(workspaces: &[String], format: OutputFormat) -> Result<()>
              specify source workspace names instead."
         );
     }
-
-    // Run PREPARE + BUILD in a temp dir to detect conflicts without committing
-    let manifold_dir =
-        maw_core::model::layout::LayoutFlavor::detect_with_env(&root).manifold_dir(&root);
-    let temp_check_dir = tempfile::Builder::new()
-        .prefix("conflicts-tmp-")
-        .tempdir_in(&manifold_dir)
-        .context("Failed to create temp dir for conflict check")?;
-    let check_dir = temp_check_dir.path().to_path_buf();
 
     let sources: Vec<WorkspaceId> = workspaces
         .iter()
@@ -2606,6 +2612,44 @@ pub fn show_conflicts(workspaces: &[String], format: OutputFormat) -> Result<()>
     // bn-k8848: kept dir<->file conflicts, with their commands.
     for (ws_id, ws_path) in &workspace_dirs {
         super::kept::print_section(ws_path, ws_id.as_str(), format == OutputFormat::Json);
+    }
+
+    // bn-2xei4: what conflicts with main, from the replay or from the last sync.
+    let mut views: Vec<View> = Vec::new();
+    if let Some(epoch) = maw_core::refs::read_epoch_current(&root)? {
+        for (ws_id, ws_path) in &workspace_dirs {
+            let ws_name = ws_id.as_str();
+            if super::conflict_state::effective_conflict_state(&root, ws_name, ws_path)
+                .is_ok_and(|state| state.cleared_stale_sidecar)
+            {
+                let notice = super::conflict_state::STALE_CLEAR_NOTICE;
+                eprintln!("Workspace '{ws_name}': {notice}");
+            }
+            views.extend(
+                View::of(&root, ws_name, ws_path, epoch.as_str(), default_ws)
+                    .with_context(|| format!("cannot tell what conflicts in '{ws_name}'"))?,
+            );
+        }
+    }
+    let only = if let (Some(file), Some(view)) = (file, views.first_mut()) {
+        let all = view.paths();
+        if !view.keep_only(file) {
+            bail!(
+                "{} does not conflict with main in workspace '{}'.\n  These do: {}",
+                shown(file),
+                workspaces[0],
+                super::sync::preview::name_some(&all)
+            );
+        }
+        Some(all.len())
+    } else {
+        None
+    };
+    if let ([view], [_]) = (views.as_slice(), workspaces)
+        && format != OutputFormat::Json
+    {
+        print!("{}", view.to_text(only));
+        return Ok(());
     }
 
     // bn-1gy5s: workspaces that are behind are compared as a merge would bring
@@ -2640,6 +2684,8 @@ pub fn show_conflicts(workspaces: &[String], format: OutputFormat) -> Result<()>
                             originals.insert(ws_id.clone(), (base, original));
                         }
                     }
+                    // It has uncommitted changes: the view says so.
+                    Err(_) if views.iter().any(|view| view.workspace() == ws_id.as_str()) => {}
                     Err(e) => eprintln!("WARNING: {e:#}"),
                 },
             }
@@ -2648,14 +2694,13 @@ pub fn show_conflicts(workspaces: &[String], format: OutputFormat) -> Result<()>
     let mut replayed = replayed_sources(&behind)?;
     replayed.extend(originals);
 
-    // PREPARE
-    let prepare_result = run_prepare_phase(&root, &check_dir, &sources, &workspace_dirs);
-    drop(temp_check_dir);
-
-    let build_output = match prepare_result {
+    let engine = engine_conflicts(&root, &backend, &sources, &workspace_dirs, &replayed);
+    let (found, not_compared) = match engine {
+        Ok(found) => (found, None),
+        // It cannot build a tree if one side has a file where the other has a
+        // directory. The conflicts with main are known without it.
+        Err(e) if !views.is_empty() => (Vec::new(), Some(format!("{e:#}"))),
         Err(e) => {
-            // Output the error in the requested format
-            let msg = format!("prepare phase failed: {e}");
             if format == OutputFormat::Json {
                 let out = ConflictsOutput {
                     status: "error".to_string(),
@@ -2663,50 +2708,17 @@ pub fn show_conflicts(workspaces: &[String], format: OutputFormat) -> Result<()>
                     has_conflicts: false,
                     conflict_count: 0,
                     conflicts: vec![],
-                    message: msg.clone(),
+                    message: format!("{e:#}"),
                     to_fix: None,
+                    with_main: Vec::new(),
                 };
                 println!("{}", serde_json::to_string_pretty(&out)?);
-            } else {
-                eprintln!("Error: {msg}");
             }
-            bail!("{msg}");
-        }
-        Ok(_frozen) => {
-            // Re-run PREPARE + BUILD
-            let temp_build_dir = tempfile::Builder::new()
-                .prefix("build-tmp-")
-                .tempdir_in(&manifold_dir)
-                .context("Failed to create temp dir for build phase")?;
-            let build_dir = temp_build_dir.path().to_path_buf();
-            let _ = run_prepare_phase(&root, &build_dir, &sources, &workspace_dirs);
-            let result = run_build_phase_replayed(&root, &build_dir, &backend, &replayed);
-            drop(temp_build_dir);
-            match result {
-                Ok(out) => out,
-                Err(e) => {
-                    let msg = format!("build phase failed: {e}");
-                    if format == OutputFormat::Json {
-                        let out = ConflictsOutput {
-                            status: "error".to_string(),
-                            workspaces: workspaces.to_vec(),
-                            has_conflicts: false,
-                            conflict_count: 0,
-                            conflicts: vec![],
-                            message: msg.clone(),
-                            to_fix: None,
-                        };
-                        println!("{}", serde_json::to_string_pretty(&out)?);
-                    } else {
-                        eprintln!("Error: {msg}");
-                    }
-                    bail!("{msg}");
-                }
-            }
+            return Err(e);
         }
     };
 
-    let has_conflicts = !build_output.conflicts.is_empty();
+    let has_conflicts = !found.is_empty();
 
     // bn-3h90 follow-up: Even when the merge engine reports no conflicts,
     // a source workspace may have embedded conflict content committed into
@@ -2738,32 +2750,29 @@ pub fn show_conflicts(workspaces: &[String], format: OutputFormat) -> Result<()>
                 continue;
             }
         };
-        if state.cleared_stale_sidecar {
-            eprintln!(
-                "Workspace '{ws_name}': {}",
-                super::conflict_state::STALE_CLEAR_NOTICE
-            );
-        }
         let unresolved = state.unresolved_paths();
         // Judged by a replay above: the markers on disk are of an older main.
         let is_judged = behind.iter().any(|source| source.id.as_str() == ws_name)
-            || with_main.iter().any(|c| &c.ws == ws_name);
+            || views.iter().any(|view| view.workspace() == ws_name);
         if !unresolved.is_empty() && !is_judged {
             workspaces_with_markers.push((ws_name.clone(), unresolved));
         }
     }
 
-    if !with_main.is_empty() {
+    if !views.is_empty() || !workspaces_with_markers.is_empty() {
         return report_conflicts_with_main(
             workspaces,
+            &views,
+            only.is_some(),
             &with_main,
             &workspaces_with_markers,
-            &build_output,
+            &found,
+            not_compared.as_deref(),
             format,
         );
     }
 
-    if !has_conflicts && workspaces_with_markers.is_empty() {
+    if !has_conflicts {
         if format == OutputFormat::Json {
             let out = ConflictsOutput {
                 status: "clean".to_string(),
@@ -2776,6 +2785,7 @@ pub fn show_conflicts(workspaces: &[String], format: OutputFormat) -> Result<()>
                     workspaces.len()
                 ),
                 to_fix: None,
+                with_main: Vec::new(),
             };
             println!("{}", serde_json::to_string_pretty(&out)?);
         } else {
@@ -2794,80 +2804,8 @@ pub fn show_conflicts(workspaces: &[String], format: OutputFormat) -> Result<()>
         return Ok(());
     }
 
-    // Recorded/placeholder conflict state is independently merge-blocking.
-    // Report it even when PREPARE+BUILD also found merge conflicts so this
-    // surface cannot hide one category behind the other (bn-3v9e).
-    if !workspaces_with_markers.is_empty() {
-        let conflicts_with_ids = assign_conflict_ids(&build_output.conflicts);
-        let mut unique_paths: BTreeSet<PathBuf> = build_output
-            .conflicts
-            .iter()
-            .map(|conflict| conflict.path.clone())
-            .collect();
-        for (_, paths) in &workspaces_with_markers {
-            unique_paths.extend(paths.iter().cloned());
-        }
-        if format == OutputFormat::Json {
-            let state_msg = workspaces_with_markers
-                .iter()
-                .map(|(ws, files)| format!("{ws}: {} file(s)", files.len()))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let conflict_jsons: Vec<ConflictJson> = conflicts_with_ids
-                .iter()
-                .map(|conflict| {
-                    conflict_record_to_json_with_id(
-                        &conflict.record,
-                        Some(&conflict.id),
-                        &conflict.atom_ids,
-                    )
-                })
-                .collect();
-            let out = ConflictsOutput {
-                status: "conflict_state".to_string(),
-                workspaces: workspaces.to_vec(),
-                has_conflicts: true,
-                conflict_count: unique_paths.len(),
-                conflicts: conflict_jsons,
-                message: format!(
-                    "Workspace conflict state blocks merge ({state_msg}); the merge engine \
-                     also found {} conflict(s).",
-                    build_output.conflicts.len()
-                ),
-                to_fix: Some(
-                    "Inspect each workspace with `maw ws resolve <name> --list`; use \
-                     `--keep <side>` for untouched placeholders or `--accept-current -- \
-                     PATH` for manual resolutions, then retry."
-                        .to_string(),
-                ),
-            };
-            println!("{}", serde_json::to_string_pretty(&out)?);
-        } else {
-            if has_conflicts {
-                print_conflict_report(&conflicts_with_ids, workspaces, default_ws);
-                println!();
-            }
-            println!("Workspace conflict state also blocks merge:");
-            for (ws_name, conflict_files) in &workspaces_with_markers {
-                println!("  {ws_name}:");
-                for path in conflict_files {
-                    println!("    - {}", path.display());
-                }
-            }
-            println!();
-            for (ws_name, _) in &workspaces_with_markers {
-                println!("  Check: maw ws resolve {ws_name} --list");
-                println!("  Keep a recorded side: maw ws resolve {ws_name} --keep <side>");
-                println!(
-                    "  Preserve a manual resolution: maw ws resolve {ws_name} --accept-current -- PATH"
-                );
-            }
-        }
-        bail!("workspace conflict state blocks merge");
-    }
-
     // Assign terseid IDs to conflicts
-    let conflicts_with_ids = assign_conflict_ids(&build_output.conflicts);
+    let conflicts_with_ids = assign_conflict_ids(&found);
 
     if format == OutputFormat::Json {
         let conflict_jsons: Vec<ConflictJson> = conflicts_with_ids
@@ -2898,6 +2836,7 @@ pub fn show_conflicts(workspaces: &[String], format: OutputFormat) -> Result<()>
                 workspaces.len()
             ),
             to_fix: Some(to_fix),
+            with_main: Vec::new(),
         };
         println!("{}", serde_json::to_string_pretty(&out)?);
     } else {
@@ -2908,68 +2847,124 @@ pub fn show_conflicts(workspaces: &[String], format: OutputFormat) -> Result<()>
     Ok(())
 }
 
-/// `maw ws conflicts` for workspaces that conflict with main (bn-1gy5s): the
-/// paths, both sides, and the way out. That is a sync and not `--resolve`,
-/// which needs a merge that has begun.
+/// What the merge engine finds: PREPARE + BUILD in a directory of its own, without
+/// committing anything.
+fn engine_conflicts(
+    root: &Path,
+    backend: &impl WorkspaceBackend<Error: std::fmt::Display>,
+    sources: &[WorkspaceId],
+    workspace_dirs: &BTreeMap<WorkspaceId, PathBuf>,
+    replayed: &ReplayedSources,
+) -> Result<Vec<ConflictRecord>> {
+    let layout = maw_core::model::layout::LayoutFlavor::detect_with_env(root);
+    let temp_dir = tempfile::Builder::new()
+        .prefix("conflicts-tmp-")
+        .tempdir_in(layout.manifold_dir(root))
+        .context("Failed to create temp dir for conflict check")?;
+    run_prepare_phase(root, temp_dir.path(), sources, workspace_dirs)
+        .map_err(|e| anyhow::anyhow!("prepare phase failed: {e}"))?;
+    let out = run_build_phase_replayed(root, temp_dir.path(), backend, replayed)
+        .map_err(|e| anyhow::anyhow!("build phase failed: {e}"))?;
+    Ok(out.conflicts)
+}
+
+/// `maw ws conflicts` for workspaces that conflict with main, also if a sync has
+/// written the conflicts into their files.
+///
+/// `with_markers`: those with the text of a conflict that is in no view. `found`: by
+/// the merge engine. `not_compared`: why it did not find anything.
+#[expect(clippy::too_many_arguments, reason = "each is a part of the report")]
 fn report_conflicts_with_main(
     workspaces: &[String],
+    views: &[View],
+    only_one_file: bool,
     with_main: &[ConflictsWithMain],
     with_markers: &[(String, Vec<PathBuf>)],
-    build_output: &BuildPhaseOutput,
+    found: &[ConflictRecord],
+    not_compared: Option<&str>,
     format: OutputFormat,
 ) -> Result<()> {
-    let conflicts = assign_conflict_ids(&build_output.conflicts);
-    let mut to_fix: Vec<String> = with_main.iter().map(ConflictsWithMain::to_fix).collect();
-    to_fix.extend(
-        with_markers
-            .iter()
-            .map(|(ws, _)| format!("maw ws resolve {ws} --list")),
-    );
-    let mut paths: BTreeSet<String> = with_main
-        .iter()
-        .flat_map(|c| c.conflict.paths.iter().cloned())
-        .collect();
-    paths.extend(
-        with_markers
-            .iter()
-            .flat_map(|(_, paths)| paths.iter().map(|p| p.display().to_string())),
-    );
-    let summary = with_main
-        .iter()
-        .map(|c| format!("{}: {}", c.ws, c.conflict.summary()))
-        .collect::<Vec<_>>()
-        .join("; ");
+    // Of one workspace, there is nothing else to compare.
+    let not_compared = not_compared.filter(|_| workspaces.len() > 1);
+    let mut paths: BTreeSet<String> = views.iter().flat_map(View::all_paths).collect();
+    let mut conflicts = assign_conflict_ids(found);
+    let is_between = |c: &ConflictWithId| {
+        let sides = c.record.sides.iter();
+        let sides = sides.filter(|side| !side.workspace_id.is_epoch_delta());
+        sides.count() > 1
+    };
+    // The engine is stricter than the replay that a sync and a merge do: it does not
+    // merge changes of lines next to each other.
+    conflicts.retain(|c| is_between(c) || paths.contains(&c.record.path.display().to_string()));
     if format == OutputFormat::Json {
-        let out =
-            ConflictsOutput {
-                status: "conflict_state".to_string(),
-                workspaces: workspaces.to_vec(),
-                has_conflicts: true,
-                conflict_count: paths.len(),
-                conflicts: with_main
+        let mut entries: Vec<ConflictJson> = with_main
+            .iter()
+            .flat_map(ConflictsWithMain::entries)
+            .chain(
+                conflicts
                     .iter()
-                    .flat_map(ConflictsWithMain::entries)
-                    .chain(conflicts.iter().map(|c| {
-                        conflict_record_to_json_with_id(&c.record, Some(&c.id), &c.atom_ids)
-                    }))
-                    .collect(),
-                message: format!("Conflicts with main block a merge: {summary}"),
-                to_fix: Some(to_fix.join(" && ")),
-            };
+                    .map(|c| conflict_record_to_json_with_id(&c.record, Some(&c.id), &c.atom_ids)),
+            )
+            .collect();
+        if only_one_file {
+            entries.retain(|entry| paths.contains(&entry.path));
+        }
+        paths.extend(entries.iter().map(|entry| entry.path.clone()));
+        let marked = with_markers.iter().flat_map(|(_, paths)| paths);
+        paths.extend(marked.map(|path| path.display().to_string()));
+        let mut messages: Vec<String> = views.iter().map(View::summary).collect();
+        let mut to_fix: Vec<String> = views.iter().map(View::next_command).collect();
+        for (ws, paths) in with_markers {
+            messages.push(format!("{ws}: conflict text in {} file(s)", paths.len()));
+            to_fix.push(format!("maw ws resolve {ws} --list"));
+        }
+        if let Some(why) = not_compared {
+            messages.push(format!(
+                "the workspaces were not compared with each other: {why}"
+            ));
+        }
+        let out = ConflictsOutput {
+            status: "conflict_state".to_string(),
+            workspaces: workspaces.to_vec(),
+            has_conflicts: true,
+            conflict_count: paths.len(),
+            conflicts: entries,
+            message: format!("Conflicts with main block a merge: {}", messages.join("; ")),
+            to_fix: Some(to_fix.join(" && ")),
+            with_main: views.iter().map(View::to_json).collect(),
+        };
         println!("{}", serde_json::to_string_pretty(&out)?);
-    } else {
-        println!("Conflicts with main:");
-        for c in with_main {
-            println!("  {}: {}", c.ws, c.conflict.summary());
-        }
-        println!();
-        print_conflict_sides(&conflicts);
-        println!("Nothing was changed. To resolve:");
-        for command in &to_fix {
-            println!("  {command}");
-        }
+        return Ok(());
     }
-    bail!("conflicts with main: {summary}");
+
+    let mut parts: Vec<String> = views.iter().map(|view| view.to_text(None)).collect();
+    for (ws, paths) in with_markers {
+        let mut part = format!(
+            "{ws} has the text of a conflict in {} file(s):\n",
+            paths.len()
+        );
+        for path in paths {
+            let _ = writeln!(part, "  - {}", shown(path));
+        }
+        let _ = writeln!(part, "To resolve: maw ws resolve {ws} --list");
+        parts.push(part);
+    }
+    print!("{}", parts.join("\n\n"));
+    let between: Vec<ConflictWithId> = conflicts.into_iter().filter(is_between).collect();
+    if !between.is_empty() {
+        let names = workspaces.join(" ");
+        println!("\n\nThe workspaces also conflict with each other:\n");
+        print_conflict_sides(&between);
+        println!("First resolve the conflicts with main. For these then: maw ws conflicts {names}");
+    }
+    if let Some(why) = not_compared {
+        println!(
+            "\n\nThe workspaces were not compared with each other: {why}\n\
+             First resolve the conflicts with main. Then: maw ws conflicts {}",
+            workspaces.join(" ")
+        );
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -3919,6 +3914,22 @@ pub fn shell_quote_path(path: &Path) -> String {
         })
     {
         value
+    } else if value.contains(char::is_control) {
+        // Else a path with a line break is a line of the output.
+        let mut quoted = String::from("$'");
+        for character in value.chars() {
+            match character {
+                '\'' | '\\' => quoted.extend(['\\', character]),
+                _ if character.is_control() => {
+                    for byte in character.encode_utf8(&mut [0; 4]).bytes() {
+                        let _ = write!(quoted, "\\{byte:03o}");
+                    }
+                }
+                _ => quoted.push(character),
+            }
+        }
+        quoted.push('\'');
+        quoted
     } else {
         format!("'{}'", value.replace('\'', "'\\''"))
     }
@@ -9701,6 +9712,7 @@ mod tests {
             conflicts,
             message: "1 conflict(s) found. Resolve them before merging.".to_string(),
             to_fix: Some("maw ws merge alice --into default".to_string()),
+            with_main: Vec::new(),
         };
 
         let json_str = serde_json::to_string_pretty(&output).expect("operation should succeed");
@@ -9723,6 +9735,7 @@ mod tests {
             conflicts: vec![],
             message: "No conflicts found.".to_string(),
             to_fix: None,
+            with_main: Vec::new(),
         };
 
         let json_str = serde_json::to_string_pretty(&output).expect("operation should succeed");
