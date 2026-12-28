@@ -2,6 +2,30 @@
 
 All notable changes to maw.
 
+## v1.0.0-pre.27 (2026-12-27)
+
+Twenty-seventh dogfood pre-release. A conflict explains itself: `maw ws conflicts` shows what both sides did, with which commits, and how to resolve it. And maw calls main "main", no longer "epoch".
+
+**Behaviour changes**
+- **`maw ws conflicts <ws>` has a new output (bn-2xei4).** For every place where main and the workspace changed the same lines: what each of them changed there, the commits that did it and the workspaces they came from, and then the steps to resolve it. It is the same before a sync and after it. Places that conflict in the same way are shown once; `--file <path>` shows one file and all of it.
+- **`maw ws conflicts` exits with 0 if it shows conflicts (bn-2xei4).** An error now means that maw cannot tell what conflicts. In scripts use `has_conflicts` in `--format json`, or `maw ws merge <ws> --check`, whose exit code is as before. All JSON fields are still there; the new information is in `with_main`. Files that a sync can merge are no longer listed as conflicts.
+- **main's side is called `main` (bn-34ixf).** The conflict markers say `<<<<<<< main (current)`, and it is `maw ws resolve <ws> --keep main`. `--keep epoch` still works, and so do files with markers of an older maw. In JSON the side is still `epoch`.
+- **`maw ws sync`, `maw ws resolve` and `maw exec` say the same as `maw ws conflicts` (bn-34ixf).** A sync that leaves conflicts names the files once and points to `maw ws conflicts <ws>`. If the files are resolved and only a commit is missing, they say that, no longer CONFLICT.
+
+**Fixed**
+- **`maw ws conflicts` works if one side has a file where the other has a directory (bn-2xei4).** It stopped with an error.
+- **`maw ws resolve --keep main` puts the files that it restores into git's index (bn-2xei4).** If main had made a directory of a file and other conflicts were still open, the `git commit -am` that maw recommends left out main's files. They stayed in the workspace as untracked files, and a merge took them along from there.
+- **`maw ws resolve` takes a file name as a name, not as a pattern (bn-2xei4).** If a file with a conflict was called `*` or the like, resolving it also staged other changes in the workspace, untracked files too, and could commit them.
+- **The snapshot of a destroyed workspace has all files, also if the workspace has an embedded git repository with a name like `s*` (bn-2xei4).** Such a repository, if it has no commit, is left out of the snapshot. Its name was taken as a pattern, so uncommitted files that match it, such as all in `src/`, were left out too, and maw did not say so. Earlier releases have this bug. Commits were not affected.
+
+**Known limits**
+- `maw ws conflicts` does not name the places in a file of more than 4 MB, or with more than 10000 places. It shows what each side did to the file as a whole.
+- An embedded git repository without a commit is not in the snapshot of a destroyed workspace, and maw does not say so (bn-1psme).
+- The limits of pre.26 are still there.
+
+**Verification**
+- The output was tested with agents that resolved conflicts in nine example projects, see `notes/conflict-output/README.md`. They made no mistakes with the old output either; the new one says what they had to look up in the history before.
+
 ## v1.0.0-pre.26 (2026-12-27)
 
 Twenty-sixth dogfood pre-release. You can go on working with an open conflict: commits on top of it no longer keep a workspace from being synced.
